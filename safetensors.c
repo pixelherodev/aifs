@@ -1,0 +1,1961 @@
+#include <u.h>
+#include <libc.h>
+#include <thread.h>
+#include <fcall.h>
+#include <json.h>
+#include "dat.h"
+#include "fns.h"
+
+static void
+usage(void)
+{
+	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|compact|f32|<kind>] [-M q8|q6|q4|q3] [-t threads] <model source> <name>\n");
+	threadexitsall("usage");
+}
+
+enum {
+	QMODEF32 = 0,
+	QMODELOSSLESS,
+	QMODEBALANCED,
+	QMODESPEED,
+	QMODECOMPACT,
+	QMODEFIXED,
+	QMODEAUTO = -1,
+};
+
+enum {
+	MTPQ8 = 0,
+	MTPQ6,
+	MTPQ4,
+	MTPQ3,
+};
+
+AI ai;
+char *inpath, *outpath;
+char *prefix = "model";
+static int quantkind = Q8_K64;
+static int quantmode = QMODELOSSLESS;
+static int mtpmode = MTPQ4;
+static int mtpexplicit = 0;
+static int nworkers = 16;
+
+static void
+expect(int cond, char *fmt, ...)
+{
+	va_list arg;
+	char buf[256];
+
+	if(!cond){
+		va_start(arg, fmt);
+		vsnprint(buf, sizeof buf, fmt, arg);
+		va_end(arg);
+		sysfatal("%s", buf);
+	}
+}
+
+static void
+jsonexpecttype(JSONEl *e, int t)
+{
+	expect(e != nil && e->val != nil, "missing JSON element %s", e ? e->name : "nil");
+	expect(e->val->t == t, "type mismatch at %s", e->name);
+}
+
+static void
+jsonexpectstr(JSONEl *e, char *want)
+{
+	jsonexpecttype(e, JSONString);
+	expect(strcmp(e->val->s, want) == 0, "%s: expected '%s', got '%s'", e->name, want, e->val->s);
+}
+
+static struct { char *name; int mode; int kind; } quantopts[] = {
+	{"f32",      QMODEF32,      F32},
+	{"lossless", QMODELOSSLESS, Q8_K64},
+	{"balanced", QMODEBALANCED, Q4_K128},
+	{"speed",    QMODESPEED,    Z7_K128},
+	{"compact",  QMODECOMPACT,  D2_5H_K64},
+	{"q8_k64",   QMODEFIXED,    Q8_K64},
+	{"q4_k128",  QMODEFIXED,    Q4_K128},
+	{"z7_k128",  QMODEFIXED,    Z7_K128},
+	{"d2_5h_k64", QMODEFIXED,   D2_5H_K64},
+};
+
+static struct { char *name; int mode; } mtpopts[] = {
+	{"q8", MTPQ8},
+	{"q4", MTPQ4},
+	{"q3", MTPQ3},
+};
+
+static void
+argparse(int argc, char **argv)
+{
+	char *qstr, *mstr;
+	int i;
+
+	ARGBEGIN {
+	case 'q':
+		qstr = EARGF(usage());
+		for(i = 0; i < nelem(quantopts); i++){
+			if(cistrcmp(qstr, quantopts[i].name) == 0){
+				quantmode = quantopts[i].mode;
+				quantkind = quantopts[i].kind;
+				break;
+			}
+		}
+		if(i == nelem(quantopts))
+			sysfatal("unsupported quantization type: %s", qstr);
+		break;
+	case 'M':
+		mstr = EARGF(usage());
+		for(i = 0; i < nelem(mtpopts); i++){
+			if(cistrcmp(mstr, mtpopts[i].name) == 0){
+				mtpmode = mtpopts[i].mode;
+				mtpexplicit = 1;
+				break;
+			}
+		}
+		if(i == nelem(mtpopts))
+			sysfatal("unsupported MTP quantization type: %s", mstr);
+		break;
+	case 't':
+		nworkers = atoi(EARGF(usage()));
+		if(nworkers < 1)
+			nworkers = 1;
+		if(nworkers > 64)
+			nworkers = 64;
+		break;
+	default:
+		usage();
+	} ARGEND
+
+	if(argc != 2)
+		usage();
+	inpath = argv[0];
+	outpath = argv[1];
+}
+
+static void
+inpathresolve(void)
+{
+	int fd;
+
+	fd = pathopen("/lib/ai/safetensors", &inpath, "config.json");
+	if(fd < 0)
+		sysfatal("unable to find valid model directory or config.json for %s", inpath);
+	close(fd);
+}
+
+static void
+modelinit(void)
+{
+	memset(&ai, 0, sizeof(ai));
+	ai.arch = (u32int)-1;
+	ai.° = -1;
+	ai.reppen = -1;
+	ai.partial_rotary_factor = 1.0f;
+}
+
+enum {
+	CArch, CBos, CEos, CDHead, CHiddenAct, CDmodel, CDff, CMaxNSeq,
+	CModelType, CNHeads, CNLayers, CNKVHeads, CRmsNormε, CRopeθ, CRopeFactor, CTiedEmbed, CNVocab,
+	CBool, CDecSparse, CLinKernel, CLinDK, CLinNKH, CLinNVH, CLinDV,
+	CMoeDff, CMtpLayers, CNExp, CNExpTok, CSharedDff
+};
+
+static int haslayertypes;
+static u32int cfglinkernel, cfglindk, cfglinnkheads, cfglindv, cfglinnvheads;
+static u32int cfgsparsestep;
+
+#include "cfgtable.h"
+
+static void
+jsonfileload(char *which, JSON **out)
+{
+	char path[512], *buf;
+	int fd, n;
+	Dir *d;
+
+	snprint(path, sizeof path, "%s/%s.json", inpath, which);
+	fd = open(path, OREAD);
+	expect(fd >= 0, "unable to open %s: %r", path);
+
+	d = dirfstat(fd);
+	expect(d != nil, "dirfstat failed on %s: %r", path);
+	n = (int)d->length;
+	free(d);
+	expect(n > 0 && n <= 32 * 1024 * 1024, "%s.json size out of range: %d", which, n);
+
+	buf = malloc(n + 1);
+	expect(buf != nil, "oom reading %s.json", which);
+	expect(readn(fd, buf, n) == n, "failed to read %s.json: %r", which);
+	buf[n] = 0;
+	close(fd);
+
+	*out = jsonparse(buf);
+	free(buf);
+	expect(*out != nil && (*out)->t == JSONObject, "%s.json invalid or root is not an object", which);
+}
+
+static void
+configsetarch(int arch)
+{
+	if(ai.arch == (u32int)-1)
+		ai.arch = arch;
+	else if(ai.arch != arch)
+		sysfatal("conflicting architecture specifications in config.json");
+}
+
+static int
+archfromstr(char *s)
+{
+	if(strstr(s, "Qwen2_5") != nil || strcmp(s, "qwen2_5") == 0 || strstr(s, "Qwen2") != nil || strcmp(s, "qwen2") == 0) return AQWEN2;
+	if(strstr(s, "Qwen3_5") != nil || strstr(s, "qwen3_5") != nil) return AQWEN35;
+	if(strstr(s, "Qwen3") != nil || strcmp(s, "qwen3") == 0|| strcmp(s, "qwen3_moe") == 0) return AQWEN3;
+	return -1;
+}
+
+static void
+configkeyset(JSONEl *e)
+{
+	u64int w[4];
+	CfgEntry *k;
+	int a, idx;
+	JSONEl *el;
+
+	if(strcmp(e->name, "text_config") == 0){
+		jsonexpecttype(e, JSONObject);
+		for(el = e->val->first; el != nil; el = el->next)
+			configkeyset(el);
+		return;
+	}
+	if(strcmp(e->name, "layer_types") == 0){
+		jsonexpecttype(e, JSONArray);
+		idx = 0;
+		for(el = e->val->first; el != nil && idx < nelem(ai.layer_types); el = el->next){
+			if(el->val != nil && el->val->t == JSONString){
+				if(strcmp(el->val->s, "linear_attention") == 0)
+					ai.layer_types[idx] = LAYER_LINEAR_ATTN;
+				else
+					ai.layer_types[idx] = LAYER_FULL_ATTN;
+			}
+			idx++;
+		}
+		haslayertypes = 1;
+		return;
+	}
+	if(strcmp(e->name, "mlp_only_layers") == 0){
+		jsonexpecttype(e, JSONArray);
+		for(el = e->val->first; el != nil; el = el->next)
+			expect(el->val != nil && el->val->t == JSONNumber, "mlp_only_layers element not number");
+		return;
+	}
+	if(strcmp(e->name, "rope_parameters") == 0){
+		jsonexpecttype(e, JSONObject);
+		for(el = e->val->first; el != nil; el = el->next){
+			if(strcmp(el->name, "rope_theta") == 0){
+				jsonexpecttype(el, JSONNumber);
+				ai.ropeθ = el->val->n;
+			} else if(strcmp(el->name, "partial_rotary_factor") == 0){
+				jsonexpecttype(el, JSONNumber);
+				ai.partial_rotary_factor = el->val->n;
+			}
+		}
+		return;
+	}
+
+	memset(w, 0, sizeof w);
+	strncpy((char*)w, e->name, 31);
+
+	k = &config.table[((w[0] ^ w[1]) * CFGHASH_MULT) >> CFGHASH_SHIFT];
+	if(w[0] != k->w[0] || w[1] != k->w[1] || w[2] != k->w[2] || w[3] != k->w[3])
+		sysfatal("unrecognized key in config.json: %s", e->name);
+
+	if(k->flag == CBool){
+		jsonexpecttype(e, JSONBool);
+		if(k->ptr != nil)
+			*(u32int*)k->ptr = (e->val->n != 0.0);
+		return;
+	}
+
+	if(k->ptr != nil){
+		if(k->flag & CFG_FLOAT)
+			*(float*)k->ptr = e->val->n;
+		else
+			*(u32int*)k->ptr = (u32int)e->val->n;
+		return;
+	}
+
+	switch(k->flag){
+	case -1:
+		break;
+	case CArch:
+		expect(e->val->t == JSONArray && e->val->first != nil && e->val->first->val->t == JSONString && e->val->first->next == nil, "invalid architectures JSON");
+		a = archfromstr(e->val->first->val->s);
+		expect(a >= 0, "unrecognized architecture: %s", e->val->first->val->s);
+		configsetarch(a);
+		break;
+	case CModelType:
+		jsonexpecttype(e, JSONString);
+		a = archfromstr(e->val->s);
+		expect(a >= 0, "unknown model_type: %s", e->val->s);
+		configsetarch(a);
+		break;
+	case CHiddenAct:
+		jsonexpecttype(e, JSONString);
+		expect(strcmp(e->val->s, "silu") == 0, "unsupported hidden_act: %s", e->val->s);
+		break;
+	default:
+		sysfatal("unhandled config flag %d for key %s", k->flag, e->name);
+	}
+}
+
+static void
+configparse(void)
+{
+	JSONEl *e;
+
+	jsonfileload("config", &config.j);
+	for(e = config.j->first; e != nil; e = e->next)
+		configkeyset(e);
+	jsonfree(config.j);
+	config.j = nil;
+
+	if(ai.dhead == 0)
+		ai.dhead = ai.dmodel / ai.nheads;
+
+	if(cfglinkernel > 0)
+		ai.linear_kernel = cfglinkernel;
+	if(cfglindv > 0)
+		ai.linear_d_v = cfglindv;
+	if(cfglinnvheads > 0)
+		ai.linear_nvheads = cfglinnvheads;
+	if(cfglinnvheads > 0 && cfglindv > 0){
+		ai.linear_val_dim = cfglinnvheads * cfglindv;
+		if(cfglinnkheads > 0 && cfglindk > 0)
+			ai.linear_conv_dim = 2 * cfglinnkheads * cfglindk + ai.linear_val_dim;
+	}
+}
+
+static void
+configvalidate(void)
+{
+	expect(ai.arch != (u32int)-1, "no arch specified");
+	expect(ai.dmodel > 0 && (ai.dff > 0 || ai.moe_dff > 0) && ai.dhead > 0 && ai.nlayers > 0, "invalid dimensions");
+	expect(ai.nheads > 0 && ai.nkvheads > 0 && ai.nvocab > 0 && ai.maxseq > 0, "invalid head/vocab config");
+	expect(ai.nheads % ai.nkvheads == 0, "GQA error: nheads (%ud) not divisible by nkvheads (%ud)", ai.nheads, ai.nkvheads);
+	expect(ai.rmsnormε > 0.0f && ai.ropeθ > 0.0f, "invalid norm/rope parameters");
+	expect(ai.dhead % 8 == 0, "dhead (%ud) not aligned to 8-element AVX2 vector boundary", ai.dhead);
+}
+
+typedef struct MergeNode MergeNode;
+struct MergeNode {
+	u32int rtoken, rank;
+	MergeNode *next;
+};
+
+typedef struct VocabHash VocabHash;
+struct VocabHash {
+	u32int id;
+	VocabHash *next;
+};
+
+static struct {
+	char *strpool;
+	u32int nstrpool, *tokoff;
+	MergeNode **csr;
+	VocabHash **htbl;
+	u32int hmask;
+} tokenizer;
+
+static u32int
+strhash(char *s)
+{
+	u32int h;
+
+	for(h = 2166136261U; *s; s++)
+		h = (h ^ (uchar)*s) * 16777619U;
+	return h;
+}
+
+static void
+vocabhashinit(void)
+{
+	u32int sz = 1;
+
+	while(sz < ai.nvocab * 2)
+		sz <<= 1;
+	tokenizer.hmask = sz - 1;
+	tokenizer.htbl = calloc(sz, sizeof(VocabHash*));
+	expect(tokenizer.htbl != nil, "vocab hash table allocation failed");
+}
+
+static u32int
+vocablookup(char *s)
+{
+	u32int h = strhash(s) & tokenizer.hmask;
+	VocabHash *e;
+
+	for(e = tokenizer.htbl[h]; e != nil; e = e->next)
+		if(strcmp(tokenizer.strpool + tokenizer.tokoff[e->id], s) == 0)
+			return e->id;
+	return (u32int)-1;
+}
+
+static void
+tokenadd(u32int id, char *s)
+{
+	u32int len, h;
+	VocabHash *node;
+
+	expect(id < ai.nvocab, "token ID %ud exceeds nvocab %ud", id, ai.nvocab);
+	expect(tokenizer.tokoff[id] == (u32int)-1, "duplicate token ID %ud", id);
+
+	len = strlen(s) + 1;
+	expect(tokenizer.nstrpool + len <= ai.nvocab * 32, "strpool overflow");
+
+	tokenizer.tokoff[id] = tokenizer.nstrpool;
+	memmove(tokenizer.strpool + tokenizer.nstrpool, s, len);
+	tokenizer.nstrpool += len;
+
+	node = malloc(sizeof(VocabHash));
+	expect(node != nil, "vocab hash node allocation failed");
+	node->id = id;
+	h = strhash(s) & tokenizer.hmask;
+	node->next = tokenizer.htbl[h];
+	tokenizer.htbl[h] = node;
+}
+
+static char *addedbools[] = {
+	"single_word", "lstrip", "rstrip", "normalized", "special",
+};
+
+static void
+tokextractaddedtoken(JSON *v)
+{
+	JSONEl *e;
+	u32int id = 0;
+	char *tok = nil;
+	int i, hasid = 0;
+
+	expect(v != nil && v->t == JSONObject, "added_tokens entry not an object");
+
+	for(e = v->first; e != nil; e = e->next){
+		if(strcmp(e->name, "id") == 0){
+			jsonexpecttype(e, JSONNumber);
+			id = (u32int)e->val->n;
+			expect(id < ai.nvocab, "added token ID %ud exceeds nvocab", id);
+			hasid = 1;
+		} else if(strcmp(e->name, "content") == 0){
+			jsonexpecttype(e, JSONString);
+			tok = e->val->s;
+		} else {
+			for(i = 0; i < nelem(addedbools); i++){
+				if(strcmp(e->name, addedbools[i]) == 0){
+					jsonexpecttype(e, JSONBool);
+					break;
+				}
+			}
+			if(i == nelem(addedbools))
+				sysfatal("unrecognized key in added_tokens: %s", e->name);
+		}
+	}
+	expect(hasid && tok != nil, "added_token missing id or content");
+	tokenadd(id, tok);
+}
+
+static void
+tokextractvocab(JSON *v)
+{
+	JSONEl *e;
+
+	expect(v != nil && v->t == JSONObject, "model.vocab not an object");
+	for(e = v->first; e != nil; e = e->next){
+		jsonexpecttype(e, JSONNumber);
+		tokenadd((u32int)e->val->n, e->name);
+	}
+}
+
+static void
+tokextractmerge(JSON *v, u32int rank)
+{
+	char *lhs = nil, *rhs = nil, *sp = nil;
+	u32int ltok, rtok;
+	MergeNode *node;
+
+	expect(v != nil, "nil merge entry");
+
+	if(v->t == JSONString){
+		sp = strchr(v->s, ' ');
+		expect(sp != nil, "invalid merge string format: %s", v->s);
+		*sp = '\0';
+		lhs = v->s;
+		rhs = sp + 1;
+	}else if(v->t == JSONArray && v->first != nil && v->first->next != nil){
+		jsonexpecttype(v->first, JSONString);
+		jsonexpecttype(v->first->next, JSONString);
+		lhs = v->first->val->s;
+		rhs = v->first->next->val->s;
+	}else
+		sysfatal("merge entry format unsupported");
+
+	ltok = vocablookup(lhs);
+	rtok = vocablookup(rhs);
+
+	expect(ltok != (u32int)-1 && rtok != (u32int)-1, "unknown merge components: %s + %s", lhs, rhs);
+
+	if(sp != nil)
+		*sp = ' ';
+
+	node = malloc(sizeof(MergeNode));
+	expect(node != nil, "out of memory for merge node");
+	node->rtoken = rtok;
+	node->rank = rank;
+	node->next = tokenizer.csr[ltok];
+	tokenizer.csr[ltok] = node;
+	ai.nmerges++;
+}
+
+static void
+tokextractmodel(JSON *v)
+{
+	JSONEl *e, *m;
+	u32int rank;
+
+	expect(v != nil && v->t == JSONObject, "model not an object");
+
+	for(e = v->first; e != nil; e = e->next){
+		if(strcmp(e->name, "type") == 0)
+			jsonexpectstr(e, "BPE");
+		else if(strcmp(e->name, "vocab") == 0)
+			tokextractvocab(e->val);
+		else if(strcmp(e->name, "merges") == 0){
+			expect(e->val != nil && e->val->t == JSONArray, "model.merges not array");
+			rank = 0;
+			for(m = e->val->first; m != nil; m = m->next)
+				tokextractmerge(m->val, rank++);
+		} else if(strcmp(e->name, "byte_fallback") == 0 || strcmp(e->name, "ignore_merges") == 0 || strcmp(e->name, "fuse_unk") == 0){
+			jsonexpecttype(e, JSONBool);
+			expect(e->val->n == 0.0, "%s unsupported", e->name);
+		} else if(strcmp(e->name, "dropout") == 0 || strcmp(e->name, "unk_token") == 0 || strcmp(e->name, "continuing_subword_prefix") == 0 || strcmp(e->name, "end_of_word_suffix") == 0){
+			expect(e->val->t == JSONNull || (e->val->t == JSONNumber && e->val->n == 0.0) || (e->val->t == JSONString && e->val->s[0] == '\0'), "unsupported token modifier value");
+		} else
+			sysfatal("unrecognized model key: %s", e->name);
+	}
+}
+
+/*
+ * Plan 9 has no PCRE, so tokenizer pre-tokenization regexes are not evaluated
+ * dynamically at runtime. Instead, safetensors.c matches known regex alternation
+ * branches here and records their PRETOK_* bit flags in the .ai header;
+ * loader.c loads ai->pretokflags and tokenizer.c executes hardcoded C matchers.
+ */
+static struct {
+	char *pat;
+	u32int flag;
+} branches[] = {
+	{ "(?i:'s|'t|'re|'ve|'m|'ll|'d)", PRETOK_CONTRACT },
+	{ "[^\\r\\n\\p{L}\\p{N}]?\\p{L}+", PRETOK_LETTERS },
+	{ "[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+", PRETOK_LETTERSM },
+	{ "\\p{N}", PRETOK_NUM1 },
+	{ "\\p{N}{1,3}", PRETOK_NUM3 },
+	{ " ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*", PRETOK_PUNCT },
+	{ " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*", PRETOK_PUNCTM },
+	{ "\\s*[\\r\\n]+", PRETOK_NEWLINE },
+	{ "\\s+(?!\\S)", PRETOK_SPACETRAIL },
+	{ "\\s+", PRETOK_SPACE },
+};
+
+static void
+tokextractsplitpattern(JSON *v)
+{
+	JSONEl *e;
+	char *p, *start, branch[256];
+	int depth, len, i;
+
+	expect(v != nil && v->t == JSONObject, "pattern not an object");
+	for(e = v->first; e != nil; e = e->next){
+		if(strcmp(e->name, "Regex") == 0){
+			jsonexpecttype(e, JSONString);
+			depth = 0;
+			start = e->val->s;
+
+			for(p = start; ; p++){
+				if(*p == '\\' && p[1] != '\0'){ p++; continue; }
+				if(*p == '(') depth++;
+				else if(*p == ')') depth--;
+
+				if((*p == '|' && depth == 0) || *p == '\0'){
+					len = p - start;
+					expect(len < sizeof branch, "regex branch string too long");
+					memmove(branch, start, len);
+					branch[len] = '\0';
+
+					for(i = 0; i < nelem(branches); i++){
+						if(strcmp(branch, branches[i].pat) == 0){
+							ai.pretokflags |= branches[i].flag;
+							break;
+						}
+					}
+					expect(i < nelem(branches), "unsupported pretokenizer regex branch: %s", branch);
+
+					if(*p == '\0') break;
+					start = p + 1;
+				}
+			}
+			expect(ai.pretokflags != 0, "pretokenizer regex returned empty mask");
+		} else
+			sysfatal("unrecognized key in pattern: %s", e->name);
+	}
+}
+
+static void
+tokextractbytelevel(JSON *v)
+{
+	JSONEl *e;
+
+	expect(v != nil && v->t == JSONObject, "bytelevel object expected");
+	for(e = v->first; e != nil; e = e->next){
+		if(strcmp(e->name, "type") == 0)
+			jsonexpectstr(e, "ByteLevel");
+		else if(strcmp(e->name, "add_prefix_space") == 0 || strcmp(e->name, "trim_offsets") == 0 || strcmp(e->name, "use_regex") == 0){
+			jsonexpecttype(e, JSONBool);
+			expect(e->val->n == 0.0, "%s must be false", e->name);
+		} else
+			sysfatal("unrecognized key: %s", e->name);
+	}
+}
+
+static void
+tokextractpretok(JSON *v)
+{
+	JSONEl *e, *p, *item;
+	int idx = 0;
+
+	expect(v != nil && v->t == JSONObject, "pre_tokenizer not an object");
+	for(e = v->first; e != nil; e = e->next){
+		if(strcmp(e->name, "type") == 0)
+			jsonexpectstr(e, "Sequence");
+		else if(strcmp(e->name, "pretokenizers") == 0){
+			expect(e->val != nil && e->val->t == JSONArray, "pretokenizers not array");
+			for(p = e->val->first; p != nil; p = p->next){
+				expect(p->val != nil && p->val->t == JSONObject, "pretokenizer item not object");
+				if(idx == 0){
+					for(item = p->val->first; item != nil; item = item->next){
+						if(strcmp(item->name, "type") == 0) jsonexpectstr(item, "Split");
+						else if(strcmp(item->name, "pattern") == 0) tokextractsplitpattern(item->val);
+						else if(strcmp(item->name, "behavior") == 0) jsonexpectstr(item, "Isolated");
+						else if(strcmp(item->name, "invert") == 0){ jsonexpecttype(item, JSONBool); expect(item->val->n == 0.0, "invert must be false"); }
+					}
+				} else if(idx == 1){
+					tokextractbytelevel(p->val);
+					ai.pretokflags |= PRETOK_BYTE_LEVEL;
+				}
+				idx++;
+			}
+			expect(idx == 2, "expected exactly 2 pretokenizers in sequence, got %d", idx);
+		} else
+			sysfatal("unrecognized key in pre_tokenizer: %s", e->name);
+	}
+}
+
+static void
+tokenizerextract(void)
+{
+	JSON *j;
+	JSONEl *e, *a;
+
+	jsonfileload("tokenizer", &j);
+
+	for(e = j->first; e != nil; e = e->next){
+		if(strcmp(e->name, "version") == 0) jsonexpectstr(e, "1.0");
+		else if(strcmp(e->name, "truncation") == 0 || strcmp(e->name, "padding") == 0) expect(e->val->t == JSONNull || e->val->t == JSONObject, "invalid truncation/padding");
+		else if(strcmp(e->name, "model") == 0) tokextractmodel(e->val);
+		else if(strcmp(e->name, "normalizer") == 0){
+			expect(e->val != nil && e->val->t == JSONObject && e->val->first != nil, "normalizer not object");
+			jsonexpectstr(e->val->first, "NFC");
+		}
+		else if(strcmp(e->name, "pre_tokenizer") == 0) tokextractpretok(e->val);
+		else if(strcmp(e->name, "post_processor") == 0 || strcmp(e->name, "decoder") == 0) tokextractbytelevel(e->val);
+		else if(strcmp(e->name, "added_tokens") == 0){
+			expect(e->val != nil && e->val->t == JSONArray, "added_tokens not array");
+			for(a = e->val->first; a != nil; a = a->next)
+				tokextractaddedtoken(a->val);
+		} else
+			sysfatal("unrecognized key in tokenizer.json: %s", e->name);
+	}
+	jsonfree(j);
+}
+
+static void
+tokenizerparse(void)
+{
+	u32int i, nunused = 0;
+
+	tokenizer.tokoff = malloc(ai.nvocab * sizeof(u32int));
+	memset(tokenizer.tokoff, 0xFF, ai.nvocab * sizeof(u32int));
+
+	tokenizer.strpool = malloc(ai.nvocab * 32);
+	tokenizer.nstrpool = 0;
+	tokenizer.csr = calloc(ai.nvocab, sizeof(MergeNode*));
+
+	vocabhashinit();
+	tokenizerextract();
+
+	for(i = 0; i < ai.nvocab; i++)
+		if(tokenizer.tokoff[i] == (u32int)-1)
+			nunused++;
+	expect(nunused < 1000, "too many unpopulated vocab slots (%ud)", nunused);
+}
+
+typedef struct Shard Shard;
+struct Shard {
+	char *name;
+	int fd;
+};
+
+typedef struct STTensor STTensor;
+struct STTensor {
+	char *name;
+	int shardidx;
+	u32int dtype, ndim, shape[4];
+	u64int offstart, offend;
+};
+
+enum { MAXSHARDS = 256 };
+
+static struct {
+	JSON *indexj;
+	Shard shards[MAXSHARDS];
+	int nshards;
+	STTensor *tensors;
+	u32int ntensors, tcap;
+} st;
+
+static STTensor*
+sttensorfind(char *name)
+{
+	u32int i;
+
+	for(i = 0; i < st.ntensors; i++)
+		if(strcmp(st.tensors[i].name, name) == 0)
+			return &st.tensors[i];
+	return nil;
+}
+
+static STTensor*
+sttensorfindfmt(char *fmt, ...)
+{
+	va_list arg;
+	char buf[256];
+
+	va_start(arg, fmt);
+	vsnprint(buf, sizeof buf, fmt, arg);
+	va_end(arg);
+	return sttensorfind(buf);
+}
+
+static STTensor*
+checktensor(char *fmt, ...)
+{
+	va_list arg;
+	char buf[256];
+	STTensor *t;
+
+	va_start(arg, fmt);
+	vsnprint(buf, sizeof buf, fmt, arg);
+	va_end(arg);
+	t = sttensorfind(buf);
+	expect(t != nil, "missing expected tensor: %s", buf);
+	return t;
+}
+
+static int
+shardadd(char *name)
+{
+	int i;
+
+	for(i = 0; i < st.nshards; i++)
+		if(strcmp(st.shards[i].name, name) == 0)
+			return i;
+	expect(st.nshards < MAXSHARDS, "exceeded max %d shards", MAXSHARDS);
+	st.shards[st.nshards].name = strdup(name);
+	st.shards[st.nshards].fd = -1;
+	return st.nshards++;
+}
+
+static struct { char *name; u32int type; } dtypes[] = {
+	{"F32", F32}, {"F16", F16}, {"BF16", BF16}, {"I32", I32}, {"I8", I8}
+};
+
+static void
+stheaderparse(int sidx)
+{
+	char path[512], *hdrbuf;
+	uchar lenbuf[8];
+	u64int hdrlen, dataoff;
+	JSON *j;
+	JSONEl *e, *dim, *off, *s;
+	STTensor *t;
+	vlong n;
+	int i;
+
+	snprint(path, sizeof path, "%s/%s", inpath, st.shards[sidx].name);
+	st.shards[sidx].fd = open(path, OREAD);
+	expect(st.shards[sidx].fd >= 0, "unable to open shard file %s: %r", st.shards[sidx].name);
+
+	expect(readn(st.shards[sidx].fd, lenbuf, 8) == 8, "failed to read length from %s: %r", st.shards[sidx].name);
+	hdrlen = GBIT64(lenbuf);
+	dataoff = 8 + hdrlen;
+
+	hdrbuf = malloc(hdrlen + 1);
+	expect(hdrbuf != nil, "oom reading safetensors header");
+	n = readn(st.shards[sidx].fd, hdrbuf, hdrlen);
+	expect(n == (vlong)hdrlen, "short read on JSON header in %s", st.shards[sidx].name);
+	hdrbuf[hdrlen] = '\0';
+
+	j = jsonparse(hdrbuf);
+	free(hdrbuf);
+	expect(j != nil && j->t == JSONObject, "malformed JSON header in %s", st.shards[sidx].name);
+
+	for(e = j->first; e != nil; e = e->next){
+		if(strcmp(e->name, "__metadata__") == 0)
+			continue;
+
+		if(st.ntensors >= st.tcap){
+			st.tcap = st.tcap ? st.tcap * 2 : 256;
+			st.tensors = realloc(st.tensors, st.tcap * sizeof(STTensor));
+		}
+
+		t = &st.tensors[st.ntensors++];
+		memset(t, 0, sizeof(*t));
+		t->name = strdup(e->name);
+		t->shardidx = sidx;
+
+		for(dim = e->val->first; dim != nil; dim = dim->next){
+			if(strcmp(dim->name, "dtype") == 0){
+				jsonexpecttype(dim, JSONString);
+				for(i = 0; i < nelem(dtypes); i++){
+					if(strcmp(dim->val->s, dtypes[i].name) == 0){
+						t->dtype = dtypes[i].type;
+						break;
+					}
+				}
+				expect(i < nelem(dtypes), "unsupported safetensors dtype: %s", dim->val->s);
+			} else if(strcmp(dim->name, "shape") == 0){
+				for(s = dim->val->first; s != nil; s = s->next){
+					jsonexpecttype(s, JSONNumber);
+					t->shape[t->ndim++] = (u32int)s->val->n;
+				}
+			} else if(strcmp(dim->name, "data_offsets") == 0){
+				off = dim->val->first;
+				jsonexpecttype(off, JSONNumber);
+				jsonexpecttype(off->next, JSONNumber);
+				t->offstart = dataoff + (u64int)off->val->n;
+				t->offend = dataoff + (u64int)off->next->val->n;
+			}
+		}
+	}
+	jsonfree(j);
+	close(st.shards[sidx].fd);
+	st.shards[sidx].fd = -1;
+}
+
+static void
+stindexparse(void)
+{
+	JSONEl *e, *w;
+
+	for(e = st.indexj->first; e != nil; e = e->next){
+		if(strcmp(e->name, "weight_map") == 0){
+			expect(e->val != nil && e->val->t == JSONObject, "weight_map not object");
+			for(w = e->val->first; w != nil; w = w->next){
+				jsonexpecttype(w, JSONString);
+				shardadd(w->val->s);
+			}
+		}
+	}
+}
+
+static char *fullattn[] = {"q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight"};
+static char *biasattn[] = {"q_proj.bias", "k_proj.bias", "v_proj.bias"};
+static char *linattn[]  = {"in_proj_qkv.weight", "in_proj_z.weight", "in_proj_a.weight", "in_proj_b.weight", "conv1d.weight", "dt_bias", "A_log", "norm.weight", "out_proj.weight"};
+static char *mlpnames[] = {"gate_proj.weight", "up_proj.weight", "down_proj.weight"};
+
+static void
+safetensorsinit(void)
+{
+	char path[512];
+	Dir *d;
+	int i;
+
+	snprint(path, sizeof path, "%s/model.safetensors.index.json", inpath);
+	d = dirstat(path);
+	if(d != nil){
+		free(d);
+		jsonfileload("model.safetensors.index", &st.indexj);
+		stindexparse();
+		jsonfree(st.indexj);
+		st.indexj = nil;
+	} else
+		shardadd("model.safetensors");
+
+	for(i = 0; i < st.nshards; i++)
+		stheaderparse(i);
+}
+
+static int outfd = -1;
+
+static u32int
+lookupspecial(char *alt1, char *alt2)
+{
+	u32int tok = vocablookup(alt1);
+	return (tok != (u32int)-1) ? tok : vocablookup(alt2);
+}
+
+static void
+headeremit(void)
+{
+	uchar buf[4096], *p;
+	u32int imstart, imend, thinkstart, thinkend, hasbias, hasqknorm, layer, full0;
+	float temp, topp, reppen;
+
+	char path[512];
+
+	if(outpath[0] == '/' || outpath[0] == '.')
+		snprint(path, sizeof path, "%s", outpath);
+	else
+		snprint(path, sizeof path, "/lib/ai/model/%s", outpath);
+	outfd = create(path, OWRITE, 0666);
+	expect(outfd >= 0, "unable to create output model %s: %r", path);
+
+	memset(buf, 0, sizeof buf);
+	p = buf;
+
+	memmove(p, "NOAI", 4); p += 4;
+	putu32s(&p, 1, 3);
+
+	imstart = vocablookup("<|im_start|>");
+	imend = vocablookup("<|im_end|>");
+	thinkstart = lookupspecial("<think>", "<|thought|>");
+	if(thinkstart == (u32int)-1)
+		thinkstart = vocablookup("<|think|>");
+	thinkend = lookupspecial("</think>", "</thought>");
+
+	reppen = (ai.reppen < 1.0f) ? 1.0f : ai.reppen;
+	topp = (ai.topp <= 0.0f) ? 0.8f : ai.topp;
+	temp = (ai.° <= 0.0f) ? 0.7f : ai.°;
+
+	full0 = 0;
+	for(layer = 0; layer < ai.nlayers; layer++){
+		if(ai.layer_types[layer] == LAYER_FULL_ATTN){
+			full0 = layer;
+			break;
+		}
+	}
+	hasbias = (sttensorfindfmt("%s.layers.%ud.self_attn.q_proj.bias", prefix, full0) != nil);
+	hasqknorm = (sttensorfindfmt("%s.layers.%ud.self_attn.q_norm.weight", prefix, full0) != nil);
+
+	putu32s(&p, 37,
+		ai.arch, ai.dmodel, ai.dff, ai.nlayers, ai.nheads, ai.nkvheads, ai.dhead, ai.nvocab, ai.maxseq,
+		ai.bos, ai.eos, imstart, imend, thinkstart, thinkend,
+		*(u32int*)&ai.rmsnormε, *(u32int*)&ai.ropeθ, *(u32int*)&reppen, *(u32int*)&topp, *(u32int*)&temp, ai.topk ? ai.topk : 20,
+		ai.pretokflags, tokenizer.nstrpool, ai.nmerges, st.ntensors, ai.tiedembed, hasbias, hasqknorm,
+		ai.linear_conv_dim, ai.linear_val_dim, ai.linear_nvheads, ai.linear_kernel, ai.linear_d_v,
+		ai.nexperts, ai.nexperts_used, ai.moe_dff, ai.norm_topk_prob);
+
+	for(layer = 0; layer < 128; layer++)
+		*p++ = (layer < ai.nlayers) ? ai.layer_types[layer] : 0;
+	for(layer = 0; layer < 128; layer++)
+		*p++ = (layer < ai.nlayers) ? ai.layer_moe[layer] : 0;
+
+	putu32s(&p, 5, *(u32int*)&ai.partial_rotary_factor, ai.attn_output_gate, ai.shared_dff, ai.mtp_nlayers, ai.mtp_dedicated_embed);
+
+	expect(write(outfd, buf, sizeof buf) == sizeof buf, "headeremit write failed: %r");
+}
+
+static void
+vocabemit(void)
+{
+	uchar *buf, *p;
+	u32int i, sz = ai.nvocab * 4;
+
+	print("emitting vocabulary rules...\n");
+	if(tokenizer.nstrpool > 0)
+		expect(write(outfd, tokenizer.strpool, tokenizer.nstrpool) == (vlong)tokenizer.nstrpool, "vocabemit strpool write failed: %r");
+
+	buf = malloc(sz);
+	p = buf;
+	for(i = 0; i < ai.nvocab; i++)
+		putu32s(&p, 1, tokenizer.tokoff[i]);
+
+	expect(write(outfd, buf, sz) == (vlong)sz, "vocabemit tokoff write failed: %r");
+}
+
+static void
+bytetableemit(void)
+{
+	uchar buf[256 * 4], *p = buf;
+	char s[8];
+	u32int i, tok;
+	int n;
+	Rune r;
+
+	print("emitting byte-to-token map...\n");
+	n = 0;
+	for(i = 0; i < 256; i++){
+		r = (Rune)i;
+		if(!((i >= '!' && i <= '~') || (i >= 0xA1 && i <= 0xAC) || (i >= 0xAE && i <= 0xFF)))
+			r = (Rune)(256 + n++);
+
+		s[runetochar(s, &r)] = '\0';
+		tok = vocablookup(s);
+		putu32s(&p, 1, (tok != (u32int)-1) ? tok : i);
+	}
+	expect(write(outfd, buf, sizeof(buf)) == sizeof(buf), "bytetotokemit write failed: %r");
+}
+
+static void
+mergesemit(void)
+{
+	u32int *csroff, i, total = 0, target;
+	uchar *buf, *p;
+	MergeNode *m;
+	char merged[1024];
+	vlong pos, pad;
+
+	print("emitting merge rules...\n");
+	csroff = malloc((ai.nvocab + 1) * sizeof(u32int));
+	for(i = 0; i < ai.nvocab; i++){
+		csroff[i] = total;
+		for(m = tokenizer.csr[i]; m != nil; m = m->next)
+			total++;
+	}
+	csroff[ai.nvocab] = total;
+	expect(total == ai.nmerges, "merge count mismatch");
+
+	buf = malloc((ai.nvocab + 1) * 4);
+	p = buf;
+	for(i = 0; i <= ai.nvocab; i++)
+		putu32s(&p, 1, csroff[i]);
+
+	expect(write(outfd, buf, (ai.nvocab + 1) * 4) == (vlong)((ai.nvocab + 1) * 4), "csroff write failed: %r");
+
+	if(total > 0){
+		buf = malloc(total * 12);
+		p = buf;
+		for(i = 0; i < ai.nvocab; i++){
+			for(m = tokenizer.csr[i]; m != nil; m = m->next){
+				snprint(merged, sizeof merged, "%s%s", &tokenizer.strpool[tokenizer.tokoff[i]], &tokenizer.strpool[tokenizer.tokoff[m->rtoken]]);
+				target = vocablookup(merged);
+				expect(target != -1, "merged vocab entry %s not found", merged);
+				putu32s(&p, 3, m->rtoken, m->rank, target);
+			}
+		}
+		expect(write(outfd, buf, total * 12) == (vlong)(total * 12), "merges write failed: %r");
+	}
+
+	pos = 4096 + tokenizer.nstrpool + (vlong)ai.nvocab * 4 + 1024 + (vlong)(ai.nvocab + 1) * 4 + (vlong)ai.nmerges * 12;
+	pad = ((pos + 63) & ~63) - pos;
+	if(pad > 0){
+		buf = calloc(1, pad);
+		expect(write(outfd, buf, pad) == pad, "merge padding write failed: %r");
+	}
+	print("merge rules emitted.\n");
+}
+
+static float
+tensorrhtk(Tensor *t)
+{
+	int r, c, rows = t->rows, cols = t->cols, step;
+	float *rowbuf, tmp[32];
+	double m2 = 0.0, m4 = 0.0;
+	vlong n = 0, rowbytes;
+
+	if(rows < 1 || cols < 32 || (cols & 31) != 0)
+		return 3.0f;
+	rowbytes = (vlong)cols * tensorbytes(t->kind, 1, 1);
+	rowbuf = malloc((vlong)cols * sizeof(float));
+	expect(rowbuf != nil, "oom in tensorrhtk");
+
+	/* Sample up to 256 rows for fast exact kurtosis estimation without double-reading disk */
+	step = (rows > 256) ? (rows / 256) : 1;
+	for(r = 0; r < rows; r += step){
+		tensorcopyf32(rowbuf, (uchar*)t->data + (vlong)r * rowbytes, t->kind, cols);
+		for(c = 0; c < cols; c += 32){
+			int i;
+			rht32(tmp, rowbuf + c);
+			for(i = 0; i < 32; i++){
+				double v = (double)tmp[i];
+				double v2 = v * v;
+				m2 += v2;
+				m4 += v2 * v2;
+				n++;
+			}
+		}
+	}
+	free(rowbuf);
+	if(n == 0 || m2 <= 1e-30)
+		return 3.0f;
+	m2 /= (double)n;
+	m4 /= (double)n;
+	return (float)(m4 / (m2 * m2));
+}
+
+static int
+shapefitsv3(int kind, int rows, int cols)
+{
+	if((rows & 15) != 0)
+		return 0;
+	if(kind == Q8_K64 || kind == D2_5H_K64)
+		return (cols & 63) == 0;
+	if(kind == Q4_K128 || kind == Z7_K128)
+		return (cols & 127) == 0;
+	return 0;
+}
+
+static int
+v3fallback(int target, int rows, int cols)
+{
+	if(shapefitsv3(target, rows, cols))
+		return target;
+	if((rows & 15) == 0 && (cols & 63) == 0)
+		return Q8_K64;
+	return BF16;
+}
+
+static int nfullattn;
+static int fullattnidx[nelem(ai.layer_types)];
+
+static void
+layerrolesinit(void)
+{
+	u32int l;
+
+	nfullattn = 0;
+	for(l = 0; l < ai.nlayers && l < nelem(fullattnidx); l++){
+		if(ai.layer_types[l] == LAYER_FULL_ATTN)
+			fullattnidx[l] = nfullattn++;
+		else
+			fullattnidx[l] = -1;
+	}
+}
+
+static int
+tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
+{
+	int rows, cols, target;
+	int isfirst, issecond, islast;
+	float frac;
+
+	if(quantmode == QMODEF32)
+		return F32;
+	if(st->ndim < 2)
+		return F32;
+
+	rows = (int)st->shape[0];
+	cols = (int)st->shape[st->ndim - 1];
+
+	if(strstr(name, "norm") != nil || strstr(name, "bias") != nil)
+		return F32;
+	if(strstr(name, "A_log") != nil || strstr(name, "dt_bias") != nil || strstr(name, "conv1d") != nil || strstr(name, "shared_expert_gate") != nil)
+		return F32;
+	if(strstr(name, "in_proj_a") != nil || strstr(name, "in_proj_b") != nil || strstr(name, "mtp.fc.") != nil)
+		return F32;
+
+	if(strstr(name, "embed_tokens") != nil || strstr(name, "mlp.gate.") != nil)
+		return (quantmode != QMODEFIXED) ? BF16 : F32;
+
+	if(quantmode == QMODEFIXED){
+		if(strstr(name, "lm_head.") != nil)
+			return v3fallback(Q8_K64, rows, cols);
+		return v3fallback(quantkind, rows, cols);
+	}
+
+	if(strncmp(name, "mtp.layers.", 11) == 0 || strstr(name, ".mtp.layers.") != nil){
+		if(quantmode == QMODELOSSLESS && !mtpexplicit)
+			target = Q8_K64;
+		else if(strstr(name, "self_attn.") != nil || strstr(name, "shared_expert.") != nil || strstr(name, "linear_attn.") != nil)
+			target = Q8_K64;
+		else if(mtpexplicit && mtpmode == MTPQ8)
+			target = Q8_K64;
+		else if(mtpexplicit && mtpmode == MTPQ3)
+			target = Z7_K128;
+		else
+			target = Q4_K128;
+		return v3fallback(target, rows, cols);
+	}
+
+	if(strstr(name, "lm_head.") != nil){
+		if(quantmode == QMODELOSSLESS || quantmode == QMODEBALANCED)
+			target = Q8_K64;
+		else
+			target = Q4_K128;
+		return v3fallback(target, rows, cols);
+	}
+
+	isfirst = (layer == 0);
+	issecond = (layer == 1);
+	islast = (ai.nlayers > 0 && layer == (int)ai.nlayers - 1);
+	frac = (layer >= 0 && ai.nlayers > 0) ? ((float)layer / (float)ai.nlayers) : 0.0f;
+
+	if(quantmode == QMODELOSSLESS || isfirst){
+		target = Q8_K64;
+	} else if(strstr(name, "self_attn.") != nil || strstr(name, "linear_attn.") != nil || strstr(name, "shared_expert.") != nil){
+		/* Uniform Q8_K64 layer spine across all tiers */
+		target = Q8_K64;
+	} else {
+		/* Routed experts (mlp.experts.*) and Dense MLP */
+		if(quantmode == QMODEBALANCED){
+			target = Q4_K128;
+		} else if(issecond || islast){
+			target = Q4_K128;
+		} else if(quantmode == QMODECOMPACT){
+			int isdown = (strstr(name, "down_proj") != nil);
+			float lo = isdown ? 0.45f : 0.15f;
+			if(frac >= lo && frac < 0.875f && rhtk <= 4.5f)
+				target = D2_5H_K64;
+			else
+				target = Z7_K128;
+		} else {
+			target = Z7_K128;
+		}
+	}
+
+	return v3fallback(target, rows, cols);
+}
+
+static int
+needsrhtk(char *name, int layer)
+{
+	float frac;
+
+	if(quantmode != QMODECOMPACT)
+		return 0;
+	if(strncmp(name, "mtp.layers.", 11) == 0 || strstr(name, ".mtp.layers.") != nil)
+		return 0;
+	if(layer <= 1 || (ai.nlayers > 0 && layer >= (int)ai.nlayers - 1))
+		return 0;
+	if(strstr(name, "self_attn.") != nil || strstr(name, "linear_attn.") != nil || strstr(name, "shared_expert.") != nil)
+		return 0;
+	if(strstr(name, "lm_head.") != nil || strstr(name, "embed_tokens") != nil || strstr(name, "mlp.gate.") != nil)
+		return 0;
+	frac = (ai.nlayers > 0) ? ((float)layer / (float)ai.nlayers) : 0.0f;
+	if(strstr(name, "down_proj") != nil)
+		return frac >= 0.45f && frac < 0.875f;
+	return frac >= 0.15f && frac < 0.875f;
+}
+
+enum {
+	EMITWIN   = 512,
+	READWIN   = 256,
+	OUTBUFSZ  = 4 * 1024 * 1024,
+	READBYTES = 512 * 1024 * 1024,
+	NREADERS  = 16,
+	RAW_EMPTY   = 0,
+	RAW_READING = 1,
+	RAW_READY   = 2,
+	RAW_CLAIMED = 3,
+};
+
+typedef struct EmitJob EmitJob;
+struct EmitJob {
+	int quant;
+	int layer;
+	STTensor *a;
+};
+
+typedef struct RawJob RawJob;
+struct RawJob {
+	Tensor a;
+	vlong bytes;
+};
+
+static struct {
+	Lock lk;
+	EmitJob *jobs;
+	int njobs;
+	int cap;
+	int nextread;
+	int rawbase;
+	int nextwrite;
+	int lastlayer;
+	vlong readbytes;
+	int rawstate[READWIN];
+	RawJob raw[READWIN];
+	int done[EMITWIN];
+	Tensor out[EMITWIN];
+	int nrunning;
+} epool;
+
+typedef struct OutBuf OutBuf;
+struct OutBuf {
+	int fd;
+	uchar *buf;
+	vlong pos;
+	vlong cap;
+};
+
+static OutBuf outb;
+
+static void
+writeall(int fd, void *buf, vlong n)
+{
+	uchar *p;
+	vlong left;
+	long w, chunk;
+
+	p = buf;
+	left = n;
+	while(left > 0){
+		chunk = left > 1048576 ? 1048576 : (long)left;
+		w = write(fd, p, chunk);
+		if(w <= 0)
+			sysfatal("writeall: write failed: %r");
+		p += w;
+		left -= w;
+	}
+}
+
+static void
+outbufinit(OutBuf *ob, int fd)
+{
+	ob->fd = fd;
+	ob->cap = OUTBUFSZ;
+	ob->pos = 0;
+	ob->buf = malloc(ob->cap);
+	expect(ob->buf != nil, "oom allocating output buffer");
+}
+
+static void
+outbufflush(OutBuf *ob)
+{
+	if(ob->pos > 0){
+		writeall(ob->fd, ob->buf, ob->pos);
+		ob->pos = 0;
+	}
+}
+
+static void
+outbufwrite(OutBuf *ob, void *data, vlong n)
+{
+	uchar *p;
+	vlong space;
+
+	p = data;
+	if(ob->pos + n <= ob->cap){
+		memmove(ob->buf + ob->pos, p, n);
+		ob->pos += n;
+		return;
+	}
+	if(ob->pos > 0){
+		space = ob->cap - ob->pos;
+		memmove(ob->buf + ob->pos, p, space);
+		ob->pos = ob->cap;
+		outbufflush(ob);
+		p += space;
+		n -= space;
+	}
+	if(n >= ob->cap){
+		writeall(ob->fd, p, n);
+		return;
+	}
+	if(n > 0){
+		memmove(ob->buf, p, n);
+		ob->pos = n;
+	}
+}
+
+static void
+outbufwritetensor(OutBuf *ob, Tensor *t)
+{
+	uchar hdr[64], *p;
+	vlong bytes, padded, pad;
+	static uchar zero[64];
+
+	p = hdr;
+	memset(hdr, 0, sizeof(hdr));
+	putu32s(&p, 3, t->kind, t->rows, t->cols);
+	outbufwrite(ob, hdr, sizeof(hdr));
+
+	bytes = tensorbytes(t->kind, t->rows, t->cols);
+	outbufwrite(ob, t->data, bytes);
+
+	padded = (bytes + 63) & ~63ULL;
+	pad = padded - bytes;
+	if(pad > 0)
+		outbufwrite(ob, zero, pad);
+}
+
+static int
+workerfd(int *wfds, int sidx)
+{
+	char pbuf[512];
+
+	if(wfds[sidx] < 0){
+		snprint(pbuf, sizeof(pbuf), "%s/%s", inpath, st.shards[sidx].name);
+		wfds[sidx] = open(pbuf, OREAD);
+		expect(wfds[sidx] >= 0, "worker unable to open shard %s: %r", pbuf);
+	}
+	return wfds[sidx];
+}
+
+static void
+jobpush(int quant, int layer, STTensor *a)
+{
+	EmitJob *j;
+
+	if(epool.njobs >= epool.cap){
+		epool.cap = epool.cap ? epool.cap * 2 : 256;
+		epool.jobs = realloc(epool.jobs, epool.cap * sizeof(EmitJob));
+		expect(epool.jobs != nil, "oom growing emit job queue");
+	}
+	j = &epool.jobs[epool.njobs++];
+	j->quant = quant;
+	j->layer = layer;
+	j->a = a;
+}
+
+static RawJob
+jobread(EmitJob *j, int *wfds)
+{
+	STTensor *sta;
+	RawJob rj;
+	vlong lena;
+	int fda;
+
+	memset(&rj, 0, sizeof(rj));
+	sta = j->a;
+	fda = workerfd(wfds, sta->shardidx);
+	lena = (vlong)(sta->offend - sta->offstart);
+	rj.a = tensorsafetensorread(fda, sta->offstart, sta->offend, sta->dtype, sta->ndim, sta->shape);
+	rj.bytes = lena;
+	return rj;
+}
+
+static Tensor
+jobquant(EmitJob *j, RawJob *rj)
+{
+	Tensor qt;
+	int qkind = j->quant;
+
+	if(qkind == QMODEAUTO){
+		float rhtk = tensorrhtk(&rj->a);
+		qkind = tensorquantrule(j->a->name, j->a, j->layer, rhtk);
+	}
+	if(qkind == BF16 && rj->a.kind == BF16)
+		return rj->a;
+	if(qkind != F32 && qkind != rj->a.kind){
+		qt = tensorquantize(&rj->a, qkind);
+		if(qt.data != rj->a.data)
+			free(rj->a.data);
+		return qt;
+	}
+	return rj->a;
+}
+
+static void
+emitreader(void)
+{
+	int i, idx;
+	int wfds[MAXSHARDS];
+	RawJob rj;
+	vlong jbytes;
+	EmitJob *j;
+
+	for(i = 0; i < MAXSHARDS; i++)
+		wfds[i] = -1;
+
+	for(;;){
+		lock(&epool.lk);
+		if(epool.nextread >= epool.njobs){
+			unlock(&epool.lk);
+			break;
+		}
+		if(epool.nextread - epool.rawbase >= READWIN ||
+		   (epool.readbytes >= READBYTES && epool.nextread > epool.rawbase)){
+			unlock(&epool.lk);
+			sleep(1);
+			continue;
+		}
+		idx = epool.nextread++;
+		epool.rawstate[idx % READWIN] = RAW_READING;
+		j = &epool.jobs[idx];
+		jbytes = (vlong)(j->a->offend - j->a->offstart);
+		epool.readbytes += jbytes;
+		unlock(&epool.lk);
+
+		rj = jobread(j, wfds);
+
+		lock(&epool.lk);
+		epool.raw[idx % READWIN] = rj;
+		epool.rawstate[idx % READWIN] = RAW_READY;
+		unlock(&epool.lk);
+	}
+
+	for(i = 0; i < MAXSHARDS; i++){
+		if(wfds[i] >= 0)
+			close(wfds[i]);
+	}
+}
+
+static void
+emitworker(void)
+{
+	int k, idx, found;
+	RawJob rj;
+	Tensor res;
+
+	for(;;){
+		lock(&epool.lk);
+		if(epool.rawbase >= epool.njobs){
+			unlock(&epool.lk);
+			return;
+		}
+		found = 0;
+		idx = 0;
+		for(k = epool.rawbase; k < epool.nextread; k++){
+			if(k - epool.nextwrite >= EMITWIN)
+				break;
+			if(epool.rawstate[k % READWIN] == RAW_READY){
+				idx = k;
+				found = 1;
+				break;
+			}
+		}
+		if(!found){
+			unlock(&epool.lk);
+			sleep(1);
+			continue;
+		}
+		rj = epool.raw[idx % READWIN];
+		epool.rawstate[idx % READWIN] = RAW_CLAIMED;
+		epool.readbytes -= rj.bytes;
+		while(epool.rawbase < epool.nextread && epool.rawstate[epool.rawbase % READWIN] == RAW_CLAIMED){
+			epool.rawstate[epool.rawbase % READWIN] = RAW_EMPTY;
+			epool.rawbase++;
+		}
+		unlock(&epool.lk);
+
+		res = jobquant(&epool.jobs[idx], &rj);
+
+		lock(&epool.lk);
+		epool.out[idx % EMITWIN] = res;
+		epool.done[idx % EMITWIN] = 1;
+		unlock(&epool.lk);
+	}
+}
+
+enum {
+	SUBEMBED = 0,
+	SUBATTN,
+	SUBSHARED,
+	SUBMLP,
+	SUBOTHER,
+	SUBMTP,
+	NSUBSYS,
+};
+
+static int qcount[Nkind];
+static vlong qelems[Nkind];
+static vlong qbytes[Nkind];
+static vlong subelems[NSUBSYS];
+static vlong subbytes[NSUBSYS];
+static vlong subactelems[NSUBSYS];
+static vlong subactbytes[NSUBSYS];
+static char *kindnames[Nkind] = {
+	"F32", "F16", "BF16", "I32", "I8",
+	"Q8_K64", "Q4_K128", "Z7_K128", "D2_5H_K64",
+};
+static char *subnames[NSUBSYS] = {
+	"Embed/Head", "Attention", "SharedExp", "MLP/Experts", "Other/Norm", "MTP",
+};
+
+static int
+tensorsubsys(char *name)
+{
+	if(strncmp(name, "mtp.", 4) == 0 || strstr(name, ".mtp.") != nil)
+		return SUBMTP;
+	if(strstr(name, "embed_tokens") != nil || strstr(name, "lm_head") != nil)
+		return SUBEMBED;
+	if(strstr(name, "self_attn.") != nil || strstr(name, "linear_attn.") != nil)
+		return SUBATTN;
+	if(strstr(name, "shared_expert") != nil)
+		return SUBSHARED;
+	if(strstr(name, "mlp.") != nil)
+		return SUBMLP;
+	return SUBOTHER;
+}
+
+static void
+quantstatsprint(void)
+{
+	int k, s;
+	vlong totelem = 0, totbyte = 0, actelem = 0, actbyte = 0;
+
+	fprint(2, "quant stats (%s, nexperts=%d, active=%d, nlayers=%d):\n",
+		ai.nexperts > 0 ? "MoE" : "Dense", ai.nexperts,
+		ai.nexperts > 0 ? ai.nexperts_used : 1, ai.nlayers);
+	for(k = 0; k < Nkind; k++){
+		if(qcount[k] == 0)
+			continue;
+		totelem += qelems[k];
+		totbyte += qbytes[k];
+		fprint(2, "  %-8s : %4d tensors | %8.2f MiB | %.2f bpw\n",
+			kindnames[k], qcount[k], (double)qbytes[k] / (1024.0 * 1024.0),
+			qelems[k] > 0 ? 8.0 * (double)qbytes[k] / (double)qelems[k] : 0.0);
+	}
+	fprint(2, "  subsystems:\n");
+	for(s = 0; s < NSUBSYS; s++){
+		if(subelems[s] == 0)
+			continue;
+		if(s != SUBMTP){
+			actelem += subactelems[s];
+			actbyte += subactbytes[s];
+		}
+		fprint(2, "    %-11s : %8.2f MiB (%s %7.2f MiB) | %.2f bpw (active %.2f bpw)\n",
+			subnames[s], (double)subbytes[s] / (1024.0 * 1024.0),
+			s == SUBMTP ? "draft " : "active",
+			(double)subactbytes[s] / (1024.0 * 1024.0),
+			8.0 * (double)subbytes[s] / (double)subelems[s],
+			subactelems[s] > 0 ? 8.0 * (double)subactbytes[s] / (double)subactelems[s] : 0.0);
+	}
+	fprint(2, "  TOTAL    : %8.2f MiB (main active %7.2f MiB) | %.2f bpw (main active %.2f bpw)\n",
+		(double)totbyte / (1024.0 * 1024.0),
+		(double)actbyte / (1024.0 * 1024.0),
+		totelem > 0 ? 8.0 * (double)totbyte / (double)totelem : 0.0,
+		actelem > 0 ? 8.0 * (double)actbyte / (double)actelem : 0.0);
+}
+
+static void
+emitwriter(OutBuf *ob)
+{
+	int w;
+	Tensor wres;
+
+	for(;;){
+		lock(&epool.lk);
+		if(epool.nextwrite >= epool.njobs){
+			unlock(&epool.lk);
+			outbufflush(ob);
+			return;
+		}
+		if(!epool.done[epool.nextwrite % EMITWIN]){
+			unlock(&epool.lk);
+			sleep(1);
+			continue;
+		}
+		while(epool.nextwrite < epool.njobs && epool.done[epool.nextwrite % EMITWIN]){
+			w = epool.nextwrite;
+			wres = epool.out[w % EMITWIN];
+			epool.done[w % EMITWIN] = 0;
+			epool.nextwrite++;
+			if(epool.jobs[w].layer >= 0 && epool.jobs[w].layer != epool.lastlayer){
+				epool.lastlayer = epool.jobs[w].layer;
+				print("%d...", epool.lastlayer);
+			}
+			unlock(&epool.lk);
+
+			if(wres.kind >= 0 && wres.kind < Nkind){
+				vlong ne = (vlong)wres.rows * (vlong)wres.cols;
+				vlong nb = tensorbytes(wres.kind, wres.rows, wres.cols);
+				char *tname = epool.jobs[w].a != nil ? epool.jobs[w].a->name : "";
+				int sub = tensorsubsys(tname);
+				double actfrac = 1.0;
+				if(strstr(tname, "embed_tokens") != nil && !ai.tiedembed && wres.rows > 0)
+					actfrac = 1.0 / (double)wres.rows;
+				else if((sub == SUBMLP || (sub == SUBMTP && strstr(tname, "mlp.experts.") != nil)) && ai.nexperts > 0 && ai.nexperts_used > 0)
+					actfrac = (double)ai.nexperts_used / (double)ai.nexperts;
+				qcount[wres.kind]++;
+				qelems[wres.kind] += ne;
+				qbytes[wres.kind] += nb;
+				subelems[sub] += ne;
+				subbytes[sub] += nb;
+				subactelems[sub] += (vlong)((double)ne * actfrac);
+				subactbytes[sub] += (vlong)((double)nb * actfrac);
+			}
+			outbufwritetensor(ob, &wres);
+			free(wres.data);
+
+			lock(&epool.lk);
+		}
+		unlock(&epool.lk);
+	}
+}
+
+static void
+p9procdone(void)
+{
+	lock(&epool.lk);
+	epool.nrunning--;
+	unlock(&epool.lk);
+}
+
+static void
+p9writerproc(void *arg)
+{
+	emitwriter((OutBuf*)arg);
+	p9procdone();
+	threadexits(nil);
+}
+
+static void
+p9readerproc(void *arg)
+{
+	USED(arg);
+	emitreader();
+	p9procdone();
+	threadexits(nil);
+}
+
+static void
+p9workerproc(void *arg)
+{
+	USED(arg);
+	emitworker();
+	p9procdone();
+	threadexits(nil);
+}
+
+static void
+emitall(void)
+{
+	int i, nr;
+
+	epool.lastlayer = -1;
+	outbufinit(&outb, outfd);
+	nr = (epool.njobs < NREADERS) ? epool.njobs : NREADERS;
+	if(nr < 1)
+		nr = 1;
+
+	epool.nrunning = 1 + nr + (nworkers - 1);
+	proccreate(p9writerproc, &outb, 65536);
+	for(i = 0; i < nr; i++)
+		proccreate(p9readerproc, nil, 65536);
+	for(i = 1; i < nworkers; i++)
+		proccreate(p9workerproc, nil, 256*1024);
+	emitworker();
+	for(;;){
+		int rem;
+		lock(&epool.lk);
+		rem = epool.nrunning;
+		unlock(&epool.lk);
+		if(rem <= 0)
+			break;
+		sleep(1);
+	}
+	outbufflush(&outb);
+	free(outb.buf);
+	outb.buf = nil;
+}
+
+static void
+planbyname(int emit, int layer, char *fmt, ...)
+{
+	va_list arg;
+	char buf[256];
+	STTensor *stt;
+	int q;
+
+	va_start(arg, fmt);
+	vsnprint(buf, sizeof buf, fmt, arg);
+	va_end(arg);
+
+	stt = checktensor("%s", buf);
+	if(!emit)
+		return;
+	q = needsrhtk(buf, layer) ? QMODEAUTO : tensorquantrule(buf, stt, layer, 3.0f);
+	jobpush(q, layer, stt);
+}
+
+static void
+layerplan(u32int layer, int ismtp, int emit)
+{
+	int k, hasbias, hasqknorm, jlayer;
+	char *base;
+	STTensor *tqkv, *tconv, *stgu, *stdn;
+
+	base = ismtp ? "mtp" : prefix;
+	jlayer = ismtp ? -1 : (int)layer;
+	hasbias = (ai.arch == AQWEN2);
+	hasqknorm = (ai.arch != AQWEN2);
+
+	planbyname(emit, jlayer, "%s.layers.%ud.input_layernorm.weight", base, layer);
+
+	tqkv = ismtp ? nil : sttensorfindfmt("%s.layers.%ud.linear_attn.in_proj_qkv.weight", base, layer);
+	if(tqkv != nil){
+		if(!emit){
+			if(haslayertypes)
+				expect(ai.layer_types[layer] == LAYER_LINEAR_ATTN, "layer %ud has linear_attn tensors but config.json layer_types is not linear_attention", layer);
+			else
+				ai.layer_types[layer] = LAYER_LINEAR_ATTN;
+			if(ai.linear_conv_dim == 0){
+				ai.linear_conv_dim = tqkv->shape[0];
+				ai.linear_val_dim  = checktensor("%s.layers.%ud.linear_attn.in_proj_z.weight", base, layer)->shape[0];
+				ai.linear_nvheads  = checktensor("%s.layers.%ud.linear_attn.in_proj_a.weight", base, layer)->shape[0];
+				tconv              = checktensor("%s.layers.%ud.linear_attn.conv1d.weight", base, layer);
+				ai.linear_kernel   = tconv->shape[tconv->ndim - 1];
+				ai.linear_d_v      = checktensor("%s.layers.%ud.linear_attn.norm.weight", base, layer)->shape[0];
+			}
+		}
+		for(k = 0; k < nelem(linattn); k++)
+			planbyname(emit, jlayer, "%s.layers.%ud.linear_attn.%s", base, layer, linattn[k]);
+	} else {
+		if(!emit && !ismtp){
+			if(haslayertypes)
+				expect(ai.layer_types[layer] == LAYER_FULL_ATTN, "layer %ud lacks linear_attn tensors but config.json layer_types is linear_attention", layer);
+			else
+				ai.layer_types[layer] = LAYER_FULL_ATTN;
+		}
+		for(k = 0; k < nelem(fullattn); k++)
+			planbyname(emit, jlayer, "%s.layers.%ud.self_attn.%s", base, layer, fullattn[k]);
+		if(hasqknorm){
+			planbyname(emit, jlayer, "%s.layers.%ud.self_attn.q_norm.weight", base, layer);
+			planbyname(emit, jlayer, "%s.layers.%ud.self_attn.k_norm.weight", base, layer);
+		}
+		if(hasbias){
+			for(k = 0; k < nelem(biasattn); k++)
+				planbyname(emit, jlayer, "%s.layers.%ud.self_attn.%s", base, layer, biasattn[k]);
+		}
+	}
+
+	planbyname(emit, jlayer, "%s.layers.%ud.post_attention_layernorm.weight", base, layer);
+
+	if(sttensorfindfmt("%s.layers.%ud.mlp.gate.weight", base, layer) != nil){
+		u32int e;
+		if(!emit && !ismtp)
+			ai.layer_moe[layer] = 1;
+		planbyname(emit, jlayer, "%s.layers.%ud.mlp.gate.weight", base, layer);
+
+		stgu = sttensorfindfmt("%s.layers.%ud.mlp.experts.gate_up_proj", base, layer);
+		if(stgu != nil){
+			stdn = checktensor("%s.layers.%ud.mlp.experts.down_proj", base, layer);
+			if(stgu->ndim != 3 || stgu->shape[0] != ai.nexperts || stgu->shape[1] != 2 * ai.moe_dff || stgu->shape[2] != ai.dmodel)
+				sysfatal("unexpected gate_up_proj shape: ndim=%d [%ud, %ud, %ud] expected [%ud, %ud, %ud]",
+					stgu->ndim, stgu->shape[0], stgu->shape[1], stgu->shape[2], ai.nexperts, 2 * ai.moe_dff, ai.dmodel);
+			if(stdn->ndim != 3 || stdn->shape[0] != ai.nexperts || stdn->shape[1] != ai.dmodel || stdn->shape[2] != ai.moe_dff)
+				sysfatal("unexpected down_proj shape: ndim=%d [%ud, %ud, %ud] expected [%ud, %ud, %ud]",
+					stdn->ndim, stdn->shape[0], stdn->shape[1], stdn->shape[2], ai.nexperts, ai.dmodel, ai.moe_dff);
+			if(emit){
+				uvlong esz = (stgu->dtype == F32) ? 4 : 2;
+				uvlong guhalf = (uvlong)ai.moe_dff * ai.dmodel * esz;
+				uvlong dnslice = (uvlong)ai.dmodel * ai.moe_dff * ((stdn->dtype == F32) ? 4 : 2);
+				int qgu = tensorquantrule(stgu->name, stgu, jlayer, 3.0f);
+				int qdn = tensorquantrule(stdn->name, stdn, jlayer, 3.0f);
+				for(e = 0; e < ai.nexperts; e++){
+					STTensor *ge = mallocz(sizeof(STTensor), 1);
+					STTensor *ue = mallocz(sizeof(STTensor), 1);
+					STTensor *de = mallocz(sizeof(STTensor), 1);
+					*ge = *stgu;
+					ge->ndim = 2;
+					ge->shape[0] = ai.moe_dff;
+					ge->shape[1] = ai.dmodel;
+					ge->offstart = stgu->offstart + (uvlong)e * 2 * guhalf;
+					ge->offend = ge->offstart + guhalf;
+					*ue = *ge;
+					ue->offstart = ge->offend;
+					ue->offend = ue->offstart + guhalf;
+					*de = *stdn;
+					de->ndim = 2;
+					de->shape[0] = ai.dmodel;
+					de->shape[1] = ai.moe_dff;
+					de->offstart = stdn->offstart + (uvlong)e * dnslice;
+					de->offend = de->offstart + dnslice;
+					jobpush(qgu, jlayer, ge);
+					jobpush(qgu, jlayer, ue);
+					jobpush(qdn, jlayer, de);
+				}
+			}
+		} else {
+			for(e = 0; e < ai.nexperts; e++){
+				planbyname(emit, jlayer, "%s.layers.%ud.mlp.experts.%ud.gate_proj.weight", base, layer, e);
+				planbyname(emit, jlayer, "%s.layers.%ud.mlp.experts.%ud.up_proj.weight", base, layer, e);
+				planbyname(emit, jlayer, "%s.layers.%ud.mlp.experts.%ud.down_proj.weight", base, layer, e);
+			}
+		}
+		if(ai.shared_dff > 0){
+			planbyname(emit, jlayer, "%s.layers.%ud.mlp.shared_expert_gate.weight", base, layer);
+			planbyname(emit, jlayer, "%s.layers.%ud.mlp.shared_expert.gate_proj.weight", base, layer);
+			planbyname(emit, jlayer, "%s.layers.%ud.mlp.shared_expert.up_proj.weight", base, layer);
+			planbyname(emit, jlayer, "%s.layers.%ud.mlp.shared_expert.down_proj.weight", base, layer);
+		}
+	} else {
+		if(!emit && !ismtp)
+			ai.layer_moe[layer] = 0;
+		for(k = 0; k < nelem(mlpnames); k++)
+			planbyname(emit, jlayer, "%s.layers.%ud.mlp.%s", base, layer, mlpnames[k]);
+	}
+}
+
+static void
+modelplan(int emit)
+{
+	u32int layer;
+
+	if(!emit){
+		if(sttensorfind("model.language_model.embed_tokens.weight") != nil)
+			prefix = "model.language_model";
+		if(!ai.tiedembed)
+			expect(sttensorfind("lm_head.weight") != nil || sttensorfindfmt("%s.lm_head.weight", prefix) != nil, "missing lm_head.weight");
+	}
+
+	if(emit){
+		memset(&epool, 0, sizeof(epool));
+		print("emitting embeddings...\n");
+	}
+	planbyname(emit, -1, "%s.embed_tokens.weight", prefix);
+	for(layer = 0; layer < ai.nlayers; layer++)
+		layerplan(layer, 0, emit);
+
+	if(emit){
+		print("Emitting %d tensors across %d workers: layer ", epool.njobs, nworkers);
+		emitall();
+		print("done!\nEmitting final normalization weights...\n");
+		free(epool.jobs);
+		memset(&epool, 0, sizeof(epool));
+	}
+
+	planbyname(emit, -1, "%s.norm.weight", prefix);
+	if(!ai.tiedembed){
+		if(sttensorfind("lm_head.weight") != nil)
+			planbyname(emit, -1, "lm_head.weight");
+		else
+			planbyname(emit, -1, "%s.lm_head.weight", prefix);
+	}
+	if(ai.mtp_nlayers > 0){
+		planbyname(emit, -1, "mtp.pre_fc_norm_embedding.weight");
+		planbyname(emit, -1, "mtp.pre_fc_norm_hidden.weight");
+		planbyname(emit, -1, "mtp.fc.weight");
+		planbyname(emit, -1, "mtp.norm.weight");
+		for(layer = 0; layer < ai.mtp_nlayers; layer++)
+			layerplan(layer, 1, emit);
+	}
+	if(emit){
+		emitall();
+		free(epool.jobs);
+		memset(&epool, 0, sizeof(epool));
+	} else {
+		fprint(2, "%d tensors validated\n", st.ntensors);
+	}
+}
+
+int mainstacksize = 1024*1024;
+void
+threadmain(int argc, char **argv)
+{
+	argparse(argc, argv);
+	inpathresolve();
+	modelinit();
+	JSONfmtinstall();
+	configparse();
+	configvalidate();
+	tokenizerparse();
+	safetensorsinit();
+	modelplan(0);
+	layerrolesinit();
+	headeremit();
+	vocabemit();
+	bytetableemit();
+	mergesemit();
+	modelplan(1);
+	quantstatsprint();
+	threadexitsall(nil);
+}

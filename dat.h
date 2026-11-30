@@ -1,0 +1,462 @@
+typedef struct AI AI;
+typedef struct LayerWeights LayerWeights;
+typedef struct AIRunState AIRunState;
+typedef struct AISession AISession;
+typedef struct AISessionConfig AISessionConfig;
+typedef struct AISessionSnapshot AISessionSnapshot;
+typedef struct Tensor Tensor;
+typedef struct Chunk Chunk;
+typedef struct Res Res;
+typedef struct ArrivalSlot ArrivalSlot;
+typedef struct Barrier Barrier;
+typedef struct ThreadMetric ThreadMetric;
+typedef struct WallMetric WallMetric;
+typedef struct PaddedSS PaddedSS;
+typedef struct ThreadBounds ThreadBounds;
+typedef struct ParallelPool ParallelPool;
+typedef struct Kernels Kernels;
+typedef struct V3XAct V3XAct;
+typedef struct V3ActLut V3ActLut;
+
+#define AIMAGIC 0x49414f4e
+
+enum {
+	MAXTHREADS = 32,
+};
+
+enum {
+	AQWEN2 = 1,
+	AQWEN3,
+	AQWEN35,
+};
+
+enum {
+	F32,
+	F16,
+	BF16,
+	I32,
+	I8,
+	Q8_K64,
+	Q4_K128,
+	Z7_K128,
+	D2_5H_K64,
+	Nkind
+};
+
+enum {
+	LAYER_FULL_ATTN,
+	LAYER_LINEAR_ATTN,
+};
+
+#pragma pack on
+struct Tensor {
+	int kind;
+	int rows;
+	int cols;
+	void *data;
+	ushort *d;
+	Tensor *shards;
+	int gpuid;
+};
+#pragma pack off
+
+struct LayerWeights {
+	int type;
+	Tensor rmsattweight;
+	Tensor wq, wk, wv, wo;
+	Tensor q_norm, k_norm;
+	Tensor bq, bk, bv;
+
+	Tensor in_proj_qkv, in_proj_z, in_proj_a, in_proj_b;
+	Tensor conv1d_w, dt_bias, A_log, lin_norm;
+	Tensor out_proj;
+
+	Tensor rmsffnweight;
+	Tensor w1, w3, w2;
+	int is_moe;
+	Tensor gate;
+	Tensor *ew1, *ew3;
+	Tensor *ew2;
+	Tensor shared_gate, sharedw1, sharedw3, shared_w2;
+};
+
+struct AI {
+	uchar *buf;
+	uchar *slabs[MAXTHREADS];
+	vlong slabsz[MAXTHREADS];
+	int nshards;
+
+	u32int arch;
+	u32int dmodel, dff, nlayers, nheads, nkvheads, dhead, nvocab, maxseq;
+	u32int bos, eos, imstart, imend, thinkstart, thinkend;
+	float rmsnormε, ropeθ, reppen, topp, °;
+	u32int topk;
+	u32int pretokflags, nstrpool, nmerges, ntensors, tiedembed;
+
+	u32int linear_conv_dim, linear_val_dim, linear_nvheads, linear_kernel, linear_d_v;
+	u32int nexperts, nexperts_used, moe_dff, norm_topk_prob;
+	uchar layer_types[128];
+	uchar layer_moe[128];
+	float partial_rotary_factor;
+	u32int ropedim;
+	u32int attn_output_gate, shared_dff, mtp_nlayers, mtp_dedicated_embed;
+	u32int specstart;
+	u32int clssplit;
+
+	char *strpool;
+	u32int *tokoff;
+	u32int *csroff;
+	uchar *merges;
+	u32int *bytetotok;
+
+	Tensor tokenembeddingtable;
+	Tensor rmsfinalweight;
+	Tensor wcls;
+	Tensor wclslo;
+	Tensor wclshi;
+	LayerWeights *layers;
+
+	Tensor mtp_pre_fc_norm_embed;
+	Tensor mtp_pre_fc_norm_hidden;
+	Tensor mtp_fc;
+	Tensor mtp_norm;
+	LayerWeights *mtp_layers;
+
+	// Precomputed on startup to improve performance. Deterministic across model fields,
+	// no need to compute it per session let alone per step!
+	float *ropecos;
+	float *ropesin;
+	int gpuropecos;
+	int gpuropesin;
+};
+
+#ifndef MOE_CHUNK
+#define MOE_CHUNK 512
+#endif
+
+struct AIRunState {
+	Tensor x;
+	Tensor xb, xb2;
+	Tensor q, k, v, qg;
+	Tensor hb, hb2;
+	Tensor logits;
+	Tensor moe_logits;
+	Tensor moe_hb;
+	int *moe_idx;
+	float *moe_w;
+	u16int *moe_utok;
+	uchar *moe_uslot;
+	int moe_uexp[256];
+	int moe_ucnt[256];
+	int moe_nu;
+	uchar *xbq8;
+	uchar *w2q8;
+	uchar *xblut;
+	uchar *w2lut;
+	float *attno;
+	float *attnml;
+	Tensor gdn_qkv, gdn_z, gdn_b, gdn_a, gdn_y;
+	uchar *gdn_yq8;
+	Tensor gdn_state, gdn_conv;
+	int nfull, nlinear;
+	int full_idx[128];
+	int gdn_idx[128];
+	int moe_batch_cnt;
+	float shared_gate_val[MOE_CHUNK];
+};
+
+struct AISessionConfig {
+	float °, topp, reppen;
+	int topk, nthreads, maxsteps;
+	int nothink;
+	char *model, *sysprompt;
+};
+
+struct Chunk {
+	char *p;
+	int len;
+};
+
+enum {
+	MTP_MAX_DRAFT = 8,
+	MTP_CHUNK = 64,
+	REPPEN_WIN = 64,
+};
+
+struct AISession {
+	AI *ai;
+	AISessionConfig config;
+
+	u32int pos;
+
+	Tensor kcache, vcache;
+	AIRunState state;
+
+	Chunk *chunks;
+
+	void *kcache_raw;
+	void *vcache_raw;
+	void *gdnstate_raw;
+	void *gdnconv_raw;
+
+	Tensor mtp_kcache, mtp_vcache;
+	void *mtp_kcache_raw;
+	void *mtp_vcache_raw;
+	float *mtp_h;
+	int mtp_h_valid;
+	int mtp_pos;
+	int mtp_k;
+	int mtp_fixed;
+	int draftvocab;
+	int mtpbypass;
+	float mtp_ema_acc;
+	u32int mtp_queue[MTP_MAX_DRAFT + 1];
+	int mtp_qhead;
+	int mtp_qtail;
+	u32int mtp_pending_tok;
+	int mtp_has_pending;
+	float *verify_logits;
+	float *mtp_fc_in;
+	float *gdn_state_bak;
+	float *gdn_conv_bak;
+	vlong mtp_drafted;
+	vlong mtp_accepted;
+	vlong mtp_drafted_pos[MTP_MAX_DRAFT];
+	vlong mtp_accepted_pos[MTP_MAX_DRAFT];
+
+	u32int rep_hist[REPPEN_WIN];
+	int rep_len;
+	int rep_pos;
+	u64int rng_state;
+	int gpusessid;
+};
+
+struct AISessionSnapshot {
+	u32int pos;
+	float *gdnstate;
+	vlong statesize;
+	float *gdnconv;
+	vlong convsize;
+	float *mtp_h;
+	vlong mtp_hsize;
+	int mtp_h_valid;
+	int mtp_pos;
+	u32int rep_hist[REPPEN_WIN];
+	int rep_len;
+	int rep_pos;
+	int sbrkalloc;
+};
+
+struct Res {
+	ulong ax, bx, cx, dx;
+};
+
+enum {
+	PRETOK_CONTRACT   = (1<<0),
+	PRETOK_LETTERS    = (1<<1),
+	PRETOK_NUM1       = (1<<2),
+	PRETOK_NUM3       = (1<<3),
+	PRETOK_PUNCT      = (1<<4),
+	PRETOK_NEWLINE    = (1<<5),
+	PRETOK_SPACETRAIL = (1<<6),
+	PRETOK_SPACE      = (1<<7),
+	PRETOK_BYTE_LEVEL = (1<<8),
+	PRETOK_LETTERSM   = (1<<9),
+	PRETOK_PUNCTM     = (1<<10),
+
+	PRETOK_KNOWN = PRETOK_CONTRACT | PRETOK_LETTERS | PRETOK_NUM1 |
+	               PRETOK_NUM3 | PRETOK_PUNCT | PRETOK_NEWLINE |
+	               PRETOK_SPACETRAIL | PRETOK_SPACE | PRETOK_BYTE_LEVEL |
+	               PRETOK_LETTERSM | PRETOK_PUNCTM,
+};
+
+struct ArrivalSlot {
+	volatile u32int val;
+	uchar pad[64 - sizeof(u32int)];
+};
+
+struct Barrier {
+	ArrivalSlot arrive[MAXTHREADS];
+	volatile u32int releasesense;
+	uchar padrel[64 - sizeof(u32int)];
+};
+
+struct ThreadMetric {
+	uvlong cyclesq;        /* Wq MatMul */
+	uvlong cyclesk;        /* Wk MatMul */
+	uvlong cyclesv;        /* Wv MatMul */
+	uvlong cycleswo;       /* Output MatMul (Wo) */
+	uvlong cyclesrouter;   /* MoE Router Gate MatMul */
+	uvlong cyclesswiglu;   /* Up/Gate MatMuls (W1, W3) */
+	uvlong cyclesw2;       /* FFN Down MatMul (W2) */
+	uvlong cyclescls;      /* Vocabulary Logits MatMul (Wcls) */
+	uvlong cyclesattn;     /* Core Attention Math (attndot, softmax, attnacc) */
+	uvlong cyclesattndot;     /* Core Attention Math (attndot, softmax, attnacc) */
+	uvlong cyclesattnsm;     /* Core Attention Math (attndot, softmax, attnacc) */
+	uvlong cyclesattnacc;     /* Core Attention Math (attndot, softmax, attnacc) */
+	uvlong cyclesropenorm; /* RoPE & Head Norm/Bias Math */
+	uvlong cyclesact;      /* SwiGLU Activation Function Math */
+	uvlong cyclesres;      /* Residual Vector Additions */
+	uvlong cyclesnorm;     /* Layer RMSNorms */
+	uvlong cyclesgdnproj;  /* GDN Projections (in_proj_qkv/z/b/a) */
+	uvlong cyclesgdnconv;  /* GDN Causal Conv1d + SiLU */
+	uvlong cyclesgdnrec;   /* GDN Recurrence + Gated RMSNorm */
+	uvlong cyclesgdnout;   /* GDN Output MatMul (out_proj) */
+	uvlong cyclesgpu;      /* GPU Spine / Wcls Wait (Thread 0) */
+
+	/* Fine-grained barrier synchronization metrics */
+	uvlong syncnormred;   /* Wait time during RMSNorm reduction */
+	uvlong syncnorm;      /* Wait time after RMSNorm */
+	uvlong syncproj;      /* Wait time after Wq/Wk/Wv projections */
+	uvlong syncropenorm;  /* Wait time after RoPE & Head Norm */
+	uvlong syncattncore;  /* Wait time after Attn Core Math */
+	uvlong syncrouter;    /* Wait time after MoE Router Gate */
+	uvlong syncswiglu;    /* Wait time after SwiGLU activation math */
+	uvlong syncffn;       /* Wait time after FFN Down (W2) */
+	uvlong synccls;       /* Wait time after Logits MatMul (Wcls) */
+	uvlong syncgdnproj;   /* Wait time after GDN Projections */
+	uvlong syncgdnconv;   /* Wait time after GDN Conv1d + SiLU */
+	uvlong syncgdnrec;    /* Wait time after GDN Recurrence */
+	uvlong syncgpu;       /* Worker barrier wait during GPU phases */
+};
+
+struct WallMetric {
+	vlong norm;
+	vlong qkv;
+	vlong ropenorm;
+	vlong attn;
+	vlong attnsync;
+	vlong wo;
+	vlong router;
+	vlong w13;
+	vlong w2;
+	vlong cls;
+	vlong gdn_proj;
+	vlong gdn_conv;
+	vlong gdn_rec;
+	vlong gdn_out;
+	vlong embed;
+	vlong mtp_fc;
+	vlong gpuattn;
+	vlong gpugdn;
+	vlong gpucls;
+	vlong gpumtpfc;
+	vlong bytes_embed;
+	vlong bytes_norm;
+	vlong bytes_qkv;
+	vlong bytes_ropenorm;
+	vlong bytes_wo;
+	vlong bytes_gdn_proj;
+	vlong bytes_gdn_conv;
+	vlong bytes_gdn_conv_state;
+	vlong bytes_gdn_rec;
+	vlong bytes_gdn_rec_state;
+	vlong bytes_gdn_out;
+	vlong bytes_router;
+	vlong bytes_w13;
+	vlong bytes_w2;
+	vlong bytes_cls;
+	vlong bytes_mtp_fc;
+	vlong bytes_attn;
+	vlong bytesgpuattn;
+	vlong bytesgpugdn;
+	vlong bytesgpushared;
+	vlong bytesgpucls;
+	vlong bytesgpumtpfc;
+	vlong bytesgpukv;
+	vlong bytesgpugdnstate;
+};
+
+struct PaddedSS {
+	float ss[16];
+};
+
+struct ThreadBounds {
+	int r0, r1;
+	int q0, q1;
+	int kv0, kv1;
+	int ffnr0, ffnr1;
+	int moeffnr0, moeffnr1;
+	int sharedr0, sharedr1;
+	int h0, h1;
+	int kvh0, kvh1;
+	int gdn_qkv0, gdn_qkv1;
+	int gdn_z0, gdn_z1;
+	int gdn_conv_r0, gdn_conv_r1;
+	int gdn_h0, gdn_h1;
+	int gate0, gate1;
+	int clsa0, clsa1;
+	int clsb0, clsb1;
+};
+
+struct ParallelPool {
+	int nthreads;
+	int nactive;
+	volatile int isgenerating;
+
+	volatile u32int taskgen;
+	volatile u32int donegen[MAXTHREADS];
+
+	AISession *session;
+	int ntokens;
+	u32int startpos;
+	float *logitsout;
+
+	int taskmode;
+	int verify_mode;
+	int mtp_prefill;
+	int draftvocab;
+	int gpuargmax;
+	int gpuwantp1;
+	int gpuargmaxout[MTP_MAX_DRAFT + 1];
+	float gpup1out;
+	float *mtp_h_in;
+	float *mtp_h_out;
+	float *verify_logits;
+
+	PaddedSS rmsss[MAXTHREADS];
+	float rmsscale[16];
+	int rmsnbatch;
+
+	Barrier bar;
+	ThreadMetric metrics[MAXTHREADS];
+	WallMetric wall;
+	ThreadBounds bounds[MAXTHREADS];
+};
+
+struct Kernels {
+	int avx2;
+	int avx512vnni;
+	int avx512bf16;
+	void (*gemv[Nkind])(Tensor *out, Tensor *w, Tensor *x);
+	void (*rmsnorm[Nkind])(Tensor *out, Tensor *in, Tensor *w, float scale);
+	void (*vecadd[Nkind])(Tensor *dst, Tensor *src);
+	float (*vecsumsq[Nkind])(Tensor *src);
+	void (*swiglu)(Tensor *out, Tensor *in);
+	void (*rope)(Tensor *w, float *cosp, float *sinp);
+	void (*gdnconv)(float *qkv, float *cs, float *cw, vlong convdim, vlong r0, vlong r1, vlong K);
+	void (*gdnhead)(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps);
+	void (*gdnchunk)(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
+	void (*copynt)(void *dst, void *src, int nbytes);
+	void (*attndotbf16gqa)(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale);
+	void (*attnaccbf16gqa)(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead);
+	float (*attnsmvec)(float *p, int n, float mval);
+};
+
+extern ParallelPool pool;
+extern Kernels kernels;
+extern void (*mwait)(volatile u32int *addr, u32int target);
+
+struct V3XAct {
+	float d[2];
+	int xsum[2];
+	schar qs[128];
+	uchar ax[128];
+};
+
+struct V3ActLut {
+	int cols;
+	int pad[3];
+	float d[64];
+	schar lut[2048 * 16];
+};

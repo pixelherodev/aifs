@@ -1,0 +1,87 @@
+CC=/opt/plan9/bin/9c
+LD=/opt/plan9/bin/9l
+USE_GPU=1
+ARCHFLAGS=`{case $(uname -m) in x86_64|amd64) echo -DARCH6;; esac}
+GPUFLAGS=`{if [ "$USE_GPU" = 1 ]; then echo -DUSE_GPU; fi}
+GPUOBJ=`{if [ "$USE_GPU" = 1 ]; then echo gpu_ocl.o; fi}
+GPULIBS=`{if [ "$USE_GPU" = 1 ]; then echo -lOpenCL; fi}
+CFLAGS=-O3 -I.p9p -I. -fno-strict-aliasing $ARCHFLAGS $GPUFLAGS
+P9PFLAGS=$CFLAGS -include port_p9p.h
+SED=sed -e 's/\x27°\x27/0x00B0/g' -e 's/\([.>,[:space:]]\)°/\1temp/g' -e 's/<json\.h>/"json_p9p.h"/' -e 's/file->qid/file->dir.qid/g' -e 's/pack[[:space:]]on/pack(push,1)/g' -e 's/pack[[:space:]]off/pack(pop)/g'
+
+TARG=p9.safetensors p9.infer p9.fs p9.infer2
+
+all:V: $TARG
+
+ENGINE=\
+	chat.o\
+	metrics.o\
+	loader.o\
+	tokenizer.o\
+	session.o\
+	dispatch.o\
+	kernel.o\
+	pool.o\
+	transformer.o\
+	tensor.o\
+	util.o\
+	avx.o\
+	avx512.o\
+	avx_p9p.o\
+	$GPUOBJ\
+
+.p9p/dat.h: dat.h
+	mkdir -p .p9p
+	$SED dat.h > $target
+
+.p9p/fns.h: fns.h
+	mkdir -p .p9p
+	$SED fns.h > $target
+
+avx.o: avx.s avx.h sse2.s p9asm2gas.py
+	mkdir -p .p9p
+	python3 p9asm2gas.py avx.s sse2.s .p9p/avx_gas.s
+	as .p9p/avx_gas.s -o $target
+
+avx512.o: avx512.s avx512.h p9asm2gas.py
+	mkdir -p .p9p
+	python3 p9asm2gas.py avx512.s /dev/null .p9p/avx512_gas.s
+	as .p9p/avx512_gas.s -o $target
+
+avx_p9p.o: avx_p9p.c .p9p/dat.h .p9p/fns.h port_p9p.h
+	mkdir -p .p9p
+	cp avx_p9p.c .p9p/avx_p9p.c
+	$CC $CFLAGS -o $target .p9p/avx_p9p.c
+
+gpu_ocl.o: gpu_ocl.c
+	cc -O3 -Wall -c gpu_ocl.c -o $target
+
+%.o: %.c .p9p/dat.h .p9p/fns.h port_p9p.h
+	mkdir -p .p9p
+	$SED $stem.c > .p9p/$stem.c
+	$CC $P9PFLAGS -o $target .p9p/$stem.c
+
+util.o: util.c .p9p/dat.h .p9p/fns.h port_p9p.h
+	mkdir -p .p9p
+	$SED util.c > .p9p/util.c
+	$CC $P9PFLAGS -Dcorewire=plan9_corewire -o $target .p9p/util.c
+
+safetensors.o: safetensors.c cfgtable.h json_p9p.h .p9p/dat.h .p9p/fns.h port_p9p.h
+	mkdir -p .p9p
+	$SED safetensors.c > .p9p/safetensors.c
+	$CC $P9PFLAGS -o $target .p9p/safetensors.c
+
+p9.safetensors: safetensors.o util.o tensor.o avx.o
+	$LD -o $target $prereq -lm
+
+p9.infer: main.o $ENGINE
+	$LD -o $target $prereq -lm $GPULIBS
+
+p9.fs: fs.o $ENGINE
+	$LD -o $target $prereq -lm $GPULIBS
+
+p9.infer2: infer.o
+	$LD -o $target $prereq -lm
+
+clean:V:
+	rm -rf .p9p *.o p9.safetensors p9.infer p9.fs p9.infer2 p9.configgen

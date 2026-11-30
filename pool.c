@@ -1,0 +1,223 @@
+#include <u.h>
+#include <libc.h>
+#include <thread.h>
+#include "dat.h"
+#include "fns.h"
+
+ParallelPool pool;
+
+static void
+slicebounds(int totalrows, int tid, int nactive, int align, int *r0out, int *r1out)
+{
+	int r0, r1, ng, mask;
+
+	mask = align - 1;
+	if((totalrows & mask) == 0){
+		ng = totalrows / align;
+		r0 = ((tid * ng) / nactive) * align;
+		r1 = (((tid + 1) * ng) / nactive) * align;
+	} else {
+		r0 = (tid == 0) ? 0 : (((totalrows * tid) / nactive) + mask) & ~mask;
+		r1 = (tid == nactive - 1) ? totalrows : (((totalrows * (tid + 1)) / nactive) + mask) & ~mask;
+	}
+
+	if(r0 > totalrows) r0 = totalrows;
+	if(r1 > totalrows) r1 = totalrows;
+
+	*r0out = r0;
+	*r1out = r1;
+}
+
+static void
+headbounds(int totalheads, int tid, int nactive, int *h0out, int *h1out)
+{
+	*h0out = (totalheads * tid) / nactive;
+	*h1out = (totalheads * (tid + 1)) / nactive;
+}
+
+static void
+initcommonbounds(AI *ai, int tid, int nactive, ThreadBounds *b)
+{
+	int qrows, kvdim, galign;
+
+	qrows = ai->attn_output_gate ? (int)(2 * ai->nheads * ai->dhead) : (int)(ai->nheads * ai->dhead);
+	kvdim = (int)(ai->nkvheads * ai->dhead);
+
+	slicebounds(ai->dmodel, tid, nactive, 16, &b->r0, &b->r1);
+	slicebounds(qrows, tid, nactive, 16, &b->q0, &b->q1);
+	slicebounds(kvdim, tid, nactive, 16, &b->kv0, &b->kv1);
+	slicebounds(ai->dff, tid, nactive, 16, &b->ffnr0, &b->ffnr1);
+	slicebounds(ai->moe_dff, tid, nactive, 16, &b->moeffnr0, &b->moeffnr1);
+	slicebounds(ai->shared_dff, tid, nactive, 16, &b->sharedr0, &b->sharedr1);
+	if(ai->linear_conv_dim > 0){
+		slicebounds(ai->linear_conv_dim, tid, nactive, 16, &b->gdn_qkv0, &b->gdn_qkv1);
+		slicebounds(ai->linear_val_dim, tid, nactive, 16, &b->gdn_z0, &b->gdn_z1);
+		slicebounds(ai->linear_conv_dim, tid, nactive, 8, &b->gdn_conv_r0, &b->gdn_conv_r1);
+		headbounds(ai->linear_nvheads, tid, nactive, &b->gdn_h0, &b->gdn_h1);
+	}
+	if(ai->nexperts > 0){
+		galign = ((ai->nexperts & 7) == 0) ? 8 : 1;
+		slicebounds(ai->nexperts, tid, nactive, galign, &b->gate0, &b->gate1);
+	}
+	if(ai->clssplit > 0 && ai->clssplit < ai->nvocab){
+		slicebounds(ai->clssplit, tid, nactive, 16, &b->clsa0, &b->clsa1);
+		slicebounds(ai->nvocab - ai->clssplit, tid, nactive, 16, &b->clsb0, &b->clsb1);
+		b->clsb0 += ai->clssplit;
+		b->clsb1 += ai->clssplit;
+	} else {
+		b->clsa0 = b->clsa1 = 0;
+		slicebounds(ai->nvocab, tid, nactive, 16, &b->clsb0, &b->clsb1);
+	}
+}
+
+void
+boundsinitai(AI *ai, int nactive)
+{
+	ThreadBounds *b;
+	int tid, g, t0, t1, nt, qh0, qh1, nqg, gtid;
+
+	memset(pool.bounds, 0, sizeof(pool.bounds));
+
+	if(ai->nkvheads <= 0 || nactive < ai->nkvheads){
+		for(tid = 0; tid < nactive; tid++){
+			b = &pool.bounds[tid];
+			initcommonbounds(ai, tid, nactive, b);
+			headbounds(ai->nheads, tid, nactive, &b->h0, &b->h1);
+			headbounds(ai->nkvheads, tid, nactive, &b->kvh0, &b->kvh1);
+		}
+		return;
+	}
+
+	/*
+	 * CCX-aligned GQA: partition threads by KV head group so each CCX owns
+	 * contiguous KV heads and their associated Q heads (shared L3 for KV cache).
+	 */
+	for(g = 0; g < ai->nkvheads; g++){
+		t0 = (nactive * g) / ai->nkvheads;
+		t1 = (nactive * (g + 1)) / ai->nkvheads;
+		nt = t1 - t0;
+		qh0 = (ai->nheads * g) / ai->nkvheads;
+		qh1 = (ai->nheads * (g + 1)) / ai->nkvheads;
+		nqg = qh1 - qh0;
+
+		for(tid = t0; tid < t1; tid++){
+			b = &pool.bounds[tid];
+			initcommonbounds(ai, tid, nactive, b);
+
+			gtid = tid - t0;
+			if(nqg < nt){
+				if(gtid < nqg){
+					b->h0 = qh0 + gtid;
+					b->h1 = b->h0 + 1;
+				}
+			} else {
+				b->h0 = qh0 + (nqg * gtid) / nt;
+				b->h1 = qh0 + (nqg * (gtid + 1)) / nt;
+			}
+
+			if(nt == 1 || gtid == nt - 1){
+				b->kvh0 = g;
+				b->kvh1 = g + 1;
+			}
+		}
+	}
+}
+
+void
+boundsinit(AISession *s, int nactive)
+{
+	boundsinitai(s->ai, nactive);
+}
+
+void
+barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlong *metric)
+{
+	int i;
+	u32int s;
+	uvlong t0, t1;
+
+	if(nactive <= 1){
+		if(reduction != nil)
+			reduction();
+		return;
+	}
+
+	cycles(&t0);
+	*localsense = !*localsense;
+	s = (u32int)*localsense;
+
+	if(tid == 0){
+		for(i = 1; i < nactive; i++)
+			mwait(&pool.bar.arrive[i].val, s);
+
+		if(reduction != nil)
+			reduction();
+
+		pool.bar.releasesense = s;
+	} else {
+		pool.bar.arrive[tid].val = s;
+		mwait(&pool.bar.releasesense, s);
+	}
+	cycles(&t1);
+	if(metric)
+		*metric += (t1-t0);
+}
+
+static int
+ccxcore(int tid, int nthreads)
+{
+	int ccx, w;
+
+	if(nthreads <= 16)
+		return tid;
+	ccx = tid / 8;
+	w = tid % 8;
+	return (w < 4) ? (ccx * 4 + w) : (16 + ccx * 4 + (w - 4));
+}
+
+static void
+workerproc(void *arg)
+{
+	int tid = (int)(uintptr)arg;
+	u32int lastgen = 0;
+
+	corewire(ccxcore(tid, pool.nthreads));
+
+	while(1){
+		while(!pool.isgenerating)
+			sleep(1);
+
+		mwait(&pool.taskgen, lastgen + 1);
+
+		lastgen = pool.taskgen;
+		transformerstep(tid, pool.nactive);
+		pool.donegen[tid] = lastgen;
+	}
+}
+
+void
+poolsetgenerating(int active)
+{
+	pool.isgenerating = active;
+}
+
+void
+poolinit(int nthreads)
+{
+	int i;
+
+	corewire(0);
+	memset(&pool, 0, sizeof(pool));
+
+	if(nthreads <= 1)
+		nthreads = 1;
+	if(nthreads > 32)
+		nthreads = 32;
+
+	pool.nthreads = nthreads;
+	pool.taskgen = 0;
+	pool.isgenerating = 0;
+
+	for(i = 1; i < nthreads; i++)
+		proccreate(workerproc, (void*)(uintptr)i, 1024 * 1024);
+}
