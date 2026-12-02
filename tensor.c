@@ -63,12 +63,8 @@ tensorbytes(int kind, int rows, int cols)
 		return (blkbytes + 63) & ~63LL;
 	case Q4_K128:
 	case Z7_K128:
-		assert((rows & 15) == 0 && (cols & 127) == 0);
-		v3geom(kind, rows, cols, nil, &ngroups, &blkbytes);
-		dbytes = (((vlong)rows * ngroups * 2) + 63) & ~63LL;
-		return ((blkbytes + 63) & ~63LL) + dbytes;
 	case D2_5H_K64:
-		assert((rows & 15) == 0 && (cols & 63) == 0);
+		assert((rows & 15) == 0 && (cols & (kind == D2_5H_K64 ? 63 : 127)) == 0);
 		v3geom(kind, rows, cols, nil, &ngroups, &blkbytes);
 		dbytes = (((vlong)rows * ngroups * 2) + 63) & ~63LL;
 		return ((blkbytes + 63) & ~63LL) + dbytes;
@@ -162,25 +158,6 @@ tensorslicevec(Tensor *t, int off, int len)
 }
 
 Tensor
-tensorread(uchar **pp)
-{
-	Tensor t;
-
-	*pp = align64(*pp);
-	t.kind = GBIT32(*pp); *pp += 4;
-	t.rows = GBIT32(*pp); *pp += 4;
-	t.cols = GBIT32(*pp); *pp += 4;
-	*pp += 52;
-	t.data = *pp;
-	t.shards = nil;
-	t.gpuid = 0;
-	tensorsetd(&t);
-
-	*pp = align64(*pp + tensorbytes(t.kind, t.rows, t.cols));
-	return t;
-}
-
-Tensor
 tensoralloc(int kind, int rows, int cols)
 {
 	Tensor t;
@@ -193,25 +170,6 @@ tensoralloc(int kind, int rows, int cols)
 	t.gpuid = 0;
 	tensorsetd(&t);
 	return t;
-}
-
-static vlong
-preadn(int fd, void *buf, vlong n, u64int off)
-{
-	uchar *p = buf;
-	vlong tot = 0, chunk;
-	long r;
-
-	while(tot < n){
-		chunk = n - tot;
-		if(chunk > (1 << 24))
-			chunk = 1 << 24;
-		r = pread(fd, p + tot, (long)chunk, (vlong)(off + (u64int)tot));
-		if(r <= 0)
-			break;
-		tot += r;
-	}
-	return tot;
 }
 
 Tensor
@@ -230,7 +188,7 @@ tensorsafetensorread(int fd, u64int offstart, u64int offend, u32int dtype, u32in
 	if(t.data == nil)
 		sysfatal("tensorsafetensorread: allocation failed");
 
-	if(preadn(fd, t.data, len, offstart) != len)
+	if(preadfull(fd, t.data, len, (vlong)offstart) < 0)
 		sysfatal("tensorsafetensorread: read failed: %r");
 
 	return t;
@@ -350,422 +308,358 @@ quantq8k64(Tensor *src, Tensor *dst)
 	free(rowbuf);
 }
 
-static void
-quantq4k128(Tensor *src, Tensor *dst)
-{
-	static float alphas[4] = { 1.00f, 0.94f, 0.88f, 0.82f };
-	int rows = src->rows, cols = src->cols;
-	int nrg = rows >> 4, gsize, ng, n128;
-	vlong rowbytes = (vlong)cols * tensorbytes(src->kind, 1, 1);
-	float *rowbuf = malloc((vlong)cols * sizeof(float));
-	float *wrot = malloc((vlong)2048 * sizeof(float));
-	uchar *out = (uchar*)dst->data;
-	int rg, r, g, wg, t, p, c, s, sb, i;
+static float v3alphas[4] = { 1.00f, 0.94f, 0.88f, 0.82f };
 
-	v3lutsinit();
-	v3geom(Q4_K128, rows, cols, &gsize, &ng, nil);
-	n128 = gsize >> 7;
-	if(gsize > 2048){
-		free(wrot);
-		wrot = malloc((vlong)gsize * sizeof(float));
+static float
+vecamax(float *w, int n)
+{
+	float amax = 0.0f;
+	int i;
+
+	for(i = 0; i < n; i++){
+		float a = (w[i] < 0.0f) ? -w[i] : w[i];
+		if(a > amax)
+			amax = a;
 	}
-	assert(rowbuf != nil && wrot != nil);
-	memset(out, 0, tensorbytes(Q4_K128, rows, cols));
-	for(rg = 0; rg < nrg; rg++){
-		uchar *rgp = out + (vlong)rg * (cols >> 7) * 1056;
-		for(r = 0; r < 16; r++){
-			tensorcopyf32(rowbuf, (uchar*)src->data + (vlong)(rg * 16 + r) * rowbytes, src->kind, cols);
-			for(g = 0; g < ng; g++){
-				float *gr = rowbuf + g * gsize;
-				float grpds[64], maxd = 0.0f, dgrp;
-				ushort dg16;
-				assert(n128 <= 64);
-				for(c = 0; c < gsize; c += 32)
-					rht32(wrot + c, gr + c);
-				for(wg = 0; wg < n128; wg++){
-					float *w = wrot + wg * 128;
-					float amax = 0.0f, bestds, besterr = 1e38f;
-					for(i = 0; i < 128; i++){
-						float a = (w[i] < 0.0f) ? -w[i] : w[i];
-						if(a > amax) amax = a;
-					}
-					if(amax < 1e-12f){
-						grpds[wg] = 0.0f;
-						continue;
-					}
-					bestds = amax / 127.0f;
-					for(s = 0; s < 4; s++){
-						float ds = (amax * alphas[s]) / 127.0f;
-						float invd = 1.0f / ds, err = 0.0f;
-						for(t = 0; t < 4; t++){
-							float *wt = w + t * 32;
-							float bte = 1e38f;
-							for(sb = 0; sb < 4; sb++){
-								float te = 0.0f;
-								for(i = 0; i < 32; i++){
-									int idx = v3nearasc(wt[i] * invd, v3q4sub2bi8[sb], 16);
-									float diff = wt[i] - ds * (float)v3q4sub2bi8[sb][idx];
-									te += diff * diff;
-								}
-								if(te < bte) bte = te;
-							}
-							err += bte;
-						}
-						if(err < besterr){
-							besterr = err;
-							bestds = ds;
-						}
-					}
-					grpds[wg] = bestds;
-					if(bestds > maxd) maxd = bestds;
-				}
-				dg16 = (maxd < 1e-12f) ? 0 : f32tobf16(maxd);
-				dst->d[((vlong)rg * ng + g) * 16 + r] = dg16;
-				dgrp = bf16tof32(dg16);
-				for(wg = 0; wg < n128; wg++){
-					uchar *bp = rgp + (vlong)(g * n128 + wg) * 1056;
-					uchar *qp = bp + 32;
-					float *w = wrot + wg * 128;
-					uchar qds = (maxd >= 1e-12f && grpds[wg] > 1e-12f) ? (uchar)v3log5enc(grpds[wg] / dgrp) : 0;
-					float deff = dgrp * v3log5e8[qds];
-					uchar subbyte = 0;
-					bp[r] = qds;
-					if(deff < 1e-18f){
-						bp[16 + r] = 0;
-						continue;
-					}
-					{
-						float invd = 1.0f / deff;
-						for(t = 0; t < 4; t++){
-							float *wt = w + t * 32;
-							int bsub = 3;
-							float bte = 1e38f;
-							uchar q32[32];
-							for(sb = 0; sb < 4; sb++){
-								float te = 0.0f;
-								for(i = 0; i < 32; i++){
-									int idx = v3nearasc(wt[i] * invd, v3q4sub2bi8[sb], 16);
-									float diff = wt[i] - deff * (float)v3q4sub2bi8[sb][idx];
-									te += diff * diff;
-								}
-								if(te < bte){
-									bte = te;
-									bsub = sb;
-								}
-							}
-							subbyte |= (uchar)(bsub << (t * 2));
-							for(i = 0; i < 32; i++)
-								q32[i] = (uchar)v3nearasc(wt[i] * invd, v3q4sub2bi8[bsub], 16);
-							for(p = 0; p < 4; p++){
-								uchar *sp = qp + (t * 4 + p) * 64 + r * 4;
-								for(c = 0; c < 4; c++)
-									sp[c] = (uchar)((q32[p * 8 + c] & 15) | ((q32[p * 8 + 4 + c] & 15) << 4));
-							}
-						}
-					}
-					bp[16 + r] = subbyte;
-				}
-			}
-		}
-	}
-	free(wrot);
-	free(rowbuf);
+	return amax;
 }
 
-static void
-quantz7k128(Tensor *src, Tensor *dst)
-{
-	static float alphas[4] = { 1.00f, 0.94f, 0.88f, 0.82f };
-	int rows = src->rows, cols = src->cols;
-	int nrg = rows >> 4, gsize, ng, n128;
-	vlong rowbytes = (vlong)cols * tensorbytes(src->kind, 1, 1);
-	float *rowbuf = malloc((vlong)cols * sizeof(float));
-	float *wrot = malloc((vlong)2048 * sizeof(float));
-	uchar *out = (uchar*)dst->data;
-	int rg, r, g, wg, t, st, c, s, sb, i;
-
-	v3lutsinit();
-	v3geom(Z7_K128, rows, cols, &gsize, &ng, nil);
-	n128 = gsize >> 7;
-	if(gsize > 2048){
-		free(wrot);
-		wrot = malloc((vlong)gsize * sizeof(float));
-	}
-	assert(rowbuf != nil && wrot != nil);
-	memset(out, 0, tensorbytes(Z7_K128, rows, cols));
-	for(rg = 0; rg < nrg; rg++){
-		uchar *rgp = out + (vlong)rg * (cols >> 7) * 808;
-		for(r = 0; r < 16; r++){
-			int pr = r >> 1, hi = r & 1;
-			tensorcopyf32(rowbuf, (uchar*)src->data + (vlong)(rg * 16 + r) * rowbytes, src->kind, cols);
-			for(g = 0; g < ng; g++){
-				float *gr = rowbuf + g * gsize;
-				float grpds[64], maxd = 0.0f, dgrp;
-				ushort dg16;
-				assert(n128 <= 64);
-				for(c = 0; c < gsize; c += 32)
-					rht32(wrot + c, gr + c);
-				for(wg = 0; wg < n128; wg++){
-					float *w = wrot + wg * 128;
-					float amax = 0.0f, bestds, besterr = 1e38f;
-					for(i = 0; i < 128; i++){
-						float a = (w[i] < 0.0f) ? -w[i] : w[i];
-						if(a > amax) amax = a;
-					}
-					if(amax < 1e-12f){
-						grpds[wg] = 0.0f;
-						continue;
-					}
-					bestds = amax / 127.0f;
-					for(s = 0; s < 4; s++){
-						float ds = (amax * alphas[s]) / 127.0f;
-						float invd = 1.0f / ds, err = 0.0f;
-						for(t = 0; t < 4; t++){
-							float *wt = w + t * 32;
-							float bte = 1e38f;
-							for(sb = 0; sb < 4; sb++){
-								float tep = 0.0f, ten = 0.0f;
-								for(i = 0; i < 32; i++){
-									float v = wt[i] * invd;
-									int ip = v3nearasc(v, v3z7sub3bi8[sb], 8);
-									int in = v3nearasc(-v, v3z7sub3bi8[sb], 8);
-									float dp = wt[i] - ds * (float)v3z7sub3bi8[sb][ip];
-									float dn = wt[i] + ds * (float)v3z7sub3bi8[sb][in];
-									tep += dp * dp;
-									ten += dn * dn;
-								}
-								if(tep < bte) bte = tep;
-								if(ten < bte) bte = ten;
-							}
-							err += bte;
-						}
-						if(err < besterr){
-							besterr = err;
-							bestds = ds;
-						}
-					}
-					grpds[wg] = bestds;
-					if(bestds > maxd) maxd = bestds;
-				}
-				dg16 = (maxd < 1e-12f) ? 0 : f32tobf16(maxd);
-				dst->d[((vlong)rg * ng + g) * 16 + r] = dg16;
-				dgrp = bf16tof32(dg16);
-				for(wg = 0; wg < n128; wg++){
-					uchar *bp = rgp + (vlong)(g * n128 + wg) * 808;
-					uchar *subp = bp + 16 + pr * 3;
-					uchar *qp = bp + 40;
-					float *w = wrot + wg * 128;
-					uchar qds = (maxd >= 1e-12f && grpds[wg] > 1e-12f) ? (uchar)v3log5enc(grpds[wg] / dgrp) : 0;
-					float deff = dgrp * v3log5e8[qds];
-					u32int s12 = 0, v24;
-					bp[r] = qds;
-					if(deff >= 1e-18f){
-						float invd = 1.0f / deff;
-						for(t = 0; t < 4; t++){
-							float *wt = w + t * 32;
-							int bsub = 3;
-							float bte = 1e38f;
-							uchar q32[32];
-							for(sb = 0; sb < 4; sb++){
-								float tep = 0.0f, ten = 0.0f;
-								for(i = 0; i < 32; i++){
-									float v = wt[i] * invd;
-									int ip = v3nearasc(v, v3z7sub3bi8[sb], 8);
-									int in = v3nearasc(-v, v3z7sub3bi8[sb], 8);
-									float dp = wt[i] - deff * (float)v3z7sub3bi8[sb][ip];
-									float dn = wt[i] + deff * (float)v3z7sub3bi8[sb][in];
-									tep += dp * dp;
-									ten += dn * dn;
-								}
-								if(tep < bte){ bte = tep; bsub = sb; }
-								if(ten < bte){ bte = ten; bsub = sb + 4; }
-							}
-							s12 |= ((u32int)bsub << (t * 3));
-							for(i = 0; i < 32; i++){
-								float v = wt[i] * invd;
-								if(bsub < 4)
-									q32[i] = (uchar)v3nearasc(v, v3z7sub3bi8[bsub], 8);
-								else
-									q32[i] = (uchar)v3nearasc(-v, v3z7sub3bi8[bsub - 4], 8);
-							}
-							for(st = 0; st < 8; st++){
-								uchar *sp = qp + (t * 8 + st) * 24 + pr * 3;
-								u32int q12 = (u32int)q32[st * 4]
-									| ((u32int)q32[st * 4 + 1] << 3)
-									| ((u32int)q32[st * 4 + 2] << 6)
-									| ((u32int)q32[st * 4 + 3] << 9);
-								u32int cur = (u32int)sp[0] | ((u32int)sp[1] << 8) | ((u32int)sp[2] << 16);
-								if(hi == 0) cur = (cur & 0xFFF000U) | q12;
-								else cur = (cur & 0x000FFFU) | (q12 << 12);
-								sp[0] = (uchar)(cur & 0xFF);
-								sp[1] = (uchar)((cur >> 8) & 0xFF);
-								sp[2] = (uchar)((cur >> 16) & 0xFF);
-							}
-						}
-					} else {
-						/* zero block: pack index 3 (value 0) so dequant is exact 0 */
-						for(t = 0; t < 4; t++){
-							for(st = 0; st < 8; st++){
-								uchar *sp = qp + (t * 8 + st) * 24 + pr * 3;
-								u32int q12 = 3U | (3U << 3) | (3U << 6) | (3U << 9);
-								u32int cur = (u32int)sp[0] | ((u32int)sp[1] << 8) | ((u32int)sp[2] << 16);
-								if(hi == 0) cur = (cur & 0xFFF000U) | q12;
-								else cur = (cur & 0x000FFFU) | (q12 << 12);
-								sp[0] = (uchar)(cur & 0xFF);
-								sp[1] = (uchar)((cur >> 8) & 0xFF);
-								sp[2] = (uchar)((cur >> 16) & 0xFF);
-							}
-						}
-					}
-					v24 = (u32int)subp[0] | ((u32int)subp[1] << 8) | ((u32int)subp[2] << 16);
-					if(hi == 0) v24 = (v24 & 0xFFF000U) | s12;
-					else v24 = (v24 & 0x000FFFU) | (s12 << 12);
-					subp[0] = (uchar)(v24 & 0xFF);
-					subp[1] = (uchar)((v24 >> 8) & 0xFF);
-					subp[2] = (uchar)((v24 >> 16) & 0xFF);
-				}
-			}
-		}
-	}
-	free(wrot);
-	free(rowbuf);
-}
+typedef float (*V3ScaleFn)(float *w, void *ctx);
+typedef void (*V3PackFn)(uchar *bp, int r, float *w, float deff, void *ctx);
 
 static void
-quantd25hk64(Tensor *src, Tensor *dst)
+quantv3run(Tensor *src, Tensor *dst, int kind, int blkcols, int blkbytes, V3ScaleFn scalefn, V3PackFn packfn, void *ctx)
 {
-	static float alphas[4] = { 1.00f, 0.94f, 0.88f, 0.82f };
 	int rows = src->rows, cols = src->cols;
-	int nrg = rows >> 4, gsize, ng, nbpg;
+	int nrg = rows >> 4, gsize, ng, nbpg, rg, r, g, b, c;
 	vlong rowbytes = (vlong)cols * tensorbytes(src->kind, 1, 1);
+	vlong blkperrg = cols / blkcols;
 	float *rowbuf = malloc((vlong)cols * sizeof(float));
-	float *wrot = malloc((vlong)2048 * sizeof(float));
-	float cnorm2[16];
+	float *wrot;
 	uchar *out = (uchar*)dst->data;
-	int rg, r, g, b, s, it, i, k;
 
 	v3lutsinit();
-	for(k = 0; k < 16; k++)
-		cnorm2[k] = v3d25hcx[k] * v3d25hcx[k] + v3d25hcy[k] * v3d25hcy[k];
-	v3geom(D2_5H_K64, rows, cols, &gsize, &ng, nil);
-	nbpg = gsize >> 6;
-	if(gsize > 2048){
-		free(wrot);
-		wrot = malloc((vlong)gsize * sizeof(float));
-	}
-	assert(rowbuf != nil && wrot != nil);
-	memset(out, 0, tensorbytes(D2_5H_K64, rows, cols));
+	v3geom(kind, rows, cols, &gsize, &ng, nil);
+	nbpg = gsize / blkcols;
+	wrot = malloc((vlong)(gsize > 2048 ? gsize : 2048) * sizeof(float));
+	assert(rowbuf != nil && wrot != nil && nbpg <= 128);
+	memset(out, 0, tensorbytes(kind, rows, cols));
+
 	for(rg = 0; rg < nrg; rg++){
-		uchar *rgp = out + (vlong)rg * (cols >> 6) * 336;
+		uchar *rgp = out + (vlong)rg * blkperrg * blkbytes;
 		for(r = 0; r < 16; r++){
 			tensorcopyf32(rowbuf, (uchar*)src->data + (vlong)(rg * 16 + r) * rowbytes, src->kind, cols);
 			for(g = 0; g < ng; g++){
 				float *gr = rowbuf + g * gsize;
 				float grpds[128], maxd = 0.0f, dgrp;
 				ushort dg16;
-				assert(nbpg <= 128);
-				for(i = 0; i < gsize; i += 32)
-					rht32(wrot + i, gr + i);
+				for(c = 0; c < gsize; c += 32)
+					rht32(wrot + c, gr + c);
 				for(b = 0; b < nbpg; b++){
-					float *w = wrot + b * 64;
-					float amax = 0.0f, bestds, besterr = 1e38f;
-					for(i = 0; i < 64; i++){
-						float a = (w[i] < 0.0f) ? -w[i] : w[i];
-						if(a > amax) amax = a;
-					}
-					if(amax < 1e-12f){
-						grpds[b] = 0.0f;
-						continue;
-					}
-					bestds = amax / 127.0f;
-					for(s = 0; s < 4; s++){
-						float ds = (amax * alphas[s]) / 127.0f;
-						for(it = 0; it < 2; it++){
-							float num = 0.0f, den = 0.0f, invd = 1.0f / ds;
-							for(i = 0; i < 64; i += 2){
-								float x0 = w[i] * invd, x1 = w[i + 1] * invd;
-								int bk = 0, bs = 1;
-								float bsc = 1e38f;
-								for(k = 0; k < 16; k++){
-									float dot = x0 * v3d25hcx[k] + x1 * v3d25hcy[k];
-									int sg = (dot >= 0.0f) ? 1 : -1;
-									float ad = (dot >= 0.0f) ? dot : -dot;
-									float sc = cnorm2[k] - 2.0f * ad;
-									if(sc < bsc){ bsc = sc; bk = k; bs = sg; }
-								}
-								num += (float)bs * (w[i] * v3d25hcx[bk] + w[i + 1] * v3d25hcy[bk]);
-								den += cnorm2[bk];
-							}
-							if(den > 1e-12f && num > 0.0f)
-								ds = num / den;
-						}
-						{
-							float err = 0.0f, invd = 1.0f / ds;
-							for(i = 0; i < 64; i += 2){
-								float x0 = w[i] * invd, x1 = w[i + 1] * invd;
-								float x2 = x0 * x0 + x1 * x1;
-								float bsc = 1e38f;
-								for(k = 0; k < 16; k++){
-									float dot = x0 * v3d25hcx[k] + x1 * v3d25hcy[k];
-									float ad = (dot >= 0.0f) ? dot : -dot;
-									float sc = cnorm2[k] - 2.0f * ad;
-									if(sc < bsc) bsc = sc;
-								}
-								err += (x2 + bsc) * ds * ds;
-							}
-							if(err < besterr){
-								besterr = err;
-								bestds = ds;
-							}
-						}
-					}
-					grpds[b] = bestds;
-					if(bestds > maxd) maxd = bestds;
+					grpds[b] = scalefn(wrot + b * blkcols, ctx);
+					if(grpds[b] > maxd)
+						maxd = grpds[b];
 				}
 				dg16 = (maxd < 1e-12f) ? 0 : f32tobf16(maxd);
 				dst->d[((vlong)rg * ng + g) * 16 + r] = dg16;
 				dgrp = bf16tof32(dg16);
 				for(b = 0; b < nbpg; b++){
-					uchar *bp = rgp + (vlong)(g * nbpg + b) * 336;
-					uchar *qp = bp + 16;
-					float *w = wrot + b * 64;
+					uchar *bp = rgp + (vlong)(g * nbpg + b) * blkbytes;
 					uchar qds = (maxd >= 1e-12f && grpds[b] > 1e-12f) ? (uchar)v3log5enc(grpds[b] / dgrp) : 0;
-					float deff = dgrp * v3log5e8[qds];
 					bp[r] = qds;
-					if(deff < 1e-18f)
-						continue;
-					{
-						float invd = 1.0f / deff;
-						for(s = 0; s < 16; s++){
-							uchar *sp = qp + s * 20;
-							int bk[2], bs[2], pr;
-							u32int sgmask = GBIT32(sp + 16);
-							for(pr = 0; pr < 2; pr++){
-								float x0 = w[s * 4 + pr * 2] * invd;
-								float x1 = w[s * 4 + pr * 2 + 1] * invd;
-								float bsc = 1e38f;
-								bk[pr] = 0;
-								bs[pr] = 1;
-								for(k = 0; k < 16; k++){
-									float dot = x0 * v3d25hcx[k] + x1 * v3d25hcy[k];
-									int sg = (dot >= 0.0f) ? 1 : -1;
-									float ad = (dot >= 0.0f) ? dot : -dot;
-									float sc = cnorm2[k] - 2.0f * ad;
-									if(sc < bsc){ bsc = sc; bk[pr] = k; bs[pr] = sg; }
-								}
-							}
-							sp[r] = (uchar)((bk[0] & 15) | ((bk[1] & 15) << 4));
-							if(bs[0] < 0) sgmask |= (1U << (r * 2));
-							if(bs[1] < 0) sgmask |= (1U << (r * 2 + 1));
-							PBIT32(sp + 16, sgmask);
-						}
-					}
+					packfn(bp, r, wrot + b * blkcols, dgrp * v3log5e8[qds], ctx);
 				}
 			}
 		}
 	}
 	free(wrot);
 	free(rowbuf);
+}
+
+static float
+q4bestsub(float *wt, float ds, int *bsubout)
+{
+	float invd = 1.0f / ds, bte = 1e38f;
+	int bsub = 3, sb, i;
+
+	for(sb = 0; sb < 4; sb++){
+		float te = 0.0f;
+		for(i = 0; i < 32; i++){
+			int idx = v3nearasc(wt[i] * invd, v3q4sub2bi8[sb], 16);
+			float diff = wt[i] - ds * (float)v3q4sub2bi8[sb][idx];
+			te += diff * diff;
+		}
+		if(te < bte){
+			bte = te;
+			bsub = sb;
+		}
+	}
+	if(bsubout != nil)
+		*bsubout = bsub;
+	return bte;
+}
+
+static float
+q4blkscale(float *w, void *ctx)
+{
+	float amax = vecamax(w, 128), bestds, besterr = 1e38f;
+	int s, t;
+
+	USED(ctx);
+	if(amax < 1e-12f)
+		return 0.0f;
+	bestds = amax / 127.0f;
+	for(s = 0; s < 4; s++){
+		float ds = (amax * v3alphas[s]) / 127.0f, err = 0.0f;
+		for(t = 0; t < 4; t++)
+			err += q4bestsub(w + t * 32, ds, nil);
+		if(err < besterr){
+			besterr = err;
+			bestds = ds;
+		}
+	}
+	return bestds;
+}
+
+static void
+q4blkpack(uchar *bp, int r, float *w, float deff, void *ctx)
+{
+	uchar *qp = bp + 32, subbyte = 0;
+	float invd;
+	int t, p, c, i;
+
+	USED(ctx);
+	if(deff < 1e-18f){
+		bp[16 + r] = 0;
+		return;
+	}
+	invd = 1.0f / deff;
+	for(t = 0; t < 4; t++){
+		float *wt = w + t * 32;
+		int bsub = 3;
+		uchar q32[32];
+		q4bestsub(wt, deff, &bsub);
+		subbyte |= (uchar)(bsub << (t * 2));
+		for(i = 0; i < 32; i++)
+			q32[i] = (uchar)v3nearasc(wt[i] * invd, v3q4sub2bi8[bsub], 16);
+		for(p = 0; p < 4; p++){
+			uchar *sp = qp + (t * 4 + p) * 64 + r * 4;
+			for(c = 0; c < 4; c++)
+				sp[c] = (uchar)((q32[p * 8 + c] & 15) | ((q32[p * 8 + 4 + c] & 15) << 4));
+		}
+	}
+	bp[16 + r] = subbyte;
+}
+
+static void
+quantq4k128(Tensor *src, Tensor *dst)
+{
+	quantv3run(src, dst, Q4_K128, 128, 1056, q4blkscale, q4blkpack, nil);
+}
+
+static void
+put12in24(uchar *sp, int hi, u32int q12)
+{
+	u32int cur = (u32int)sp[0] | ((u32int)sp[1] << 8) | ((u32int)sp[2] << 16);
+
+	if(hi == 0)
+		cur = (cur & 0xFFF000U) | q12;
+	else
+		cur = (cur & 0x000FFFU) | (q12 << 12);
+	sp[0] = (uchar)(cur & 0xFF);
+	sp[1] = (uchar)((cur >> 8) & 0xFF);
+	sp[2] = (uchar)((cur >> 16) & 0xFF);
+}
+
+static float
+z7bestsub(float *wt, float ds, int *bsubout)
+{
+	float invd = 1.0f / ds, bte = 1e38f;
+	int bsub = 3, sb, i;
+
+	for(sb = 0; sb < 4; sb++){
+		float tep = 0.0f, ten = 0.0f;
+		for(i = 0; i < 32; i++){
+			float v = wt[i] * invd;
+			int ip = v3nearasc(v, v3z7sub3bi8[sb], 8);
+			int in = v3nearasc(-v, v3z7sub3bi8[sb], 8);
+			float dp = wt[i] - ds * (float)v3z7sub3bi8[sb][ip];
+			float dn = wt[i] + ds * (float)v3z7sub3bi8[sb][in];
+			tep += dp * dp;
+			ten += dn * dn;
+		}
+		if(tep < bte){ bte = tep; bsub = sb; }
+		if(ten < bte){ bte = ten; bsub = sb + 4; }
+	}
+	if(bsubout != nil)
+		*bsubout = bsub;
+	return bte;
+}
+
+static float
+z7blkscale(float *w, void *ctx)
+{
+	float amax = vecamax(w, 128), bestds, besterr = 1e38f;
+	int s, t;
+
+	USED(ctx);
+	if(amax < 1e-12f)
+		return 0.0f;
+	bestds = amax / 127.0f;
+	for(s = 0; s < 4; s++){
+		float ds = (amax * v3alphas[s]) / 127.0f, err = 0.0f;
+		for(t = 0; t < 4; t++)
+			err += z7bestsub(w + t * 32, ds, nil);
+		if(err < besterr){
+			besterr = err;
+			bestds = ds;
+		}
+	}
+	return bestds;
+}
+
+static void
+z7blkpack(uchar *bp, int r, float *w, float deff, void *ctx)
+{
+	int pr = r >> 1, hi = r & 1, t, st, i;
+	uchar *subp = bp + 16 + pr * 3, *qp = bp + 40;
+	u32int s12 = 0;
+
+	USED(ctx);
+	if(deff >= 1e-18f){
+		float invd = 1.0f / deff;
+		for(t = 0; t < 4; t++){
+			float *wt = w + t * 32;
+			int bsub = 3;
+			uchar q32[32];
+			z7bestsub(wt, deff, &bsub);
+			s12 |= ((u32int)bsub << (t * 3));
+			for(i = 0; i < 32; i++){
+				float v = wt[i] * invd;
+				if(bsub < 4)
+					q32[i] = (uchar)v3nearasc(v, v3z7sub3bi8[bsub], 8);
+				else
+					q32[i] = (uchar)v3nearasc(-v, v3z7sub3bi8[bsub - 4], 8);
+			}
+			for(st = 0; st < 8; st++){
+				u32int q12 = (u32int)q32[st * 4]
+					| ((u32int)q32[st * 4 + 1] << 3)
+					| ((u32int)q32[st * 4 + 2] << 6)
+					| ((u32int)q32[st * 4 + 3] << 9);
+				put12in24(qp + (t * 8 + st) * 24 + pr * 3, hi, q12);
+			}
+		}
+	} else {
+		/* zero block: pack index 3 (value 0) so dequant is exact 0 */
+		u32int q12 = 3U | (3U << 3) | (3U << 6) | (3U << 9);
+		for(t = 0; t < 4; t++)
+			for(st = 0; st < 8; st++)
+				put12in24(qp + (t * 8 + st) * 24 + pr * 3, hi, q12);
+	}
+	put12in24(subp, hi, s12);
+}
+
+static void
+quantz7k128(Tensor *src, Tensor *dst)
+{
+	quantv3run(src, dst, Z7_K128, 128, 808, z7blkscale, z7blkpack, nil);
+}
+
+static float
+d25hbestpair(float x0, float x1, float *cnorm2, int *bkout, int *bsout)
+{
+	float bsc = 1e38f;
+	int bk = 0, bs = 1, k;
+
+	for(k = 0; k < 16; k++){
+		float dot = x0 * v3d25hcx[k] + x1 * v3d25hcy[k];
+		int sg = (dot >= 0.0f) ? 1 : -1;
+		float ad = (dot >= 0.0f) ? dot : -dot;
+		float sc = cnorm2[k] - 2.0f * ad;
+		if(sc < bsc){
+			bsc = sc;
+			bk = k;
+			bs = sg;
+		}
+	}
+	if(bkout != nil)
+		*bkout = bk;
+	if(bsout != nil)
+		*bsout = bs;
+	return bsc;
+}
+
+static float
+d25hblkscale(float *w, void *ctx)
+{
+	float *cnorm2 = ctx;
+	float amax = vecamax(w, 64), bestds, besterr = 1e38f;
+	int s, it, i;
+
+	if(amax < 1e-12f)
+		return 0.0f;
+	bestds = amax / 127.0f;
+	for(s = 0; s < 4; s++){
+		float ds = (amax * v3alphas[s]) / 127.0f, err = 0.0f, invd;
+		for(it = 0; it < 2; it++){
+			float num = 0.0f, den = 0.0f;
+			invd = 1.0f / ds;
+			for(i = 0; i < 64; i += 2){
+				int bk, bs;
+				d25hbestpair(w[i] * invd, w[i + 1] * invd, cnorm2, &bk, &bs);
+				num += (float)bs * (w[i] * v3d25hcx[bk] + w[i + 1] * v3d25hcy[bk]);
+				den += cnorm2[bk];
+			}
+			if(den > 1e-12f && num > 0.0f)
+				ds = num / den;
+		}
+		invd = 1.0f / ds;
+		for(i = 0; i < 64; i += 2){
+			float x0 = w[i] * invd, x1 = w[i + 1] * invd;
+			float bsc = d25hbestpair(x0, x1, cnorm2, nil, nil);
+			err += (x0 * x0 + x1 * x1 + bsc) * ds * ds;
+		}
+		if(err < besterr){
+			besterr = err;
+			bestds = ds;
+		}
+	}
+	return bestds;
+}
+
+static void
+d25hblkpack(uchar *bp, int r, float *w, float deff, void *ctx)
+{
+	float *cnorm2 = ctx, invd;
+	uchar *qp = bp + 16;
+	int s, pr;
+
+	if(deff < 1e-18f)
+		return;
+	invd = 1.0f / deff;
+	for(s = 0; s < 16; s++){
+		uchar *sp = qp + s * 20;
+		int bk[2], bs[2];
+		u32int sgmask = GBIT32(sp + 16);
+		for(pr = 0; pr < 2; pr++)
+			d25hbestpair(w[s * 4 + pr * 2] * invd, w[s * 4 + pr * 2 + 1] * invd, cnorm2, &bk[pr], &bs[pr]);
+		sp[r] = (uchar)((bk[0] & 15) | ((bk[1] & 15) << 4));
+		if(bs[0] < 0) sgmask |= (1U << (r * 2));
+		if(bs[1] < 0) sgmask |= (1U << (r * 2 + 1));
+		PBIT32(sp + 16, sgmask);
+	}
+}
+
+static void
+quantd25hk64(Tensor *src, Tensor *dst)
+{
+	float cnorm2[16];
+	int k;
+
+	v3lutsinit();
+	for(k = 0; k < 16; k++)
+		cnorm2[k] = v3d25hcx[k] * v3d25hcx[k] + v3d25hcy[k] * v3d25hcy[k];
+	quantv3run(src, dst, D2_5H_K64, 64, 336, d25hblkscale, d25hblkpack, cnorm2);
 }
 
 Tensor

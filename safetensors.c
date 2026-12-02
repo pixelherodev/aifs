@@ -477,7 +477,7 @@ tokextractvocab(JSON *v)
 static void
 tokextractmerge(JSON *v, u32int rank)
 {
-	char *lhs = nil, *rhs = nil, *sp = nil;
+	char *lhs, *rhs, *sp = nil;
 	u32int ltok, rtok;
 	MergeNode *node;
 
@@ -494,8 +494,10 @@ tokextractmerge(JSON *v, u32int rank)
 		jsonexpecttype(v->first->next, JSONString);
 		lhs = v->first->val->s;
 		rhs = v->first->next->val->s;
-	}else
+	}else{
 		sysfatal("merge entry format unsupported");
+		return;
+	}
 
 	ltok = vocablookup(lhs);
 	rtok = vocablookup(rhs);
@@ -1122,21 +1124,24 @@ v3fallback(int target, int rows, int cols)
 	return BF16;
 }
 
-static int nfullattn;
-static int fullattnidx[nelem(ai.layer_types)];
-
-static void
-layerrolesinit(void)
+static int
+isspinetensor(char *name)
 {
-	u32int l;
+	return strstr(name, "self_attn.") != nil ||
+		strstr(name, "linear_attn.") != nil ||
+		strstr(name, "shared_expert.") != nil;
+}
 
-	nfullattn = 0;
-	for(l = 0; l < ai.nlayers && l < nelem(fullattnidx); l++){
-		if(ai.layer_types[l] == LAYER_FULL_ATTN)
-			fullattnidx[l] = nfullattn++;
-		else
-			fullattnidx[l] = -1;
-	}
+static int
+iscompactband(char *name, int layer)
+{
+	float frac, lo;
+
+	if(layer <= 1 || (ai.nlayers > 0 && layer >= (int)ai.nlayers - 1))
+		return 0;
+	frac = (ai.nlayers > 0) ? ((float)layer / (float)ai.nlayers) : 0.0f;
+	lo = (strstr(name, "down_proj") != nil) ? 0.45f : 0.15f;
+	return frac >= lo && frac < 0.875f;
 }
 
 static int
@@ -1144,7 +1149,6 @@ tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 {
 	int rows, cols, target;
 	int isfirst, issecond, islast;
-	float frac;
 
 	if(quantmode == QMODEF32)
 		return F32;
@@ -1173,7 +1177,7 @@ tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 	if(strncmp(name, "mtp.layers.", 11) == 0 || strstr(name, ".mtp.layers.") != nil){
 		if(quantmode == QMODELOSSLESS && !mtpexplicit)
 			target = Q8_K64;
-		else if(strstr(name, "self_attn.") != nil || strstr(name, "shared_expert.") != nil || strstr(name, "linear_attn.") != nil)
+		else if(isspinetensor(name))
 			target = Q8_K64;
 		else if(mtpexplicit && mtpmode == MTPQ8)
 			target = Q8_K64;
@@ -1195,29 +1199,15 @@ tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 	isfirst = (layer == 0);
 	issecond = (layer == 1);
 	islast = (ai.nlayers > 0 && layer == (int)ai.nlayers - 1);
-	frac = (layer >= 0 && ai.nlayers > 0) ? ((float)layer / (float)ai.nlayers) : 0.0f;
 
-	if(quantmode == QMODELOSSLESS || isfirst){
+	if(quantmode == QMODELOSSLESS || isfirst || isspinetensor(name)){
 		target = Q8_K64;
-	} else if(strstr(name, "self_attn.") != nil || strstr(name, "linear_attn.") != nil || strstr(name, "shared_expert.") != nil){
-		/* Uniform Q8_K64 layer spine across all tiers */
-		target = Q8_K64;
+	} else if(quantmode == QMODEBALANCED || issecond || islast){
+		target = Q4_K128;
+	} else if(quantmode == QMODECOMPACT && iscompactband(name, layer) && rhtk <= 4.5f){
+		target = D2_5H_K64;
 	} else {
-		/* Routed experts (mlp.experts.*) and Dense MLP */
-		if(quantmode == QMODEBALANCED){
-			target = Q4_K128;
-		} else if(issecond || islast){
-			target = Q4_K128;
-		} else if(quantmode == QMODECOMPACT){
-			int isdown = (strstr(name, "down_proj") != nil);
-			float lo = isdown ? 0.45f : 0.15f;
-			if(frac >= lo && frac < 0.875f && rhtk <= 4.5f)
-				target = D2_5H_K64;
-			else
-				target = Z7_K128;
-		} else {
-			target = Z7_K128;
-		}
+		target = Z7_K128;
 	}
 
 	return v3fallback(target, rows, cols);
@@ -1226,22 +1216,15 @@ tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 static int
 needsrhtk(char *name, int layer)
 {
-	float frac;
-
 	if(quantmode != QMODECOMPACT)
 		return 0;
 	if(strncmp(name, "mtp.layers.", 11) == 0 || strstr(name, ".mtp.layers.") != nil)
 		return 0;
-	if(layer <= 1 || (ai.nlayers > 0 && layer >= (int)ai.nlayers - 1))
-		return 0;
-	if(strstr(name, "self_attn.") != nil || strstr(name, "linear_attn.") != nil || strstr(name, "shared_expert.") != nil)
+	if(isspinetensor(name))
 		return 0;
 	if(strstr(name, "lm_head.") != nil || strstr(name, "embed_tokens") != nil || strstr(name, "mlp.gate.") != nil)
 		return 0;
-	frac = (ai.nlayers > 0) ? ((float)layer / (float)ai.nlayers) : 0.0f;
-	if(strstr(name, "down_proj") != nil)
-		return frac >= 0.45f && frac < 0.875f;
-	return frac >= 0.15f && frac < 0.875f;
+	return iscompactband(name, layer);
 }
 
 enum {
@@ -1299,20 +1282,8 @@ static OutBuf outb;
 static void
 writeall(int fd, void *buf, vlong n)
 {
-	uchar *p;
-	vlong left;
-	long w, chunk;
-
-	p = buf;
-	left = n;
-	while(left > 0){
-		chunk = left > 1048576 ? 1048576 : (long)left;
-		w = write(fd, p, chunk);
-		if(w <= 0)
-			sysfatal("writeall: write failed: %r");
-		p += w;
-		left -= w;
-	}
+	if(writenbytes(fd, buf, n) < 0)
+		sysfatal("writeall: write failed: %r");
 }
 
 static void
@@ -1950,7 +1921,6 @@ threadmain(int argc, char **argv)
 	tokenizerparse();
 	safetensorsinit();
 	modelplan(0);
-	layerrolesinit();
 	headeremit();
 	vocabemit();
 	bytetableemit();

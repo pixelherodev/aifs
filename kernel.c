@@ -480,42 +480,49 @@ cgdnconv(float *qkv, float *cs, float *cw, vlong convdim, vlong r0, vlong r1, vl
 	}
 }
 
-void
-cgdnhead(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps)
+static void
+cgdnrecur(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong w, float decay, float beta)
 {
 	float kvmem[256], delta[256];
-	float *Si, ki, qi, oss, oscale, zv, sigz;
+	float *Si, ki, qi;
 	double sv;
 	vlong i, j;
 
-	assert(dv <= 256);
-
-	for(j = 0; j < dv; j++)
+	assert(w <= 256);
+	for(j = 0; j < w; j++)
 		kvmem[j] = 0.0f;
 	for(i = 0; i < dk; i++){
 		ki = k[i];
-		Si = S + i * dv;
-		for(j = 0; j < dv; j++){
+		Si = S + i * w;
+		for(j = 0; j < w; j++){
 			sv = (double)Si[j] * (double)decay;
 			Si[j] = (sv > -1e-30 && sv < 1e-30) ? 0.0f : (float)sv;
 			kvmem[j] += Si[j] * ki;
 		}
 	}
-
-	for(j = 0; j < dv; j++){
+	for(j = 0; j < w; j++){
 		delta[j] = beta * (v[j] - kvmem[j]);
 		y[j] = 0.0f;
 	}
 	for(i = 0; i < dk; i++){
 		ki = k[i];
 		qi = q[i];
-		Si = S + i * dv;
-		for(j = 0; j < dv; j++){
+		Si = S + i * w;
+		for(j = 0; j < w; j++){
 			sv = (double)Si[j] + (double)ki * (double)delta[j];
 			Si[j] = (sv > -1e-30 && sv < 1e-30) ? 0.0f : (float)sv;
 			y[j] += Si[j] * qi;
 		}
 	}
+}
+
+void
+cgdnhead(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps)
+{
+	float oss, oscale, zv, sigz;
+	vlong j;
+
+	cgdnrecur(S, q, k, v, y, dk, dv, decay, beta);
 
 	oss = 0.0f;
 	for(j = 0; j < dv; j++)
@@ -531,37 +538,8 @@ cgdnhead(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *
 void
 cgdnchunk(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta)
 {
-	float kvmem[32], delta[32];
-	float *Si, ki, qi;
-	double sv;
-	vlong i, j;
-
-	(void)dv;
-	for(j = 0; j < 32; j++)
-		kvmem[j] = 0.0f;
-	for(i = 0; i < dk; i++){
-		ki = k[i];
-		Si = S + i * 32;
-		for(j = 0; j < 32; j++){
-			sv = (double)Si[j] * (double)decay;
-			Si[j] = (sv > -1e-30 && sv < 1e-30) ? 0.0f : (float)sv;
-			kvmem[j] += Si[j] * ki;
-		}
-	}
-	for(j = 0; j < 32; j++){
-		delta[j] = beta * (v[j0 + j] - kvmem[j]);
-		y[j0 + j] = 0.0f;
-	}
-	for(i = 0; i < dk; i++){
-		ki = k[i];
-		qi = q[i];
-		Si = S + i * 32;
-		for(j = 0; j < 32; j++){
-			sv = (double)Si[j] + (double)ki * (double)delta[j];
-			Si[j] = (sv > -1e-30 && sv < 1e-30) ? 0.0f : (float)sv;
-			y[j0 + j] += Si[j] * qi;
-		}
-	}
+	USED(dv);
+	cgdnrecur(S, q, k, v + j0, y + j0, dk, 32, decay, beta);
 }
 
 void

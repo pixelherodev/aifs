@@ -133,6 +133,9 @@ struct AI {
 #ifndef MOE_CHUNK
 #define MOE_CHUNK 512
 #endif
+#ifndef GEMM_CHUNK
+#define GEMM_CHUNK 64
+#endif
 
 struct AIRunState {
 	Tensor x;
@@ -389,6 +392,13 @@ struct ThreadBounds {
 	int clsb0, clsb1;
 };
 
+enum {
+	TASK_FORWARD = 0,
+	TASK_MTP = 1,
+	TASK_WARMUP = 2,
+	TASK_LOAD = 3,
+};
+
 struct ParallelPool {
 	int nthreads;
 	int nactive;
@@ -424,6 +434,37 @@ struct ParallelPool {
 	ThreadBounds bounds[MAXTHREADS];
 };
 
+enum {
+	ACT_NONE  = 0,
+	ACT_V3Q8  = 1,
+	ACT_V3LUT = 2,
+};
+
+enum {
+	M_EMBED,
+	M_QKV,
+	M_ROPENORM,
+	M_ATTNCORE,
+	M_WO,
+	M_GDNPROJ,
+	M_GDNCONV,
+	M_GDNREC,
+	M_GDNOUT,
+	M_ROUTER,
+	M_MOEW13,
+	M_MOEW2,
+	M_W13,
+	M_W2,
+	M_CLS,
+	M_MTPFC,
+	M_GPUGDN,
+	M_GPUATTN,
+	M_GPUSHARED,
+	M_GPUCLS,
+	M_GPUMTPCLS,
+	M_GPUMTPFC,
+};
+
 struct Kernels {
 	int avx2;
 	int avx512vnni;
@@ -431,6 +472,7 @@ struct Kernels {
 	void (*gemv[Nkind])(Tensor *out, Tensor *w, Tensor *x);
 	void (*rmsnorm[Nkind])(Tensor *out, Tensor *in, Tensor *w, float scale);
 	void (*vecadd[Nkind])(Tensor *dst, Tensor *src);
+	void (*vecaddscaled)(float *dst, float *src, int n, float scale);
 	float (*vecsumsq[Nkind])(Tensor *src);
 	void (*swiglu)(Tensor *out, Tensor *in);
 	void (*rope)(Tensor *w, float *cosp, float *sinp);
@@ -443,8 +485,33 @@ struct Kernels {
 	float (*attnsmvec)(float *p, int n, float mval);
 };
 
+typedef struct GpuOps GpuOps;
+struct GpuOps {
+	int  (*init)(schar *q4sub, float *log5e8);
+	int  (*active)(void);
+	int  (*supports)(int kind, int rows, int cols);
+	int  (*upload)(int kind, int rows, int cols, int gsize, int ngroups, void *src, vlong blkbytes, vlong totbytes);
+	int  (*uploadfd)(int kind, int rows, int cols, int gsize, int ngroups, int fd, vlong foff, vlong blkbytes, vlong totbytes, void *buf, vlong bufsz);
+	void (*stats)(vlong *vrambytes, int *ntensors);
+	void (*loadaux)(AI *ai);
+	void (*sessinit)(AISession *s, int nfull, int nlinear);
+	void (*sessreset)(AISession *s);
+	void (*sessfree)(AISession *s);
+	void (*snapsave)(AISession *s, AISessionSnapshot *snap);
+	void (*snaprestore)(AISession *s, AISessionSnapshot *snap);
+	void (*snapkvsave)(AISession *s, u16int *kv, u16int *mtpkv, int npos, int mtpnpos);
+	void (*snapkvrestore)(AISession *s, u16int *kv, u16int *mtpkv, int npos, int mtpnpos);
+	void (*gdnrollback)(AISession *s, int slot);
+	int  (*spineready)(AISession *s);
+	int  (*mtpready)(AISession *s);
+	int  (*forward)(AISession *s, int tid, int nactive, int *localsense);
+	int  (*mtpfc)(AISession *s, int tid, int nactive, int *localsense);
+	int  (*mtp)(AISession *s, int tid, int nactive, int *localsense);
+};
+
 extern ParallelPool pool;
 extern Kernels kernels;
+extern GpuOps gpu;
 extern void (*mwait)(volatile u32int *addr, u32int target);
 
 struct V3XAct {

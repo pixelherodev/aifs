@@ -3,7 +3,7 @@ LD=/opt/plan9/bin/9l
 USE_GPU=1
 ARCHFLAGS=`{case $(uname -m) in x86_64|amd64) echo -DARCH6;; esac}
 GPUFLAGS=`{if [ "$USE_GPU" = 1 ]; then echo -DUSE_GPU; fi}
-GPUOBJ=`{if [ "$USE_GPU" = 1 ]; then echo gpu_ocl.o; fi}
+GPUOBJ=`{if [ "$USE_GPU" = 1 ]; then echo gputransformer.o gpu_ocl.o; fi}
 GPULIBS=`{if [ "$USE_GPU" = 1 ]; then echo -lOpenCL; fi}
 CFLAGS=-O3 -I.p9p -I. -fno-strict-aliasing $ARCHFLAGS $GPUFLAGS
 P9PFLAGS=$CFLAGS -include port_p9p.h
@@ -22,6 +22,9 @@ ENGINE=\
 	dispatch.o\
 	kernel.o\
 	pool.o\
+	attn.o\
+	ffn.o\
+	mtp.o\
 	transformer.o\
 	tensor.o\
 	util.o\
@@ -53,8 +56,13 @@ avx_p9p.o: avx_p9p.c .p9p/dat.h .p9p/fns.h port_p9p.h
 	cp avx_p9p.c .p9p/avx_p9p.c
 	$CC $CFLAGS -o $target .p9p/avx_p9p.c
 
-gpu_ocl.o: gpu_ocl.c
+gpu_ocl.o: gpu_ocl.c gpu.h gpu_kernels.h
 	cc -O3 -Wall -c gpu_ocl.c -o $target
+
+gputransformer.o: gputransformer.c .p9p/dat.h .p9p/fns.h gpu.h port_p9p.h
+	mkdir -p .p9p
+	$SED gputransformer.c > .p9p/gputransformer.c
+	$CC $P9PFLAGS -o $target .p9p/gputransformer.c
 
 %.o: %.c .p9p/dat.h .p9p/fns.h port_p9p.h
 	mkdir -p .p9p
@@ -77,7 +85,7 @@ p9.safetensors: safetensors.o util.o tensor.o avx.o
 p9.infer: main.o $ENGINE
 	$LD -o $target $prereq -lm $GPULIBS
 
-p9.fs: fs.o $ENGINE
+p9.fs: fs.o prefix.o $ENGINE
 	$LD -o $target $prereq -lm $GPULIBS
 
 p9.infer2: infer.o

@@ -13,36 +13,25 @@ rngseed(AISession *s)
 		s->rng_state = 1;
 }
 
-int
-aisessioninit(AISession *s, AI *ai, AISessionConfig *cfg)
+static void* bufalloc(vlong sz, int usesbrk, void **raw);
+static int mtpalloc(AISession *s, int usesbrk);
+
+static int
+sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 {
-	vlong ksize, dk;
-	int nfull, nlinear;
-	void *kptr, *vptr;
+	AI *ai = s->ai;
+	vlong ksize, dk, statesz, convsz;
+	void *kptr, *vptr, *sptr, *cptr;
 
-	memset(s, 0, sizeof(AISession));
-	s->ai = ai;
-	if(cfg != nil)
-		s->config = *cfg;
+	if(gpu.sessinit != nil)
+		gpu.sessinit(s, nfull, nlinear);
 
-	s->pos = 0;
-	rngseed(s);
+	s->kcache.kind = BF16;
+	s->kcache.rows = (nfull > 0 ? nfull : 1);
+	s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->dhead);
+	s->vcache = s->kcache;
 
-	if(aiscratchinit(&s->state, &s->chunks, ai) < 0)
-		return -1;
-
-	nfull = s->state.nfull;
-	nlinear = s->state.nlinear;
-	if(gpuactive() && ai->gpuropecos > 0){
-		s->gpusessid = gpusessioninit(nfull, (int)ai->nkvheads, (int)ai->maxseq, (int)ai->dhead,
-			nlinear, (int)ai->linear_nvheads, (int)ai->linear_d_v, (int)ai->linear_d_v,
-			(int)ai->linear_conv_dim, (int)ai->linear_kernel, (int)ai->mtp_nlayers, ai->mtp_nlayers > 0);
-	}
 	if(s->gpusessid > 0){
-		s->kcache.kind = BF16;
-		s->kcache.rows = (nfull > 0 ? nfull : 1);
-		s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->dhead);
-		s->vcache = s->kcache;
 		if(nlinear > 0){
 			dk = ai->linear_d_v;
 			s->state.gdn_state.kind = F32;
@@ -54,38 +43,54 @@ aisessioninit(AISession *s, AI *ai, AISessionConfig *cfg)
 		}
 	} else {
 		ksize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * ai->dhead * sizeof(u16int);
-
-		kptr = sbrk64(ksize);
-		vptr = sbrk64(ksize);
-		if(kptr == (void*)-1 || vptr == (void*)-1){
-			werrstr("sbrk64 failed allocating KV cache");
+		kptr = bufalloc(ksize, usesbrk, &s->kcache_raw);
+		vptr = bufalloc(ksize, usesbrk, &s->vcache_raw);
+		if(kptr == nil || vptr == nil){
+			werrstr("failed allocating KV cache");
 			return -1;
 		}
-
-		s->kcache.kind = BF16;
-		s->kcache.rows = (nfull > 0 ? nfull : 1);
-		s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->dhead);
 		s->kcache.data = kptr;
-		s->vcache = s->kcache;
 		s->vcache.data = vptr;
 
 		if(nlinear > 0){
 			dk = ai->linear_d_v;
-			s->state.gdn_state = tensoralloc(F32, nlinear, (vlong)ai->linear_nvheads * dk * dk);
-			s->state.gdn_conv  = tensoralloc(F32, nlinear, (vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
-			if(s->state.gdn_state.data == (void*)-1 || s->state.gdn_conv.data == (void*)-1){
-				werrstr("sbrk64 failed allocating DeltaNet RunState buffers");
+			statesz = (vlong)nlinear * ai->linear_nvheads * dk * dk * sizeof(float);
+			convsz = (vlong)nlinear * ai->linear_conv_dim * (ai->linear_kernel - 1) * sizeof(float);
+			sptr = bufalloc(statesz, usesbrk, &s->gdnstate_raw);
+			cptr = bufalloc(convsz, usesbrk, &s->gdnconv_raw);
+			if(sptr == nil || cptr == nil){
+				werrstr("failed allocating DeltaNet state");
 				return -1;
 			}
-			memset(s->state.gdn_state.data, 0, (vlong)nlinear * ai->linear_nvheads * dk * dk * sizeof(float));
-			memset(s->state.gdn_conv.data, 0, (vlong)nlinear * ai->linear_conv_dim * (ai->linear_kernel - 1) * sizeof(float));
+			memset(sptr, 0, (ulong)statesz);
+			memset(cptr, 0, (ulong)convsz);
+			s->state.gdn_state = tensorvec(sptr, F32, 0);
+			s->state.gdn_state.rows = nlinear;
+			s->state.gdn_state.cols = (int)((vlong)ai->linear_nvheads * dk * dk);
+			s->state.gdn_conv = tensorvec(cptr, F32, 0);
+			s->state.gdn_conv.rows = nlinear;
+			s->state.gdn_conv.cols = (int)((vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
 		}
 	}
 
-	if(ai->mtp_nlayers > 0 && mtpalloc(s, 1) < 0)
+	if(ai->mtp_nlayers > 0 && mtpalloc(s, usesbrk) < 0)
 		return -1;
-
 	return 0;
+}
+
+int
+aisessioninit(AISession *s, AI *ai, AISessionConfig *cfg)
+{
+	memset(s, 0, sizeof(AISession));
+	s->ai = ai;
+	if(cfg != nil)
+		s->config = *cfg;
+	s->pos = 0;
+	rngseed(s);
+
+	if(aiscratchinit(&s->state, &s->chunks, ai) < 0)
+		return -1;
+	return sessioninitstate(s, s->state.nfull, s->state.nlinear, 1);
 }
 
 void
@@ -106,8 +111,8 @@ aisessionreset(AISession *s)
 	s->rep_pos = 0;
 	memset(s->mtp_drafted_pos, 0, sizeof(s->mtp_drafted_pos));
 	memset(s->mtp_accepted_pos, 0, sizeof(s->mtp_accepted_pos));
-	if(s->gpusessid > 0)
-		gpusessionreset(s->gpusessid);
+	if(s->gpusessid > 0 && gpu.sessreset != nil)
+		gpu.sessreset(s);
 	if(s->state.gdn_state.data != nil)
 		memset(s->state.gdn_state.data, 0, (vlong)s->state.gdn_state.rows * s->state.gdn_state.cols * sizeof(float));
 	if(s->state.gdn_conv.data != nil)
@@ -117,16 +122,13 @@ aisessionreset(AISession *s)
 void
 aisessionfree(AISession *s)
 {
-	if(s->gpusessid > 0){
-		gpusessionfree(s->gpusessid);
-		s->gpusessid = 0;
-	}
+	if(s->gpusessid > 0 && gpu.sessfree != nil)
+		gpu.sessfree(s);
 }
 
 static void*
 alloc64(vlong sz, void **raw)
 {
-	uintptr p;
 	void *q;
 
 	if(sz <= 0)
@@ -141,8 +143,7 @@ alloc64(vlong sz, void **raw)
 	*raw = malloc((ulong)(sz + 64));
 	if(*raw == nil)
 		return nil;
-	p = ((uintptr)*raw + 63) & ~(uintptr)63;
-	return (void*)p;
+	return align64(*raw);
 }
 
 static void*
@@ -222,15 +223,101 @@ mtpalloc(AISession *s, int usesbrk)
 	return 0;
 }
 
+static int
+scratchinitcore(AIRunState *st, AI *ai, int maxbatch, vlong qdim, vlong maxdim)
+{
+	vlong ffnmax = (ai->dff > ai->shared_dff) ? ai->dff : ai->shared_dff;
+	vlong maxcols = maxdim, bstr;
+
+	st->x      = tensoralloc(F32, maxbatch, ai->dmodel);
+	st->xb     = tensoralloc(F32, maxbatch, maxdim);
+	st->xb2    = tensoralloc(F32, maxbatch, maxdim);
+	st->q      = tensoralloc(F32, maxbatch, qdim);
+	st->k      = tensoralloc(F32, maxbatch, ai->nkvheads * ai->dhead);
+	st->v      = tensoralloc(F32, maxbatch, ai->nkvheads * ai->dhead);
+	st->attno  = sbrk64((vlong)MAXTHREADS * (MTP_MAX_DRAFT + 1) * ai->nheads * ai->dhead * sizeof(float));
+	st->attnml = sbrk64((vlong)MAXTHREADS * (MTP_MAX_DRAFT + 1) * ai->nheads * 2 * sizeof(float));
+	st->hb     = tensoralloc(F32, maxbatch, ffnmax);
+	st->hb2    = tensoralloc(F32, maxbatch, 2 * ffnmax);
+	st->logits = tensoralloc(F32, 1, ai->nvocab);
+	if(st->x.data == (void*)-1 || st->xb.data == (void*)-1 || st->xb2.data == (void*)-1 ||
+	   st->q.data == (void*)-1 || st->k.data == (void*)-1 || st->v.data == (void*)-1 ||
+	   st->hb.data == (void*)-1 || st->hb2.data == (void*)-1 || st->logits.data == (void*)-1 ||
+	   st->attno == (void*)-1 || st->attnml == (void*)-1){
+		werrstr("sbrk64 failed allocating RunState execution buffers");
+		return -1;
+	}
+	if(ai->attn_output_gate){
+		st->qg = tensoralloc(F32, maxbatch, 2 * qdim);
+		if(st->qg.data == (void*)-1){
+			werrstr("sbrk64 failed allocating qg buffer");
+			return -1;
+		}
+	}
+	if(qdim > maxcols) maxcols = qdim;
+	if(ai->linear_val_dim > maxcols) maxcols = ai->linear_val_dim;
+	if(ai->shared_dff > maxcols) maxcols = ai->shared_dff;
+	if(ai->moe_dff > maxcols) maxcols = ai->moe_dff;
+	bstr = (((maxcols + 127) / 128) + 1) * (vlong)sizeof(V3XAct);
+	st->xbq8 = sbrk64((vlong)MOE_CHUNK * bstr);
+	if(st->xbq8 == (void*)-1){
+		werrstr("sbrk64 failed allocating xbq8");
+		return -1;
+	}
+	return 0;
+}
+
+static int
+scratchinitgdn(AIRunState *st, AI *ai, int maxbatch)
+{
+	st->gdn_qkv = tensoralloc(F32, maxbatch, ai->linear_conv_dim);
+	st->gdn_z   = tensoralloc(F32, maxbatch, ai->linear_val_dim);
+	st->gdn_b   = tensoralloc(F32, maxbatch, ai->linear_nvheads);
+	st->gdn_a   = tensoralloc(F32, maxbatch, ai->linear_nvheads);
+	st->gdn_y   = tensoralloc(F32, maxbatch, ai->linear_val_dim);
+	st->gdn_yq8 = sbrk64((vlong)MOE_CHUNK * ((ai->linear_val_dim + 127) / 128) * sizeof(V3XAct));
+	if(st->gdn_qkv.data == (void*)-1 || st->gdn_z.data == (void*)-1 ||
+	   st->gdn_b.data == (void*)-1 || st->gdn_a.data == (void*)-1 ||
+	   st->gdn_y.data == (void*)-1 || st->gdn_yq8 == (void*)-1){
+		werrstr("sbrk64 failed allocating DeltaNet scratch buffers");
+		return -1;
+	}
+	return 0;
+}
+
+static int
+scratchinitmoe(AIRunState *st, AI *ai)
+{
+	vlong bstr = (((ai->moe_dff + 127) / 128) + 1) * (vlong)sizeof(V3XAct);
+	vlong w2luts = (vlong)sizeof(V3ActLut);
+
+	st->moe_logits = tensoralloc(F32, MOE_CHUNK, ai->nexperts);
+	st->moe_hb     = tensoralloc(F32, MOE_CHUNK * ai->nexperts_used, ai->moe_dff);
+	st->moe_idx    = calloc(MOE_CHUNK * ai->nexperts_used, sizeof(int));
+	st->moe_w      = calloc(MOE_CHUNK * ai->nexperts_used, sizeof(float));
+	st->moe_utok   = calloc(256 * MOE_CHUNK, sizeof(u16int));
+	st->moe_uslot  = calloc(256 * MOE_CHUNK, sizeof(uchar));
+	st->w2q8       = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * bstr);
+	st->xblut      = sbrk64((vlong)MOE_CHUNK * sizeof(V3ActLut));
+	st->w2lut      = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * (w2luts < 16384 ? w2luts : 16384));
+	if(st->moe_logits.data == (void*)-1 || st->moe_hb.data == (void*)-1 ||
+	   st->moe_idx == nil || st->moe_w == nil ||
+	   st->moe_utok == nil || st->moe_uslot == nil ||
+	   st->w2q8 == (void*)-1 || st->xblut == (void*)-1 || st->w2lut == (void*)-1){
+		werrstr("failed allocating MoE RunState buffers");
+		return -1;
+	}
+	return 0;
+}
+
 int
 aiscratchinit(AIRunState *st, Chunk **chunks, AI *ai)
 {
-	vlong qdim, maxdim;
-	int l, nfull, nlinear, maxbatch;
+	vlong qdim = (vlong)ai->nheads * ai->dhead;
+	vlong maxdim = (ai->dmodel > qdim) ? ai->dmodel : qdim;
+	int l, nfull = 0, nlinear = 0, maxbatch;
 
 	memset(st, 0, sizeof(AIRunState));
-	nfull = 0;
-	nlinear = 0;
 	for(l = 0; l < (int)ai->nlayers; l++){
 		if(ai->layer_types[l] == LAYER_LINEAR_ATTN){
 			st->full_idx[l] = -1;
@@ -242,9 +329,6 @@ aiscratchinit(AIRunState *st, Chunk **chunks, AI *ai)
 	}
 	st->nfull = nfull;
 	st->nlinear = nlinear;
-
-	qdim = (vlong)ai->nheads * ai->dhead;
-	maxdim = (ai->dmodel > qdim) ? ai->dmodel : qdim;
 	/*
 	 * Forward passes are chunked to at most MOE_CHUNK tokens; sizing scratch
 	 * buffers to ai->maxseq wastes tens of GiB of BSS virtual address space
@@ -252,89 +336,12 @@ aiscratchinit(AIRunState *st, Chunk **chunks, AI *ai)
 	 */
 	maxbatch = (ai->maxseq < MOE_CHUNK) ? (int)ai->maxseq : MOE_CHUNK;
 
-	st->x      = tensoralloc(F32, maxbatch, ai->dmodel);
-	st->xb     = tensoralloc(F32, maxbatch, maxdim);
-	st->xb2    = tensoralloc(F32, maxbatch, maxdim);
-	st->q      = tensoralloc(F32, maxbatch, qdim);
-	st->k      = tensoralloc(F32, maxbatch, ai->nkvheads * ai->dhead);
-	st->v      = tensoralloc(F32, maxbatch, ai->nkvheads * ai->dhead);
-	st->attno  = sbrk64((vlong)MAXTHREADS * (MTP_MAX_DRAFT + 1) * ai->nheads * ai->dhead * sizeof(float));
-	st->attnml = sbrk64((vlong)MAXTHREADS * (MTP_MAX_DRAFT + 1) * ai->nheads * 2 * sizeof(float));
-	st->hb     = tensoralloc(F32, maxbatch, ai->dff > ai->shared_dff ? ai->dff : ai->shared_dff);
-	st->hb2    = tensoralloc(F32, maxbatch, 2 * (ai->dff > ai->shared_dff ? ai->dff : ai->shared_dff));
-	st->logits = tensoralloc(F32, 1, ai->nvocab);
-
-	if(st->x.data == (void*)-1 || st->xb.data == (void*)-1 || st->xb2.data == (void*)-1 ||
-	   st->q.data == (void*)-1 || st->k.data == (void*)-1 || st->v.data == (void*)-1 ||
-	   st->hb.data == (void*)-1 || st->hb2.data == (void*)-1 || st->logits.data == (void*)-1 ||
-	   st->attno == (void*)-1 || st->attnml == (void*)-1){
-		werrstr("sbrk64 failed allocating RunState execution buffers");
+	if(scratchinitcore(st, ai, maxbatch, qdim, maxdim) < 0)
 		return -1;
-	}
-
-	if(ai->attn_output_gate){
-		st->qg = tensoralloc(F32, maxbatch, 2 * qdim);
-		if(st->qg.data == (void*)-1){
-			werrstr("sbrk64 failed allocating qg buffer");
-			return -1;
-		}
-	}
-
-	if(nlinear > 0){
-		st->gdn_qkv = tensoralloc(F32, maxbatch, ai->linear_conv_dim);
-		st->gdn_z   = tensoralloc(F32, maxbatch, ai->linear_val_dim);
-		st->gdn_b   = tensoralloc(F32, maxbatch, ai->linear_nvheads);
-		st->gdn_a   = tensoralloc(F32, maxbatch, ai->linear_nvheads);
-		st->gdn_y   = tensoralloc(F32, maxbatch, ai->linear_val_dim);
-		if(st->gdn_qkv.data == (void*)-1 || st->gdn_z.data == (void*)-1 ||
-		   st->gdn_b.data == (void*)-1 || st->gdn_a.data == (void*)-1 ||
-		   st->gdn_y.data == (void*)-1){
-			werrstr("sbrk64 failed allocating DeltaNet scratch buffers");
-			return -1;
-		}
-		st->gdn_yq8 = sbrk64((vlong)MOE_CHUNK * ((ai->linear_val_dim + 127) / 128) * sizeof(V3XAct) + 64);
-		if(st->gdn_yq8 == (void*)-1){
-			werrstr("sbrk64 failed allocating gdn_yq8");
-			return -1;
-		}
-	}
-
-	{
-		vlong maxcols = maxdim;
-		vlong bstr;
-		if(qdim > maxcols) maxcols = qdim;
-		if(ai->linear_val_dim > maxcols) maxcols = ai->linear_val_dim;
-		if(ai->shared_dff > maxcols) maxcols = ai->shared_dff;
-		if(ai->moe_dff > maxcols) maxcols = ai->moe_dff;
-		bstr = (((maxcols + 127) / 128) + 1) * (vlong)sizeof(V3XAct);
-		st->xbq8 = sbrk64((vlong)MOE_CHUNK * bstr + 64);
-		if(st->xbq8 == (void*)-1){
-			werrstr("sbrk64 failed allocating xbq8");
-			return -1;
-		}
-	}
-
-	if(ai->nexperts > 0){
-		vlong bstr = (((ai->moe_dff + 127) / 128) + 1) * (vlong)sizeof(V3XAct);
-		vlong w2luts = (vlong)sizeof(V3ActLut);
-		st->moe_logits = tensoralloc(F32, MOE_CHUNK, ai->nexperts);
-		st->moe_hb     = tensoralloc(F32, MOE_CHUNK * ai->nexperts_used, ai->moe_dff);
-		st->moe_idx    = calloc(MOE_CHUNK * ai->nexperts_used, sizeof(int));
-		st->moe_w      = calloc(MOE_CHUNK * ai->nexperts_used, sizeof(float));
-		st->moe_utok   = calloc(256 * MOE_CHUNK, sizeof(u16int));
-		st->moe_uslot  = calloc(256 * MOE_CHUNK, sizeof(uchar));
-		st->w2q8       = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * bstr + 64);
-		st->xblut      = sbrk64((vlong)MOE_CHUNK * sizeof(V3ActLut) + 64);
-		st->w2lut      = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * (w2luts < 16384 ? w2luts : 16384) + 64);
-		if(st->moe_logits.data == (void*)-1 || st->moe_hb.data == (void*)-1 ||
-		   st->moe_idx == nil || st->moe_w == nil ||
-		   st->moe_utok == nil || st->moe_uslot == nil ||
-		   st->w2q8 == (void*)-1 || st->xblut == (void*)-1 || st->w2lut == (void*)-1){
-			werrstr("failed allocating MoE RunState buffers");
-			return -1;
-		}
-	}
-
+	if(nlinear > 0 && scratchinitgdn(st, ai, maxbatch) < 0)
+		return -1;
+	if(ai->nexperts > 0 && scratchinitmoe(st, ai) < 0)
+		return -1;
 	*chunks = calloc(ai->maxseq, sizeof(Chunk));
 	if(*chunks == nil){
 		werrstr("OOM allocating chunk memory");
@@ -346,10 +353,6 @@ aiscratchinit(AIRunState *st, Chunk **chunks, AI *ai)
 int
 aisessioninitshared(AISession *s, AI *ai, AISessionConfig *cfg, AIRunState *scratch, Chunk *chunks)
 {
-	vlong ksize, vsize, dk, dv, statesz, convsz;
-	void *kptr, *vptr, *sptr, *cptr;
-	int nfull, nlinear;
-
 	memset(s, 0, sizeof(AISession));
 	s->ai = ai;
 	if(cfg != nil)
@@ -359,69 +362,7 @@ aisessioninitshared(AISession *s, AI *ai, AISessionConfig *cfg, AIRunState *scra
 	s->state = *scratch;
 	s->chunks = chunks;
 
-	nfull = scratch->nfull;
-	nlinear = scratch->nlinear;
-	if(gpuactive() && ai->gpuropecos > 0){
-		s->gpusessid = gpusessioninit(nfull, (int)ai->nkvheads, (int)ai->maxseq, (int)ai->dhead,
-			nlinear, (int)ai->linear_nvheads, (int)ai->linear_d_v, (int)ai->linear_d_v,
-			(int)ai->linear_conv_dim, (int)ai->linear_kernel, (int)ai->mtp_nlayers, ai->mtp_nlayers > 0);
-	}
-	if(s->gpusessid > 0){
-		s->kcache.kind = BF16;
-		s->kcache.rows = (nfull > 0 ? nfull : 1);
-		s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->dhead);
-		s->vcache = s->kcache;
-		if(nlinear > 0){
-			dk = ai->linear_d_v;
-			dv = ai->linear_d_v;
-			s->state.gdn_state.kind = F32;
-			s->state.gdn_state.rows = nlinear;
-			s->state.gdn_state.cols = (int)(ai->linear_nvheads * dk * dv);
-			s->state.gdn_conv.kind = F32;
-			s->state.gdn_conv.rows = nlinear;
-			s->state.gdn_conv.cols = (int)((vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
-		}
-	} else {
-		ksize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * ai->dhead * sizeof(u16int);
-		vsize = ksize;
-
-		kptr = alloc64(ksize, &s->kcache_raw);
-		vptr = alloc64(vsize, &s->vcache_raw);
-		if(kptr == nil || vptr == nil){
-			aisessionfreeshared(s);
-			werrstr("malloc failed allocating KV cache");
-			return -1;
-		}
-		s->kcache.kind = BF16;
-		s->kcache.rows = (nfull > 0 ? nfull : 1);
-		s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->dhead);
-		s->kcache.data = kptr;
-		s->vcache = s->kcache;
-		s->vcache.data = vptr;
-
-		if(nlinear > 0){
-			dk = ai->linear_d_v;
-			dv = ai->linear_d_v;
-			statesz = (vlong)nlinear * ai->linear_nvheads * dk * dv * sizeof(float);
-			convsz = (vlong)nlinear * ai->linear_conv_dim * (ai->linear_kernel - 1) * sizeof(float);
-			sptr = alloc64(statesz, &s->gdnstate_raw);
-			cptr = alloc64(convsz, &s->gdnconv_raw);
-			if(sptr == nil || cptr == nil){
-				aisessionfreeshared(s);
-				werrstr("malloc failed allocating DeltaNet session state");
-				return -1;
-			}
-			memset(sptr, 0, (ulong)statesz);
-			memset(cptr, 0, (ulong)convsz);
-			s->state.gdn_state = tensorvec(sptr, F32, 0);
-			s->state.gdn_state.rows = nlinear;
-			s->state.gdn_state.cols = (int)(ai->linear_nvheads * dk * dv);
-			s->state.gdn_conv = tensorvec(cptr, F32, 0);
-			s->state.gdn_conv.rows = nlinear;
-			s->state.gdn_conv.cols = (int)((vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
-		}
-	}
-	if(ai->mtp_nlayers > 0 && mtpalloc(s, 0) < 0){
+	if(sessioninitstate(s, scratch->nfull, scratch->nlinear, 0) < 0){
 		aisessionfreeshared(s);
 		return -1;
 	}
@@ -431,8 +372,8 @@ aisessioninitshared(AISession *s, AI *ai, AISessionConfig *cfg, AIRunState *scra
 void
 aisessionfreeshared(AISession *s)
 {
-	if(s->gpusessid > 0)
-		gpusessionfree(s->gpusessid);
+	if(s->gpusessid > 0 && gpu.sessfree != nil)
+		gpu.sessfree(s);
 	free(s->kcache_raw);
 	free(s->vcache_raw);
 	free(s->gdnstate_raw);
@@ -503,7 +444,7 @@ aisnapsave(AISession *s, AISessionSnapshot *snap)
 	if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
 		memmove(snap->mtp_h, s->mtp_h, (ulong)snap->mtp_hsize);
 	if(s->gpusessid > 0){
-		gpusnapsave(s->gpusessid, snap->gdnstate, snap->statesize, snap->gdnconv, snap->convsize);
+		gpu.snapsave(s, snap);
 	} else {
 		if(snap->gdnconv != nil && s->state.gdn_conv.data != nil && snap->convsize > 0)
 			memmove(snap->gdnconv, s->state.gdn_conv.data, snap->convsize);
@@ -528,7 +469,7 @@ aisnaprestore(AISession *s, AISessionSnapshot *snap)
 	if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
 		memmove(s->mtp_h, snap->mtp_h, (ulong)snap->mtp_hsize);
 	if(s->gpusessid > 0){
-		gpusnaprestore(s->gpusessid, snap->gdnstate, snap->statesize, snap->gdnconv, snap->convsize);
+		gpu.snaprestore(s, snap);
 	} else {
 		if(snap->gdnconv != nil && s->state.gdn_conv.data != nil && snap->convsize > 0)
 			memmove(s->state.gdn_conv.data, snap->gdnconv, snap->convsize);
@@ -546,68 +487,4 @@ aisnapfree(AISessionSnapshot *snap)
 		free(snap->mtp_h);
 	}
 	memset(snap, 0, sizeof(AISessionSnapshot));
-}
-
-static int
-isthinktok(AI *ai, u32int tok, u32int special, char *tag)
-{
-	char *str;
-
-	if(special != 0 && tok == special)
-		return 1;
-	str = aidecode(ai, tok);
-	return str != nil && strstr(str, tag) != nil;
-}
-
-int
-aistripthink(AISession *s, AISessionSnapshot *snap, u32int *gen, int ngen, u32int *nonthink)
-{
-	AI *ai;
-	int i, thinkendidx, thinkstartidx, startidx, nnonthink;
-	char *str;
-
-	return 0;
-	ai = s->ai;
-	thinkendidx = -1;
-	for(i = 0; i < ngen; i++){
-		if(isthinktok(ai, gen[i], ai->thinkend, "</think>")){
-			thinkendidx = i;
-			break;
-		}
-	}
-	if(thinkendidx < 0)
-		return 0;
-
-	thinkstartidx = -1;
-	for(i = 0; i < thinkendidx; i++){
-		if(isthinktok(ai, gen[i], ai->thinkstart, "<think>")){
-			thinkstartidx = i;
-			break;
-		}
-	}
-
-	nnonthink = 0;
-	if(thinkstartidx > 0){
-		for(i = 0; i < thinkstartidx; i++)
-			nonthink[nnonthink++] = gen[i];
-	}
-
-	startidx = thinkendidx + 1;
-	while(startidx < ngen){
-		str = aidecode(ai, gen[startidx]);
-		if(str != nil && (strcmp(str, "\n") == 0 || strcmp(str, "\r\n") == 0))
-			startidx++;
-		else
-			break;
-	}
-
-	for(i = startidx; i < ngen; i++)
-		nonthink[nnonthink++] = gen[i];
-
-	aisnaprestore(s, snap);
-	if(nnonthink > 0){
-		if(aiprefill(s, nonthink, nnonthink) < 0)
-			return -1;
-	}
-	return 1;
 }

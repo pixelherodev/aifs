@@ -29,6 +29,9 @@ ENGINE_OFILES=\
 	dispatch.$O\
 	kernel.$O\
 	pool.$O\
+	attn.$O\
+	ffn.$O\
+	mtp.$O\
 	transformer.$O\
 	tensor.$O\
 	util.$O\
@@ -38,7 +41,7 @@ ENGINE_OFILES=\
 	avx512.$O \
 
 INFER_OFILES=main.$O $ENGINE_OFILES
-FS_OFILES=fs.$O $ENGINE_OFILES
+FS_OFILES=fs.$O prefix.$O $ENGINE_OFILES
 
 $O.infer: $INFER_OFILES
 	$LD $LDFLAGS -o $target $INFER_OFILES
@@ -48,6 +51,3 @@ $O.fs: $FS_OFILES
 
 $O.infer2: infer.$O
 	$LD $LDFLAGS -o $target infer.$O
-
-$O.test: test.$O util_amd64.$O util.$O
-	$LD $LDFLAGS -o $target $prereq

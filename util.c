@@ -174,21 +174,6 @@ bf16tof32(ushort h)
 	return *(float*)&u;
 }
 
-ushort
-f32tof16(float f)
-{
-	u32int u = *(u32int*)&f;
-	u32int sign = (u >> 16) & 0x8000;
-	int exp = ((u >> 23) & 0xFF) - 127 + 15;
-	u32int mant = u & 0x7FFFFF;
-
-	if(exp <= 0)
-		return (ushort)sign;
-	if(exp >= 31)
-		return (ushort)(sign | 0x7C00);
-	return (ushort)(sign | (exp << 10) | (mant >> 13));
-}
-
 float
 f16tof32(ushort h)
 {
@@ -375,4 +360,57 @@ v3geom(int kind, int rows, int cols, int *gsizeout, int *ngroupsout, vlong *blkb
 		*ngroupsout = ngroups;
 	if(blkbytesout != nil)
 		*blkbytesout = ((vlong)rows >> 4) * nblk * bsz;
+}
+
+int
+readnbytes(int fd, void *buf, vlong n)
+{
+	uchar *p = buf;
+	long r, chunk;
+
+	while(n > 0){
+		chunk = n > (1<<20) ? (1<<20) : (long)n;
+		r = read(fd, p, chunk);
+		if(r <= 0)
+			return -1;
+		p += r;
+		n -= r;
+	}
+	return 0;
+}
+
+int
+writenbytes(int fd, void *buf, vlong n)
+{
+	uchar *p = buf;
+	long w, chunk;
+
+	while(n > 0){
+		chunk = n > (1<<20) ? (1<<20) : (long)n;
+		w = write(fd, p, chunk);
+		if(w <= 0)
+			return -1;
+		p += w;
+		n -= w;
+	}
+	return 0;
+}
+
+int
+preadfull(int fd, void *dst, vlong n, vlong off)
+{
+	uchar *p = dst;
+	vlong got = 0;
+
+	while(got < n){
+		vlong chunk = n - got;
+		long r;
+		if(chunk > (1 << 24))
+			chunk = 1 << 24;
+		r = pread(fd, p + got, (long)chunk, off + got);
+		if(r <= 0)
+			return -1;
+		got += r;
+	}
+	return 0;
 }

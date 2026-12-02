@@ -104,49 +104,6 @@ struct Session {
 	Session *wnext;
 };
 
-typedef struct PrefixCache PrefixCache;
-typedef struct PrefixDiskHdr PrefixDiskHdr;
-
-enum {
-	NPCACHE = 4,
-	MINDISKCACHETOK = 512,
-	MAXDISKCACHETOK = 98304,
-};
-
-struct PrefixCache {
-	int valid;
-	uvlong lastused;
-	u64int h1;
-	u64int h2;
-	ulong syslen;
-	char *sysprompt;
-	AISessionSnapshot snap;
-	u16int *kv;
-	vlong kvbytes;
-	u16int *mtpkv;
-	vlong mtpkvbytes;
-};
-
-struct PrefixDiskHdr {
-	char magic[8];
-	u64int h1;
-	u64int h2;
-	u64int syslen;
-	u32int pos;
-	u32int mtppos;
-	u32int mtphvalid;
-	u32int replen;
-	u32int reppos;
-	u32int nfull;
-	u32int nkvheads;
-	u32int dhead;
-	u32int mtpnlayers;
-	vlong convsize;
-	vlong statesize;
-	vlong mtphsize;
-	u32int rephist[REPPEN_WIN];
-};
-
 struct ServerState {
 	QLock lk;
 	Rendez workrendez;
@@ -155,10 +112,7 @@ struct ServerState {
 	AIRunState scratch;
 	Chunk *chunks;
 	AISessionSnapshot snap;
-	PrefixCache pcache[NPCACHE];
-	uvlong pcachegen;
 	u32int *gentokens;
-	u32int *nonthinktokens;
 
 	int nextid;
 	int nsessions;
@@ -617,105 +571,98 @@ createsession(Srv *srv)
 }
 
 static void
+fsopenclone(Req *r, int mode)
+{
+	Session *s;
+	CloneFid *cf;
+
+	if(mode != OREAD && mode != ORDWR){
+		respond(r, "permission denied");
+		return;
+	}
+	s = createsession(r->srv);
+	if(s == nil){
+		respond(r, "failed to create session");
+		return;
+	}
+	cf = emalloc9p(sizeof(CloneFid));
+	memset(cf, 0, sizeof(CloneFid));
+	cf->type = FidClone;
+	cf->orclose = (r->ifcall.mode & ORCLOSE) != 0;
+	snprint(cf->idbuf, sizeof(cf->idbuf), "%d\n", s->id);
+	qlock(&srvstate.lk);
+	s->ref++;
+	cf->sess = s;
+	qunlock(&srvstate.lk);
+	r->fid->aux = cf;
+	respond(r, nil);
+}
+
+static void
+fsopenprompt(Req *r, FileTag *ft, int mode)
+{
+	Session *s = ft->sess;
+	PromptFid *pf;
+
+	if(mode != OWRITE && mode != ORDWR){
+		respond(r, "permission denied");
+		return;
+	}
+	qlock(&srvstate.lk);
+	if(s->closing){
+		qunlock(&srvstate.lk);
+		respond(r, "session closed");
+		return;
+	}
+	if(s->generating || s->pending){
+		qunlock(&srvstate.lk);
+		respond(r, "session busy");
+		return;
+	}
+	if(ft->kind == Qprompt){
+		s->resplen = 0;
+		s->done = 0;
+	}
+	qunlock(&srvstate.lk);
+
+	pf = emalloc9p(sizeof(PromptFid));
+	memset(pf, 0, sizeof(PromptFid));
+	pf->type = FidPrompt;
+	r->fid->aux = pf;
+	respond(r, nil);
+}
+
+static void
 fsopen(Req *r)
 {
 	FileTag *ft;
-	Session *s;
-	PromptFid *pf;
-	CloneFid *cf;
-	int mode;
+	int mode = r->ifcall.mode & OMASK;
 
-	mode = r->ifcall.mode & OMASK;
 	if(r->fid->file->qid.type & QTDIR){
-		if(mode != OREAD){
-			respond(r, "permission denied");
-			return;
-		}
-		respond(r, nil);
+		respond(r, (mode == OREAD) ? nil : "permission denied");
 		return;
 	}
-
 	ft = r->fid->file->aux;
 	if(ft == nil){
 		respond(r, "unknown file");
 		return;
 	}
-
 	switch(ft->kind){
 	case Qrootctl:
 	case Qrootmetrics:
-		if(mode != OREAD){
-			respond(r, "permission denied");
-			return;
-		}
-		respond(r, nil);
-		break;
-	case Qclone:
-		if(mode != OREAD && mode != ORDWR){
-			respond(r, "permission denied");
-			return;
-		}
-		s = createsession(r->srv);
-		if(s == nil){
-			respond(r, "failed to create session");
-			return;
-		}
-		cf = emalloc9p(sizeof(CloneFid));
-		memset(cf, 0, sizeof(CloneFid));
-		cf->type = FidClone;
-		cf->orclose = (r->ifcall.mode & ORCLOSE) != 0;
-		snprint(cf->idbuf, sizeof(cf->idbuf), "%d\n", s->id);
-		qlock(&srvstate.lk);
-		s->ref++;
-		cf->sess = s;
-		qunlock(&srvstate.lk);
-		r->fid->aux = cf;
-		respond(r, nil);
-		break;
-	case Qctl:
-		if(mode != OREAD && mode != OWRITE && mode != ORDWR){
-			respond(r, "permission denied");
-			return;
-		}
-		respond(r, nil);
-		break;
 	case Qresp:
 	case Qmetrics:
-		if(mode != OREAD){
-			respond(r, "permission denied");
-			return;
-		}
-		respond(r, nil);
+		respond(r, (mode == OREAD) ? nil : "permission denied");
+		break;
+	case Qctl:
+		respond(r, (mode == OREAD || mode == OWRITE || mode == ORDWR) ? nil : "permission denied");
+		break;
+	case Qclone:
+		fsopenclone(r, mode);
 		break;
 	case Qprompt:
 	case Qsysprompt:
-		if(mode != OWRITE && mode != ORDWR){
-			respond(r, "permission denied");
-			return;
-		}
-		s = ft->sess;
-		qlock(&srvstate.lk);
-		if(s->closing){
-			qunlock(&srvstate.lk);
-			respond(r, "session closed");
-			return;
-		}
-		if(s->generating || s->pending){
-			qunlock(&srvstate.lk);
-			respond(r, "session busy");
-			return;
-		}
-		if(ft->kind == Qprompt){
-			s->resplen = 0;
-			s->done = 0;
-		}
-		qunlock(&srvstate.lk);
-
-		pf = emalloc9p(sizeof(PromptFid));
-		memset(pf, 0, sizeof(PromptFid));
-		pf->type = FidPrompt;
-		r->fid->aux = pf;
-		respond(r, nil);
+		fsopenprompt(r, ft, mode);
 		break;
 	default:
 		respond(r, "unknown file");
@@ -724,20 +671,48 @@ fsopen(Req *r)
 }
 
 static void
+fsreadrootmetrics(Req *r)
+{
+	char *mbuf, *p;
+	long tot = 0, len;
+	int i, idx, start;
+
+	qlock(&srvstate.lk);
+	start = (srvstate.metricshead - srvstate.metricscount + METRICSLOG) % METRICSLOG;
+	for(i = 0; i < srvstate.metricscount; i++){
+		idx = (start + i) % METRICSLOG;
+		if(srvstate.metricslog[idx] != nil)
+			tot += strlen(srvstate.metricslog[idx]);
+	}
+	mbuf = emalloc9p(tot + 1);
+	p = mbuf;
+	for(i = 0; i < srvstate.metricscount; i++){
+		idx = (start + i) % METRICSLOG;
+		if(srvstate.metricslog[idx] != nil){
+			len = strlen(srvstate.metricslog[idx]);
+			memmove(p, srvstate.metricslog[idx], len);
+			p += len;
+		}
+	}
+	*p = '\0';
+	qunlock(&srvstate.lk);
+	readstr(r, mbuf);
+	free(mbuf);
+	respond(r, nil);
+}
+
+static void
 fsread(Req *r)
 {
-	FileTag *ft;
+	FileTag *ft = r->fid->file->aux;
 	Session *s;
 	CloneFid *cf;
-	char buf[512];
-	char *st;
+	char buf[512], *st, *mcopy;
 
-	ft = r->fid->file->aux;
 	if(ft == nil){
 		respond(r, "unknown file");
 		return;
 	}
-
 	switch(ft->kind){
 	case Qrootctl:
 		qlock(&srvstate.lk);
@@ -748,35 +723,7 @@ fsread(Req *r)
 		respond(r, nil);
 		break;
 	case Qrootmetrics:
-		{
-			char *mbuf, *p;
-			long tot, len;
-			int i, idx, start;
-
-			qlock(&srvstate.lk);
-			tot = 0;
-			start = (srvstate.metricshead - srvstate.metricscount + METRICSLOG) % METRICSLOG;
-			for(i = 0; i < srvstate.metricscount; i++){
-				idx = (start + i) % METRICSLOG;
-				if(srvstate.metricslog[idx] != nil)
-					tot += strlen(srvstate.metricslog[idx]);
-			}
-			mbuf = emalloc9p(tot + 1);
-			p = mbuf;
-			for(i = 0; i < srvstate.metricscount; i++){
-				idx = (start + i) % METRICSLOG;
-				if(srvstate.metricslog[idx] != nil){
-					len = strlen(srvstate.metricslog[idx]);
-					memmove(p, srvstate.metricslog[idx], len);
-					p += len;
-				}
-			}
-			*p = '\0';
-			qunlock(&srvstate.lk);
-			readstr(r, mbuf);
-			free(mbuf);
-			respond(r, nil);
-		}
+		fsreadrootmetrics(r);
 		break;
 	case Qclone:
 		cf = r->fid->aux;
@@ -800,17 +747,13 @@ fsread(Req *r)
 		respond(r, nil);
 		break;
 	case Qmetrics:
-		{
-			char *mcopy;
-
-			s = ft->sess;
-			qlock(&srvstate.lk);
-			mcopy = s->metricsbuf != nil ? strdup(s->metricsbuf) : nil;
-			qunlock(&srvstate.lk);
-			readstr(r, mcopy != nil ? mcopy : "");
-			free(mcopy);
-			respond(r, nil);
-		}
+		s = ft->sess;
+		qlock(&srvstate.lk);
+		mcopy = s->metricsbuf != nil ? strdup(s->metricsbuf) : nil;
+		qunlock(&srvstate.lk);
+		readstr(r, mcopy != nil ? mcopy : "");
+		free(mcopy);
+		respond(r, nil);
 		break;
 	case Qresp:
 		s = ft->sess;
@@ -829,8 +772,6 @@ fsread(Req *r)
 		break;
 	}
 }
-
-static int prefixloadhash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen);
 
 static int
 parsehex64(char *s, u64int *out)
@@ -854,121 +795,186 @@ parsehex64(char *s, u64int *out)
 	return 0;
 }
 
+typedef struct CtlCmd CtlCmd;
+struct CtlCmd {
+	char *name;
+	char* (*fn)(Session*, Cmdbuf*, int*);
+};
+
+static char*
+ctlreset(Session *s, Cmdbuf *cb, int *doclose)
+{
+	char *err = nil;
+
+	USED(cb);
+	USED(doclose);
+	qlock(&srvstate.lk);
+	if(s->closing){
+		err = "session closed";
+	} else if(s->generating || s->pending){
+		err = "session busy";
+	} else {
+		aisessionreset(&s->session);
+		s->first = 1;
+		s->turn = 0;
+		s->turnh1 = 0;
+		s->turnh2 = 0;
+		s->resplen = 0;
+		s->done = 1;
+		free(s->metricsbuf);
+		s->metricsbuf = nil;
+		free(s->lastturnsnap);
+		s->lastturnsnap = nil;
+	}
+	qunlock(&srvstate.lk);
+	return err;
+}
+
+static char*
+ctlstop(Session *s, Cmdbuf *cb, int *doclose)
+{
+	USED(cb);
+	USED(doclose);
+	qlock(&srvstate.lk);
+	s->stop = 1;
+	qunlock(&srvstate.lk);
+	return nil;
+}
+
+static char*
+ctlmaxsteps(Session *s, Cmdbuf *cb, int *doclose)
+{
+	int n;
+
+	USED(doclose);
+	if(cb->nf < 2)
+		return "usage: maxsteps n";
+	n = atoi(cb->f[1]);
+	qlock(&srvstate.lk);
+	s->session.config.maxsteps = n;
+	qunlock(&srvstate.lk);
+	return nil;
+}
+
+static char*
+ctlmtp(Session *s, Cmdbuf *cb, int *doclose)
+{
+	char *err = nil;
+	int n;
+
+	USED(doclose);
+	if(cb->nf < 2)
+		return "usage: mtp k";
+	n = atoi(cb->f[1]);
+	if(n < 0 || n > MTP_MAX_DRAFT)
+		return "mtp out of range";
+	qlock(&srvstate.lk);
+	if(s->closing)
+		err = "session closed";
+	else if(s->generating || s->pending)
+		err = "session busy";
+	else
+		s->session.mtp_k = n;
+	qunlock(&srvstate.lk);
+	return err;
+}
+
+static char*
+ctlsysprompt(Session *s, Cmdbuf *cb, int *doclose)
+{
+	USED(doclose);
+	if(cb->nf < 2)
+		return "usage: sysprompt text";
+	qlock(&srvstate.lk);
+	free(s->session.config.sysprompt);
+	s->session.config.sysprompt = strdup(cb->f[1]);
+	qunlock(&srvstate.lk);
+	return nil;
+}
+
+static char*
+ctlthink(Session *s, Cmdbuf *cb, int *doclose)
+{
+	int n;
+
+	USED(doclose);
+	if(cb->nf < 2)
+		return "usage: think 0|1";
+	n = atoi(cb->f[1]);
+	qlock(&srvstate.lk);
+	s->session.config.nothink = (n == 0);
+	qunlock(&srvstate.lk);
+	return nil;
+}
+
+static char*
+ctlprefix(Session *s, Cmdbuf *cb, int *doclose)
+{
+	u64int h1, h2;
+	int busy;
+
+	USED(doclose);
+	if(cb->nf < 2 || strlen(cb->f[1]) != 32
+	|| parsehex64(cb->f[1], &h1) < 0
+	|| parsehex64(cb->f[1] + 16, &h2) < 0)
+		return "usage: prefix 32hexchars";
+	qlock(&srvstate.lk);
+	busy = s->closing || s->generating || s->pending;
+	qunlock(&srvstate.lk);
+	if(busy)
+		return "session busy";
+	if(prefixloadhash(&s->session, h1, h2, nil, 0) <= 0)
+		return "prefix not found";
+	qlock(&srvstate.lk);
+	s->first = 0;
+	s->turnh1 = h1;
+	s->turnh2 = h2;
+	qunlock(&srvstate.lk);
+	fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
+	return nil;
+}
+
+static char*
+ctlclose(Session *s, Cmdbuf *cb, int *doclose)
+{
+	USED(s);
+	USED(cb);
+	*doclose = 1;
+	return nil;
+}
+
+static CtlCmd ctlcmds[] = {
+	{ "reset",     ctlreset },
+	{ "stop",      ctlstop },
+	{ "maxsteps",  ctlmaxsteps },
+	{ "mtp",       ctlmtp },
+	{ "sysprompt", ctlsysprompt },
+	{ "think",     ctlthink },
+	{ "prefix",    ctlprefix },
+	{ "close",     ctlclose },
+	{ "destroy",   ctlclose },
+};
+
 static char*
 handlectl(Session *s, char *data, long count)
 {
 	Cmdbuf *cb;
 	char *err;
-	int n, doclose;
+	int i, doclose;
 
-	err = nil;
+	err = "unknown ctl command";
 	doclose = 0;
 	cb = parsecmd(data, count);
 	if(cb->nf == 0){
 		free(cb);
 		return nil;
 	}
-
-	if(strcmp(cb->f[0], "reset") == 0){
-		qlock(&srvstate.lk);
-		if(s->closing){
-			err = "session closed";
-		} else if(s->generating || s->pending){
-			err = "session busy";
-		} else {
-			aisessionreset(&s->session);
-			s->first = 1;
-			s->turn = 0;
-			s->turnh1 = 0;
-			s->turnh2 = 0;
-			s->resplen = 0;
-			s->done = 1;
-			free(s->metricsbuf);
-			s->metricsbuf = nil;
-			free(s->lastturnsnap);
-			s->lastturnsnap = nil;
+	for(i = 0; i < nelem(ctlcmds); i++){
+		if(strcmp(cb->f[0], ctlcmds[i].name) == 0){
+			err = ctlcmds[i].fn(s, cb, &doclose);
+			break;
 		}
-		qunlock(&srvstate.lk);
-	} else if(strcmp(cb->f[0], "stop") == 0){
-		qlock(&srvstate.lk);
-		s->stop = 1;
-		qunlock(&srvstate.lk);
-	} else if(strcmp(cb->f[0], "maxsteps") == 0){
-		if(cb->nf < 2){
-			err = "usage: maxsteps n";
-		} else {
-			n = atoi(cb->f[1]);
-			qlock(&srvstate.lk);
-			s->session.config.maxsteps = n;
-			qunlock(&srvstate.lk);
-		}
-	} else if(strcmp(cb->f[0], "mtp") == 0){
-		if(cb->nf < 2){
-			err = "usage: mtp k";
-		} else {
-			n = atoi(cb->f[1]);
-			if(n < 0 || n > MTP_MAX_DRAFT){
-				err = "mtp out of range";
-			} else {
-				qlock(&srvstate.lk);
-				if(s->closing)
-					err = "session closed";
-				else if(s->generating || s->pending)
-					err = "session busy";
-				else
-					s->session.mtp_k = n;
-				qunlock(&srvstate.lk);
-			}
-		}
-	} else if(strcmp(cb->f[0], "sysprompt") == 0){
-		if(cb->nf < 2){
-			err = "usage: sysprompt text";
-		} else {
-			qlock(&srvstate.lk);
-			free(s->session.config.sysprompt);
-			s->session.config.sysprompt = strdup(cb->f[1]);
-			qunlock(&srvstate.lk);
-		}
-	} else if(strcmp(cb->f[0], "think") == 0){
-		if(cb->nf < 2){
-			err = "usage: think 0|1";
-		} else {
-			n = atoi(cb->f[1]);
-			qlock(&srvstate.lk);
-			s->session.config.nothink = (n == 0);
-			qunlock(&srvstate.lk);
-		}
-	} else if(strcmp(cb->f[0], "prefix") == 0){
-		u64int h1, h2;
-		int busy;
-
-		if(cb->nf < 2 || strlen(cb->f[1]) != 32
-		|| parsehex64(cb->f[1], &h1) < 0
-		|| parsehex64(cb->f[1] + 16, &h2) < 0){
-			err = "usage: prefix 32hexchars";
-		} else {
-			qlock(&srvstate.lk);
-			busy = s->closing || s->generating || s->pending;
-			qunlock(&srvstate.lk);
-			if(busy){
-				err = "session busy";
-			} else if(prefixloadhash(&s->session, h1, h2, nil, 0) <= 0){
-				err = "prefix not found";
-			} else {
-				qlock(&srvstate.lk);
-				s->first = 0;
-				s->turnh1 = h1;
-				s->turnh2 = h2;
-				qunlock(&srvstate.lk);
-				fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
-			}
-		}
-	} else if(strcmp(cb->f[0], "close") == 0 || strcmp(cb->f[0], "destroy") == 0){
-		doclose = 1;
-	} else {
-		err = "unknown ctl command";
 	}
-
 	free(cb);
 	if(doclose)
 		closesession(s);
@@ -1188,565 +1194,6 @@ listensrvproc(void *arg)
 }
 #endif
 
-static int
-readnbytes(int fd, void *buf, vlong n)
-{
-	uchar *p = buf;
-	long r, chunk;
-
-	while(n > 0){
-		chunk = n > (1<<20) ? (1<<20) : (long)n;
-		r = read(fd, p, chunk);
-		if(r <= 0)
-			return -1;
-		p += r;
-		n -= r;
-	}
-	return 0;
-}
-
-static int
-writenbytes(int fd, void *buf, vlong n)
-{
-	uchar *p = buf;
-	long w, chunk;
-
-	while(n > 0){
-		chunk = n > (1<<20) ? (1<<20) : (long)n;
-		w = write(fd, p, chunk);
-		if(w != chunk)
-			return -1;
-		p += w;
-		n -= w;
-	}
-	return 0;
-}
-
-static void
-prefixhashbytes(u64int *h1, u64int *h2, void *data, ulong len)
-{
-	uchar *p = data;
-	ulong i;
-	u64int a = *h1, b = *h2;
-
-	for(i = 0; i < len; i++){
-		a ^= p[i];
-		a *= 0x100000001b3ULL;
-		b ^= (u64int)p[i] + (b >> 7);
-		b *= 0x9e3779b97f4a7c15ULL;
-	}
-	*h1 = a;
-	*h2 = b;
-}
-
-static void
-prefixhash(AI *ai, char *modelpath, char *sysprompt, ulong syslen, u64int *h1out, u64int *h2out)
-{
-	char *base;
-	u32int dims[7];
-	u64int h1 = 0xcbf29ce484222325ULL;
-	u64int h2 = 0x517cc1b727220a95ULL;
-
-	base = strrchr(modelpath, '/');
-	base = base != nil ? base + 1 : modelpath;
-	prefixhashbytes(&h1, &h2, base, strlen(base));
-
-	dims[0] = ai->nvocab;
-	dims[1] = ai->dmodel;
-	dims[2] = ai->nlayers;
-	dims[3] = ai->nkvheads;
-	dims[4] = ai->dhead;
-	dims[5] = ai->linear_d_v;
-	dims[6] = ai->mtp_nlayers;
-	prefixhashbytes(&h1, &h2, dims, sizeof(dims));
-	prefixhashbytes(&h1, &h2, sysprompt, syslen);
-	*h1out = h1;
-	*h2out = h2;
-}
-
-static void
-prefixcacheclear(PrefixCache *pc)
-{
-	free(pc->sysprompt);
-	pc->sysprompt = nil;
-	free(pc->kv);
-	pc->kv = nil;
-	pc->kvbytes = 0;
-	free(pc->mtpkv);
-	pc->mtpkv = nil;
-	pc->mtpkvbytes = 0;
-	aisnapfree(&pc->snap);
-	pc->valid = 0;
-}
-
-static int
-prefixcachealloc(PrefixCache *pc, vlong kvbytes, vlong mtpkvbytes, AISessionSnapshot *tmpl)
-{
-	pc->kvbytes = kvbytes;
-	if(kvbytes > 0){
-		pc->kv = malloc((ulong)kvbytes);
-		if(pc->kv == nil)
-			return -1;
-	}
-	pc->mtpkvbytes = mtpkvbytes;
-	if(mtpkvbytes > 0){
-		pc->mtpkv = malloc((ulong)mtpkvbytes);
-		if(pc->mtpkv == nil)
-			return -1;
-	}
-	pc->snap.convsize = tmpl->convsize;
-	if(tmpl->convsize > 0){
-		pc->snap.gdnconv = malloc((ulong)tmpl->convsize);
-		if(pc->snap.gdnconv == nil)
-			return -1;
-	}
-	pc->snap.statesize = tmpl->statesize;
-	if(tmpl->statesize > 0){
-		pc->snap.gdnstate = malloc((ulong)tmpl->statesize);
-		if(pc->snap.gdnstate == nil)
-			return -1;
-	}
-	pc->snap.mtp_hsize = tmpl->mtp_hsize;
-	if(tmpl->mtp_hsize > 0){
-		pc->snap.mtp_h = malloc((ulong)tmpl->mtp_hsize);
-		if(pc->snap.mtp_h == nil)
-			return -1;
-	}
-	return 0;
-}
-
-static void
-prefixkvplane(u16int **pp, u16int *kbase, u16int *vbase, int nlayers, int nkvheads, int npos, vlong rowstride, int dhead, int tocache)
-{
-	u16int *p = *pp;
-	vlong slicebytes = (vlong)npos * dhead * sizeof(u16int);
-	vlong step = (vlong)npos * dhead;
-	int l, h;
-
-	for(l = 0; l < nlayers; l++){
-		for(h = 0; h < nkvheads; h++){
-			vlong off = ((vlong)l * nkvheads + h) * rowstride;
-			if(tocache){
-				memmove(p, kbase + off, (ulong)slicebytes);
-				p += step;
-				memmove(p, vbase + off, (ulong)slicebytes);
-				p += step;
-			} else {
-				memmove(kbase + off, p, (ulong)slicebytes);
-				p += step;
-				memmove(vbase + off, p, (ulong)slicebytes);
-				p += step;
-			}
-		}
-	}
-	*pp = p;
-}
-
-static void
-prefixkvcopy(AISession *s, PrefixCache *pc, int tocache)
-{
-	AI *ai = s->ai;
-	vlong rowstride = (vlong)ai->maxseq * ai->dhead;
-	u16int *p;
-
-	p = pc->kv;
-	prefixkvplane(&p, (u16int*)s->kcache.data, (u16int*)s->vcache.data,
-		srvstate.scratch.nfull, (int)ai->nkvheads, pc->snap.pos, rowstride, (int)ai->dhead, tocache);
-
-	if(ai->mtp_nlayers > 0 && pc->snap.mtp_pos > 0 && pc->mtpkv != nil){
-		p = pc->mtpkv;
-		prefixkvplane(&p, (u16int*)s->mtp_kcache.data, (u16int*)s->mtp_vcache.data,
-			(int)ai->mtp_nlayers, (int)ai->nkvheads, pc->snap.mtp_pos, rowstride, (int)ai->dhead, tocache);
-	}
-}
-
-static int
-prefixkvio(int fd, u16int *kbase, u16int *vbase, int nlayers, int nkvheads, int npos, vlong rowstride, int dhead, int dowrite)
-{
-	vlong slicebytes = (vlong)npos * dhead * sizeof(u16int);
-	int l, h;
-
-	if(slicebytes <= 0)
-		return 0;
-	for(l = 0; l < nlayers; l++){
-		for(h = 0; h < nkvheads; h++){
-			vlong off = ((vlong)l * nkvheads + h) * rowstride;
-			if(dowrite){
-				if(writenbytes(fd, kbase + off, slicebytes) < 0
-				|| writenbytes(fd, vbase + off, slicebytes) < 0)
-					return -1;
-			} else {
-				if(readnbytes(fd, kbase + off, slicebytes) < 0
-				|| readnbytes(fd, vbase + off, slicebytes) < 0)
-					return -1;
-			}
-		}
-	}
-	return 0;
-}
-
-static int
-prefixreaddisk(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
-{
-	PrefixDiskHdr hdr;
-	AI *ai = s->ai;
-	vlong rowstride, kvbytes, mtpkvbytes;
-	char *dir, *path, *disksys;
-	int fd, nfull;
-
-	if(key == nil && keylen != 0)
-		return 0;
-
-	dir = cachedir();
-	if(dir == nil)
-		return 0;
-	path = smprint("%s/%016llux%016llux.aisnap", dir, h1, h2);
-	free(dir);
-	if(path == nil)
-		return 0;
-	fd = open(path, OREAD);
-	free(path);
-	if(fd < 0)
-		return 0;
-
-	if(readnbytes(fd, &hdr, sizeof(hdr)) < 0){
-		close(fd);
-		return 0;
-	}
-	nfull = srvstate.scratch.nfull;
-	if(memcmp(hdr.magic, "AISNAP01", 8) != 0 || hdr.h1 != h1 || hdr.h2 != h2
-	|| hdr.syslen != keylen || hdr.pos == 0 || hdr.pos > ai->maxseq
-	|| hdr.mtppos > ai->maxseq
-	|| hdr.nfull != (u32int)nfull || hdr.nkvheads != ai->nkvheads
-	|| hdr.dhead != ai->dhead || hdr.mtpnlayers != ai->mtp_nlayers
-	|| hdr.convsize != srvstate.snap.convsize || hdr.statesize != srvstate.snap.statesize
-	|| hdr.mtphsize != srvstate.snap.mtp_hsize){
-		close(fd);
-		return 0;
-	}
-
-	disksys = nil;
-	if(keylen > 0){
-		disksys = malloc(keylen + 1);
-		if(disksys == nil){
-			close(fd);
-			return 0;
-		}
-		if(readnbytes(fd, disksys, keylen) < 0 || memcmp(disksys, key, keylen) != 0){
-			free(disksys);
-			close(fd);
-			return 0;
-		}
-		disksys[keylen] = '\0';
-	}
-
-	/* Stream directly into session buffers to avoid Plan 9's 2 GiB malloc cap. */
-	rowstride = (vlong)ai->maxseq * ai->dhead;
-	kvbytes = (vlong)2 * nfull * ai->nkvheads * hdr.pos * ai->dhead * sizeof(u16int);
-	mtpkvbytes = (vlong)2 * ai->mtp_nlayers * ai->nkvheads * hdr.mtppos * ai->dhead * sizeof(u16int);
-	if(s->gpusessid > 0){
-		u16int *kvbuf, *mtpkvbuf;
-		kvbuf = malloc((ulong)kvbytes);
-		mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
-		if(kvbuf == nil || (mtpkvbytes > 0 && mtpkvbuf == nil)
-		|| readnbytes(fd, kvbuf, kvbytes) < 0
-		|| (mtpkvbytes > 0 && readnbytes(fd, mtpkvbuf, mtpkvbytes) < 0)
-		|| (hdr.convsize > 0 && readnbytes(fd, srvstate.snap.gdnconv, hdr.convsize) < 0)
-		|| (hdr.statesize > 0 && readnbytes(fd, srvstate.snap.gdnstate, hdr.statesize) < 0)
-		|| (hdr.mtphsize > 0 && readnbytes(fd, s->mtp_h, hdr.mtphsize) < 0)){
-			free(kvbuf);
-			free(mtpkvbuf);
-			free(disksys);
-			close(fd);
-			return 0;
-		}
-		gpusnapkvrestore(s->gpusessid, kvbuf, mtpkvbuf, (int)hdr.pos, (int)hdr.mtppos);
-		gpusnaprestore(s->gpusessid, srvstate.snap.gdnstate, hdr.statesize, srvstate.snap.gdnconv, hdr.convsize);
-		free(kvbuf);
-		free(mtpkvbuf);
-	} else if(prefixkvio(fd, (u16int*)s->kcache.data, (u16int*)s->vcache.data,
-		nfull, (int)ai->nkvheads, (int)hdr.pos, rowstride, (int)ai->dhead, 0) < 0
-	|| (ai->mtp_nlayers > 0 && hdr.mtppos > 0 && prefixkvio(fd,
-		(u16int*)s->mtp_kcache.data, (u16int*)s->mtp_vcache.data,
-		(int)ai->mtp_nlayers, (int)ai->nkvheads, (int)hdr.mtppos, rowstride, (int)ai->dhead, 0) < 0)
-	|| (hdr.convsize > 0 && readnbytes(fd, s->state.gdn_conv.data, hdr.convsize) < 0)
-	|| (hdr.statesize > 0 && readnbytes(fd, s->state.gdn_state.data, hdr.statesize) < 0)
-	|| (hdr.mtphsize > 0 && readnbytes(fd, s->mtp_h, hdr.mtphsize) < 0)){
-		free(disksys);
-		close(fd);
-		return 0;
-	}
-	close(fd);
-
-	s->pos = hdr.pos;
-	s->mtp_pos = (int)hdr.mtppos;
-	s->mtp_h_valid = (int)hdr.mtphvalid;
-	s->rep_len = (int)hdr.replen;
-	s->rep_pos = (int)hdr.reppos;
-	memmove(s->rep_hist, hdr.rephist, sizeof(s->rep_hist));
-	s->mtp_qhead = 0;
-	s->mtp_qtail = 0;
-	s->mtp_has_pending = 0;
-	s->mtpbypass = 0;
-
-	if(pc != nil){
-		prefixcacheclear(pc);
-		pc->h1 = h1;
-		pc->h2 = h2;
-		pc->syslen = keylen;
-		pc->sysprompt = disksys;
-		if(prefixcachealloc(pc, kvbytes, mtpkvbytes, &srvstate.snap) == 0){
-			aisnapsave(s, &pc->snap);
-			if(s->gpusessid > 0)
-				gpusnapkvsave(s->gpusessid, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
-			else
-				prefixkvcopy(s, pc, 1);
-			pc->valid = 1;
-		} else {
-			prefixcacheclear(pc);
-		}
-	} else {
-		free(disksys);
-	}
-	return 1;
-}
-
-static PrefixCache *
-prefixpickslot(void)
-{
-	PrefixCache *best;
-	int i;
-
-	best = &srvstate.pcache[0];
-	for(i = 0; i < NPCACHE; i++){
-		if(!srvstate.pcache[i].valid)
-			return &srvstate.pcache[i];
-		if(srvstate.pcache[i].lastused < best->lastused)
-			best = &srvstate.pcache[i];
-	}
-	return best;
-}
-
-static PrefixCache*
-prefixfindslot(u64int h1, u64int h2, char *key, ulong keylen)
-{
-	PrefixCache *pc;
-	int i;
-
-	for(i = 0; i < NPCACHE; i++){
-		pc = &srvstate.pcache[i];
-		if(pc->valid && pc->h1 == h1 && pc->h2 == h2 && pc->syslen == keylen
-		&& memcmp(pc->sysprompt, key, keylen) == 0)
-			return pc;
-	}
-	return nil;
-}
-
-static int
-prefixloadhash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
-{
-	PrefixCache *pc;
-	AI *ai = s->ai;
-	int hit;
-
-	if(key != nil){
-		pc = prefixfindslot(h1, h2, key, keylen);
-		if(pc != nil && pc->snap.pos <= ai->maxseq){
-			pc->lastused = ++srvstate.pcachegen;
-			aisnaprestore(s, &pc->snap);
-			if(s->gpusessid > 0)
-				gpusnapkvrestore(s->gpusessid, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
-			else
-				prefixkvcopy(s, pc, 0);
-			return 1;
-		}
-		pc = prefixpickslot();
-		hit = prefixreaddisk(pc, s, h1, h2, key, keylen);
-		if(hit > 0 && pc->valid)
-			pc->lastused = ++srvstate.pcachegen;
-		return hit;
-	}
-
-	return prefixreaddisk(nil, s, h1, h2, nil, 0);
-}
-
-static int
-prefixload(AISession *s, char *sysprompt)
-{
-	u64int h1, h2;
-	ulong syslen;
-
-	syslen = strlen(sysprompt);
-	prefixhash(s->ai, config.model, sysprompt, syslen, &h1, &h2);
-	return prefixloadhash(s, h1, h2, sysprompt, syslen);
-}
-
-static char*
-prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, u16int *kvpacked, u16int *mtpkvpacked)
-{
-	PrefixDiskHdr hdr;
-	AI *ai = s->ai;
-	vlong rowstride, kvbytes, mtpkvbytes;
-	char *dir, *path;
-	int fd, nfull;
-
-	if(s->pos < MINDISKCACHETOK || s->pos > MAXDISKCACHETOK)
-		return nil;
-	dir = cachedir();
-	if(dir == nil)
-		return nil;
-	if(mkdirp(dir) < 0){
-		fprint(2, "aifs: prefix cache mkdir %s failed: %r\n", dir);
-		free(dir);
-		return nil;
-	}
-	path = smprint("%s/%016llux%016llux.aisnap", dir, h1, h2);
-	free(dir);
-	if(path == nil)
-		return nil;
-	fd = create(path, OWRITE, 0644);
-	if(fd < 0){
-		fprint(2, "aifs: prefix cache create %s failed: %r\n", path);
-		free(path);
-		return nil;
-	}
-
-	nfull = srvstate.scratch.nfull;
-	rowstride = (vlong)ai->maxseq * ai->dhead;
-	kvbytes = (vlong)2 * nfull * ai->nkvheads * s->pos * ai->dhead * sizeof(u16int);
-	mtpkvbytes = (vlong)2 * ai->mtp_nlayers * ai->nkvheads * s->mtp_pos * ai->dhead * sizeof(u16int);
-
-	memset(&hdr, 0, sizeof(hdr));
-	memmove(hdr.magic, "AISNAP00", 8);
-	hdr.h1 = h1;
-	hdr.h2 = h2;
-	hdr.syslen = keylen;
-	hdr.pos = s->pos;
-	hdr.mtppos = (u32int)s->mtp_pos;
-	hdr.mtphvalid = (u32int)s->mtp_h_valid;
-	hdr.replen = (u32int)s->rep_len;
-	hdr.reppos = (u32int)s->rep_pos;
-	hdr.nfull = (u32int)nfull;
-	hdr.nkvheads = ai->nkvheads;
-	hdr.dhead = ai->dhead;
-	hdr.mtpnlayers = ai->mtp_nlayers;
-	hdr.convsize = srvstate.snap.convsize;
-	hdr.statesize = srvstate.snap.statesize;
-	hdr.mtphsize = srvstate.snap.mtp_hsize;
-	memmove(hdr.rephist, s->rep_hist, sizeof(hdr.rephist));
-
-	if(writenbytes(fd, &hdr, sizeof(hdr)) < 0
-	|| (keylen > 0 && writenbytes(fd, key, keylen) < 0)
-	|| (s->gpusessid > 0 ? (
-		writenbytes(fd, kvpacked, kvbytes) < 0
-		|| (mtpkvbytes > 0 && writenbytes(fd, mtpkvpacked, mtpkvbytes) < 0)
-		|| (hdr.convsize > 0 && writenbytes(fd, srvstate.snap.gdnconv, hdr.convsize) < 0)
-		|| (hdr.statesize > 0 && writenbytes(fd, srvstate.snap.gdnstate, hdr.statesize) < 0)
-	) : (
-		prefixkvio(fd, (u16int*)s->kcache.data, (u16int*)s->vcache.data,
-			nfull, (int)ai->nkvheads, (int)s->pos, rowstride, (int)ai->dhead, 1) < 0
-		|| (ai->mtp_nlayers > 0 && s->mtp_pos > 0 && prefixkvio(fd,
-			(u16int*)s->mtp_kcache.data, (u16int*)s->mtp_vcache.data,
-			(int)ai->mtp_nlayers, (int)ai->nkvheads, s->mtp_pos, rowstride, (int)ai->dhead, 1) < 0)
-		|| (hdr.convsize > 0 && writenbytes(fd, s->state.gdn_conv.data, hdr.convsize) < 0)
-		|| (hdr.statesize > 0 && writenbytes(fd, s->state.gdn_state.data, hdr.statesize) < 0)
-	))
-	|| (hdr.mtphsize > 0 && writenbytes(fd, s->mtp_h, hdr.mtphsize) < 0)
-	|| seek(fd, 0, 0) < 0
-	|| write(fd, "AISNAP01", 8) != 8){
-		fprint(2, "aifs: prefix cache write %s failed: %r\n", path);
-		close(fd);
-		remove(path);
-		free(path);
-		return nil;
-	}
-	close(fd);
-	fprint(2, "aifs: saved prefix cache (%ud tokens) -> %s\n", s->pos, path);
-	return path;
-}
-
-static char*
-prefixsavehash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
-{
-	PrefixCache *pc;
-	AI *ai = s->ai;
-	vlong kvbytes, mtpkvbytes;
-	char *path;
-	int nfull;
-
-	if(s->pos == 0)
-		return nil;
-	if(key == nil && keylen != 0)
-		return nil;
-
-	if(key == nil){
-		if(s->gpusessid > 0){
-			u16int *kvbuf, *mtpkvbuf;
-			nfull = srvstate.scratch.nfull;
-			kvbytes = (vlong)2 * nfull * ai->nkvheads * s->pos * ai->dhead * sizeof(u16int);
-			mtpkvbytes = (vlong)2 * ai->mtp_nlayers * ai->nkvheads * s->mtp_pos * ai->dhead * sizeof(u16int);
-			kvbuf = malloc((ulong)kvbytes);
-			mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
-			if(kvbuf == nil || (mtpkvbytes > 0 && mtpkvbuf == nil)){
-				free(kvbuf);
-				free(mtpkvbuf);
-				return nil;
-			}
-			aisnapsave(s, &srvstate.snap);
-			gpusnapkvsave(s->gpusessid, kvbuf, mtpkvbuf, (int)s->pos, s->mtp_pos);
-			path = prefixwritedisk(s, h1, h2, nil, 0, kvbuf, mtpkvbuf);
-			free(kvbuf);
-			free(mtpkvbuf);
-			return path;
-		}
-		return prefixwritedisk(s, h1, h2, nil, 0, nil, nil);
-	}
-
-	nfull = srvstate.scratch.nfull;
-	kvbytes = (vlong)2 * nfull * ai->nkvheads * s->pos * ai->dhead * sizeof(u16int);
-	mtpkvbytes = (vlong)2 * ai->mtp_nlayers * ai->nkvheads * s->mtp_pos * ai->dhead * sizeof(u16int);
-
-	pc = prefixfindslot(h1, h2, key, keylen);
-	if(pc == nil)
-		pc = prefixpickslot();
-	prefixcacheclear(pc);
-	pc->h1 = h1;
-	pc->h2 = h2;
-	pc->syslen = keylen;
-	if(keylen > 0){
-		pc->sysprompt = malloc(keylen + 1);
-		if(pc->sysprompt == nil)
-			return nil;
-		memmove(pc->sysprompt, key, keylen + 1);
-	}
-	if(prefixcachealloc(pc, kvbytes, mtpkvbytes, &srvstate.snap) < 0){
-		fprint(2, "aifs: in-memory prefix cache alloc failed (%lld bytes)\n", kvbytes + mtpkvbytes);
-		prefixcacheclear(pc);
-		return prefixwritedisk(s, h1, h2, key, keylen, nil, nil);
-	}
-	aisnapsave(s, &pc->snap);
-	if(s->gpusessid > 0){
-		gpusnapkvsave(s->gpusessid, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
-		aisnapsave(s, &srvstate.snap);
-	} else {
-		prefixkvcopy(s, pc, 1);
-	}
-	pc->valid = 1;
-	pc->lastused = ++srvstate.pcachegen;
-	return prefixwritedisk(s, h1, h2, key, keylen, pc->kv, pc->mtpkv);
-}
-
-static void
-prefixsave(AISession *s, char *sysprompt)
-{
-	u64int h1, h2;
-	ulong syslen;
-
-	syslen = strlen(sysprompt);
-	prefixhash(s->ai, config.model, sysprompt, syslen, &h1, &h2);
-	free(prefixsavehash(s, h1, h2, sysprompt, syslen));
-}
-
 static void
 metricslogappend(char *line)
 {
@@ -1760,19 +1207,15 @@ metricslogappend(char *line)
 		srvstate.metricscount++;
 }
 
-static void
-runturn(Session *s, char *pbuf)
+static int
+turnprefill(Session *s, char *pbuf, vlong *pos0out, int *cachehitout)
 {
-	vlong tok, ngen, tstart, tprefill, tend, pos0, nprefill;
-	int i, maxs, stopnow, hit, cachehit, stripped, ntoks;
-	u32int *toks;
+	char *sys;
 	ulong syslen;
-	char *str, *sys, *mbuf, *mline;
+	int hit;
 
-	pos0 = (vlong)s->session.pos;
-	cachehit = 0;
-	tstart = nsec();
-	poolsetgenerating(1);
+	*pos0out = (vlong)s->session.pos;
+	*cachehitout = 0;
 	if(s->first){
 		sys = s->session.config.sysprompt;
 		syslen = sys != nil ? strlen(sys) : 0;
@@ -1781,34 +1224,57 @@ runturn(Session *s, char *pbuf)
 			hit = prefixload(&s->session, sys);
 			if(hit == 0){
 				if(aichatsys(&s->session, sys) < 0)
-					goto prefillerr;
+					return -1;
 				prefixsave(&s->session, sys);
 			}
 			if(hit > 0){
-				cachehit = 1;
-				pos0 = (vlong)s->session.pos;
+				*cachehitout = 1;
+				*pos0out = (vlong)s->session.pos;
 				fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
 			}
 		}
 		if(aichatuser(&s->session, pbuf, 0) < 0)
-			goto prefillerr;
+			return -1;
 	} else {
 		if(aichatuser(&s->session, pbuf, 1) < 0)
-			goto prefillerr;
+			return -1;
 	}
+	return aichatthink(&s->session);
+}
 
-	/* Snapshot before <think>\n so aistripthink rolls back to <|im_start|>assistant\n. */
-	aisnapsave(&s->session, &srvstate.snap);
-	if(aichatthink(&s->session) < 0)
-		goto prefillerr;
+static void
+turnsaveprefix(Session *s, char *pbuf, vlong ngen)
+{
+	char *str, *snappath;
+	int i;
 
-	tprefill = nsec();
-	nprefill = (vlong)s->session.pos - pos0;
-	metricsreset();
-	metricsresetmtp(&s->session);
+	prefixhashbytes(&s->turnh1, &s->turnh2, "\x01", 1);
+	prefixhashbytes(&s->turnh1, &s->turnh2, pbuf, strlen(pbuf));
+	prefixhashbytes(&s->turnh1, &s->turnh2, "\x02", 1);
+	for(i = 0; i < (int)ngen; i++){
+		str = aidecode(s->session.ai, srvstate.gentokens[i]);
+		if(str != nil && str[0] != '\0')
+			prefixhashbytes(&s->turnh1, &s->turnh2, str, strlen(str));
+	}
+	snappath = prefixsavehash(&s->session, s->turnh1, s->turnh2, nil, 0);
+	if(snappath != nil){
+		if(s->lastturnsnap != nil && strcmp(s->lastturnsnap, snappath) != 0)
+			remove(s->lastturnsnap);
+		free(s->lastturnsnap);
+		s->lastturnsnap = snappath;
+	}
+}
 
-	if(0){
-prefillerr:
+static void
+runturn(Session *s, char *pbuf)
+{
+	vlong tok, ngen, tstart, tprefill, tend, pos0, nprefill;
+	int i, maxs, stopnow, cachehit;
+	char *str, *mbuf, *mline;
+
+	tstart = nsec();
+	poolsetgenerating(1);
+	if(turnprefill(s, pbuf, &pos0, &cachehit) < 0){
 		poolsetgenerating(0);
 		qlock(&srvstate.lk);
 		respappend(s, "error: prefill failed\n", 22);
@@ -1818,6 +1284,11 @@ prefillerr:
 		qunlock(&srvstate.lk);
 		return;
 	}
+
+	tprefill = nsec();
+	nprefill = (vlong)s->session.pos - pos0;
+	metricsreset();
+	metricsresetmtp(&s->session);
 
 	s->first = 0;
 	s->turn++;
@@ -1872,37 +1343,8 @@ prefillerr:
 	stopnow = s->closing || s->stop;
 	qunlock(&srvstate.lk);
 
-	if(!stopnow){
-		stripped = aistripthink(&s->session, &srvstate.snap, srvstate.gentokens, (int)ngen, srvstate.nonthinktokens);
-		if(stripped < 0)
-			fprint(2, "aifs: non-thinking prefill rollback failed: %r\n");
-		if(stripped >= 0){
-			prefixhashbytes(&s->turnh1, &s->turnh2, "\x01", 1);
-			prefixhashbytes(&s->turnh1, &s->turnh2, pbuf, strlen(pbuf));
-			prefixhashbytes(&s->turnh1, &s->turnh2, "\x02", 1);
-			if(stripped > 0){
-				ntoks = (int)(s->session.pos - srvstate.snap.pos);
-				toks = srvstate.nonthinktokens;
-			} else {
-				ntoks = (int)ngen;
-				toks = srvstate.gentokens;
-			}
-			for(i = 0; i < ntoks; i++){
-				str = aidecode(s->session.ai, toks[i]);
-				if(str != nil && str[0] != '\0')
-					prefixhashbytes(&s->turnh1, &s->turnh2, str, strlen(str));
-			}
-			{
-				char *snappath = prefixsavehash(&s->session, s->turnh1, s->turnh2, nil, 0);
-				if(snappath != nil){
-					if(s->lastturnsnap != nil && strcmp(s->lastturnsnap, snappath) != 0)
-						remove(s->lastturnsnap);
-					free(s->lastturnsnap);
-					s->lastturnsnap = snappath;
-				}
-			}
-		}
-	}
+	if(!stopnow)
+		turnsaveprefix(s, pbuf, ngen);
 
 	poolsetgenerating(0);
 	qlock(&srvstate.lk);
@@ -1923,8 +1365,9 @@ threadmain(int argc, char **argv)
 	argparse(argc, argv);
 	dispatchinit();
 	if(usegpu){
-		v3lutsinit();
-		if(gpuinit(v3q4sub2bi8[0], v3log5e8) < 0)
+		if(gpu.init == nil)
+			sysfatal("GPU offload not compiled in");
+		if(gpu.init(v3q4sub2bi8[0], v3log5e8) < 0)
 			sysfatal("failed to initialize GPU offload");
 	}
 
@@ -1950,10 +1393,10 @@ threadmain(int argc, char **argv)
 
 	if(aisnapinitmodel(&srvstate.model, &srvstate.scratch, &srvstate.snap) < 0)
 		sysfatal("failed to initialize session snapshot: %r");
+	prefixinit(srvstate.scratch.nfull, &srvstate.snap, config.model);
 	srvstate.gentokens = mallocz((vlong)srvstate.model.maxseq * sizeof(u32int), 0);
-	srvstate.nonthinktokens = mallocz((vlong)srvstate.model.maxseq * sizeof(u32int), 0);
-	if(srvstate.gentokens == nil || srvstate.nonthinktokens == nil)
-		sysfatal("OOM allocating token rollback buffers");
+	if(srvstate.gentokens == nil)
+		sysfatal("OOM allocating token buffer");
 
 	aisrv.tree = alloctree(nil, nil, DMDIR|0777, destroyfile);
 	closefile(createfile(aisrv.tree->root, "ctl", nil, 0444, newtag(Qrootctl, nil)));

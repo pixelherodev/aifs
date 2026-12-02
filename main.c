@@ -138,7 +138,7 @@ metricsprint(AI *model, AISession *session, vlong nprefill, vlong ngen, vlong st
 }
 
 static void
-runprompt(AI *model, AISession *session, AISessionSnapshot *snap, u32int *gentokens, u32int *nonthinktokens, char *pbuf, int is_first_turn)
+runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 {
 	vlong tok, starttime, prefilltime, endtime, ngen, pos0, nprefill;
 	int i, maxs;
@@ -158,8 +158,6 @@ runprompt(AI *model, AISession *session, AISessionSnapshot *snap, u32int *gentok
 		return;
 	}
 
-	/* Snapshot before <think>\n so aistripthink rolls back to <|im_start|>assistant\n. */
-	aisnapsave(session, snap);
 	if(aichatthink(session) < 0){
 		poolsetgenerating(0);
 		fprint(2, "aichatthink prefill failed\n");
@@ -184,7 +182,6 @@ runprompt(AI *model, AISession *session, AISessionSnapshot *snap, u32int *gentok
 		}
 		if((u32int)tok == model->eos || (u32int)tok == model->imend)
 			break;
-		gentokens[ngen] = (u32int)tok;
 		str = aidecode(model, (u32int)tok);
 		if(str != nil)
 			print("%s", str);
@@ -197,30 +194,7 @@ runprompt(AI *model, AISession *session, AISessionSnapshot *snap, u32int *gentok
 	endtime = nsec();
 	metricsprint(model, session, nprefill, ngen, starttime, prefilltime, endtime);
 	metricsresetmtp(session);
-
-	if(aistripthink(session, snap, gentokens, (int)ngen, nonthinktokens) < 0)
-		fprint(2, "non-thinking prefill rollback failed: %r\n");
 	poolsetgenerating(0);
-}
-
-static int
-writeall(int fd, void *buf, vlong n)
-{
-	uchar *p;
-	vlong left;
-	long w, chunk;
-
-	p = buf;
-	left = n;
-	while(left > 0){
-		chunk = left > 1048576 ? 1048576 : (long)left;
-		w = write(fd, p, chunk);
-		if(w <= 0)
-			return -1;
-		p += w;
-		left -= w;
-	}
-	return 0;
 }
 
 static int
@@ -290,20 +264,13 @@ logsumexp(float *v, int n, int *top1)
 	return m + log(s);
 }
 
-static void
-runppl(AI *model, AISession *session)
+static u32int*
+pplloadtokens(AISession *session, AI *model, int *ntokout)
 {
-	int fd, outfd, cmpfd;
-	vlong flen, t0, t1, lbytes;
+	int fd, maxtok, ntok;
+	vlong flen;
 	char *text;
 	u32int *toks;
-	u32int hdr[3];
-	int maxtok, ntok, nsteps, t, v, nvocab;
-	float *logits, *ref;
-	double *kls;
-	double tot_nll, tot_kl, max_kl, p99_kl;
-	int max_kl_tok;
-	long top1_hit, top20_hit;
 
 	fd = open(pplfile, OREAD);
 	if(fd < 0)
@@ -332,6 +299,56 @@ runppl(AI *model, AISession *session)
 		fprint(2, "ppl: truncating %d tokens to maxseq %ud\n", ntok, model->maxseq);
 		ntok = (int)model->maxseq;
 	}
+	*ntokout = ntok;
+	return toks;
+}
+
+static double
+pplcomparestep(float *logits, float *ref, int nvocab, double logzq, long *top1hit, long *top20hit)
+{
+	double logzr, kl, qreftop;
+	int reftop1, rank, v, a, b;
+	int rtop20[20], qtop20[20];
+
+	logzr = logsumexp(ref, nvocab, &reftop1);
+	kl = 0.0;
+	rank = 0;
+	qreftop = (double)logits[reftop1];
+	for(v = 0; v < nvocab; v++){
+		double pr = exp((double)ref[v] - logzr);
+		if(pr > 0.0)
+			kl += pr * (((double)ref[v] - logzr) - ((double)logits[v] - logzq));
+		if((double)logits[v] > qreftop)
+			rank++;
+	}
+	if(kl < 0.0)
+		kl = 0.0;
+	if(rank == 0)
+		(*top1hit)++;
+	top20indices(ref, nvocab, rtop20);
+	top20indices(logits, nvocab, qtop20);
+	for(a = 0; a < 20; a++){
+		for(b = 0; b < 20; b++){
+			if(rtop20[a] == qtop20[b]){
+				(*top20hit)++;
+				break;
+			}
+		}
+	}
+	return kl;
+}
+
+static void
+runppl(AI *model, AISession *session)
+{
+	int outfd, cmpfd, ntok, nsteps, t, nvocab, maxkltok;
+	vlong t0, t1, lbytes;
+	u32int *toks, hdr[3];
+	float *logits, *ref;
+	double *kls, totnll, totkl, maxkl, p99kl;
+	long top1hit, top20hit;
+
+	toks = pplloadtokens(session, model, &ntok);
 	nsteps = ntok - 1;
 	nvocab = (int)model->nvocab;
 	lbytes = (vlong)nvocab * (vlong)sizeof(float);
@@ -344,7 +361,7 @@ runppl(AI *model, AISession *session)
 		hdr[0] = 0x4C4F4731U;
 		hdr[1] = (u32int)nsteps;
 		hdr[2] = (u32int)nvocab;
-		if(writeall(outfd, hdr, sizeof(hdr)) < 0)
+		if(writenbytes(outfd, hdr, sizeof(hdr)) < 0)
 			sysfatal("write header failed on %s: %r", logitsout);
 	}
 
@@ -370,89 +387,45 @@ runppl(AI *model, AISession *session)
 	}
 
 	aisessionreset(session);
-	tot_nll = 0.0;
-	tot_kl = 0.0;
-	max_kl = 0.0;
-	max_kl_tok = 0;
-	top1_hit = 0;
-	top20_hit = 0;
+	totnll = totkl = maxkl = 0.0;
+	maxkltok = 0;
+	top1hit = top20hit = 0;
 
 	fprint(2, "ppl: evaluating %d steps (%d tokens, vocab=%d)...\n", nsteps, nsteps + 1, nvocab);
 	t0 = nsec();
 	poolsetgenerating(1);
 
 	for(t = 0; t < nsteps; t++){
-		double logzq, nll;
+		double logzq, kl;
 
 		logits = aiforward(session, &toks[t], 1, t);
 		if(logits == nil)
 			sysfatal("aiforward failed at step %d", t);
-
-		if(outfd >= 0){
-			if(writeall(outfd, logits, lbytes) < 0)
-				sysfatal("write logits failed at step %d: %r", t);
-		}
+		if(outfd >= 0 && writenbytes(outfd, logits, lbytes) < 0)
+			sysfatal("write logits failed at step %d: %r", t);
 
 		logzq = logsumexp(logits, nvocab, nil);
-		nll = logzq - (double)logits[toks[t + 1]];
-		tot_nll += nll;
+		totnll += logzq - (double)logits[toks[t + 1]];
 
 		if(cmpfd >= 0){
-			double logzr, kl;
-			int ref_top1, rank;
-
 			if(readn(cmpfd, ref, (long)lbytes) != lbytes)
 				sysfatal("short read on reference logits at step %d: %r", t);
-
-			logzr = logsumexp(ref, nvocab, &ref_top1);
-
-			kl = 0.0;
-			rank = 0;
-			{
-				double q_reftop = (double)logits[ref_top1];
-				for(v = 0; v < nvocab; v++){
-					double pr = exp((double)ref[v] - logzr);
-					double logpq = (double)logits[v] - logzq;
-					double logpr = (double)ref[v] - logzr;
-					if(pr > 0.0)
-						kl += pr * (logpr - logpq);
-					if((double)logits[v] > q_reftop)
-						rank++;
-				}
-			}
-			if(kl < 0.0)
-				kl = 0.0;
+			kl = pplcomparestep(logits, ref, nvocab, logzq, &top1hit, &top20hit);
 			kls[t] = kl;
-			tot_kl += kl;
-			if(kl > max_kl){
-				max_kl = kl;
-				max_kl_tok = t;
-			}
-			if(rank == 0)
-				top1_hit++;
-			{
-				int rtop20[20], qtop20[20], a, b;
-				top20indices(ref, nvocab, rtop20);
-				top20indices(logits, nvocab, qtop20);
-				for(a = 0; a < 20; a++){
-					for(b = 0; b < 20; b++){
-						if(rtop20[a] == qtop20[b]){
-							top20_hit++;
-							break;
-						}
-					}
-				}
+			totkl += kl;
+			if(kl > maxkl){
+				maxkl = kl;
+				maxkltok = t;
 			}
 		}
 
 		if(((t + 1) % 32) == 0 || t + 1 == nsteps){
-			double cur_ppl = exp(tot_nll / (double)(t + 1));
-			fprint(2, "\rstep %d/%d  PPL=%.4f", t + 1, nsteps, cur_ppl);
+			fprint(2, "\rstep %d/%d  PPL=%.4f", t + 1, nsteps, exp(totnll / (double)(t + 1)));
 			if(cmpfd >= 0)
 				fprint(2, "  KL=%.5f  Top1=%.1f%%  Top20=%.1f%%",
-					tot_kl / (double)(t + 1),
-					100.0 * (double)top1_hit / (double)(t + 1),
-					100.0 * (double)top20_hit / (20.0 * (double)(t + 1)));
+					totkl / (double)(t + 1),
+					100.0 * (double)top1hit / (double)(t + 1),
+					100.0 * (double)top20hit / (20.0 * (double)(t + 1)));
 		}
 	}
 
@@ -460,7 +433,7 @@ runppl(AI *model, AISession *session)
 	t1 = nsec();
 	fprint(2, "\n");
 	print("PPL (%d steps): %.4f (mean NLL %.6f, %.2f tok/s)\n",
-		nsteps, exp(tot_nll / (double)nsteps), tot_nll / (double)nsteps,
+		nsteps, exp(totnll / (double)nsteps), totnll / (double)nsteps,
 		(double)nsteps / ((double)(t1 - t0) / 1e9));
 
 	if(cmpfd >= 0){
@@ -468,15 +441,15 @@ runppl(AI *model, AISession *session)
 		double trimsum = 0.0;
 		qsort(kls, nsteps, sizeof(double), dblcmp);
 		p99idx = (int)(0.99 * (double)(nsteps - 1));
-		p99_kl = kls[p99idx];
+		p99kl = kls[p99idx];
 		trimn = nsteps - (nsteps / 100);
 		if(trimn < 1) trimn = 1;
 		for(ti = 0; ti < trimn; ti++)
 			trimsum += kls[ti];
 		print("KL(P||Q): mean=%.6f  trim=%.6f  p99=%.6f  max=%.6f (@%d)  Top1=%.1f%% (%ld/%d)  Top20=%.1f%% (%ld/%d)\n",
-			tot_kl / (double)nsteps, trimsum / (double)trimn, p99_kl, max_kl, max_kl_tok,
-			100.0 * (double)top1_hit / (double)nsteps, top1_hit, nsteps,
-			100.0 * (double)top20_hit / (20.0 * (double)nsteps), top20_hit, 20 * nsteps);
+			totkl / (double)nsteps, trimsum / (double)trimn, p99kl, maxkl, maxkltok,
+			100.0 * (double)top1hit / (double)nsteps, top1hit, nsteps,
+			100.0 * (double)top20hit / (20.0 * (double)nsteps), top20hit, 20 * nsteps);
 		close(cmpfd);
 		free(ref);
 		free(kls);
@@ -491,8 +464,6 @@ threadmain(int argc, char **argv)
 {
 	AI model;
 	AISession session;
-	AISessionSnapshot snap;
-	u32int *gentokens, *nonthinktokens;
 	static char linebuf[65536];
 	vlong tstart, tload, tinit, tpool, twarm;
 	int first;
@@ -502,8 +473,9 @@ threadmain(int argc, char **argv)
 	argparse(argc, argv);
 	dispatchinit();
 	if(usegpu){
-		v3lutsinit();
-		if(gpuinit(v3q4sub2bi8[0], v3log5e8) < 0)
+		if(gpu.init == nil)
+			sysfatal("GPU offload not compiled in");
+		if(gpu.init(v3q4sub2bi8[0], v3log5e8) < 0)
 			sysfatal("failed to initialize GPU offload");
 	}
 
@@ -536,27 +508,20 @@ threadmain(int argc, char **argv)
 	if(model.mtp_nlayers > 0)
 		fprint(2, "MTP                    : %ud layers, draft=%d, vocab=%d (spec=%ud..%ud)\n",
 			model.mtp_nlayers, session.mtp_k, session.draftvocab, model.specstart, model.nvocab);
-	if(gpuactive()){
+	if(gpu.active != nil && gpu.active()){
 		vlong vram = 0;
 		int ngpu = 0;
-		gpustats(&vram, &ngpu);
+		gpu.stats(&vram, &ngpu);
 		fprint(2, "GPU spine offload      : %d tensors, %.2f GiB VRAM\n", ngpu, (double)vram / (1024.0 * 1024.0 * 1024.0));
 	}
 	fprint(2, "====================================================================\n\n");
-
-	if(aisnapinit(&session, &snap) < 0)
-		sysfatal("failed to initialize session snapshot: %r");
-	gentokens = mallocz((vlong)model.maxseq * sizeof(u32int), 0);
-	nonthinktokens = mallocz((vlong)model.maxseq * sizeof(u32int), 0);
-	if(gentokens == nil || nonthinktokens == nil)
-		sysfatal("OOM allocating token rollback buffers");
 
 	first = 1;
 
 	if(pplfile != nil){
 		runppl(&model, &session);
 	} else if(prompt != nil){
-		runprompt(&model, &session, &snap, gentokens, nonthinktokens, prompt, first);
+		runprompt(&model, &session, prompt, first);
 	} else {
 		for(;;){
 			print(">>> ");
@@ -571,13 +536,10 @@ threadmain(int argc, char **argv)
 			if(strcmp(linebuf, "/q") == 0 || strcmp(linebuf, "quit") == 0 || strcmp(linebuf, "exit") == 0)
 				break;
 
-			runprompt(&model, &session, &snap, gentokens, nonthinktokens, linebuf, first);
+			runprompt(&model, &session, linebuf, first);
 			first = 0;
 		}
 	}
-	free(gentokens);
-	free(nonthinktokens);
-	aisnapfree(&snap);
 	aisessionfree(&session);
 	aifree(&model);
 	threadexitsall(nil);

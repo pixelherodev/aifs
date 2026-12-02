@@ -1,0 +1,2 @@
+#!/bin/rc
+mk $1.6 && 6l -o 6.$1 $1.6 dispatch.6 kernel.6 loader.6 tensor.6 util*.6 pool.6 transformer.6 session.6 tokenizer.6 && ./6.$1

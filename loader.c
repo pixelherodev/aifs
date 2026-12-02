@@ -82,25 +82,21 @@ loadseterr(char *fmt, ...)
 }
 
 static int
-preadfull(int fd, uchar *dst, vlong n, vlong off)
+loadpread(int fd, uchar *dst, vlong n, vlong off)
 {
-	vlong done = 0, chunk;
-	long r;
-
-	while(done < n){
-		chunk = n - done;
-		if(chunk > READCHUNK)
-			chunk = READCHUNK;
-		r = pread(fd, dst + done, (long)chunk, off + done);
-		if(r <= 0){
-			if(r == 0)
-				loadseterr("read truncated at %lld / %lld bytes", off + done, loadctx.fsz);
-			else
-				loadseterr("pread at %lld: %r", off + done);
-			return -1;
-		}
-		done += r;
+	if(preadfull(fd, dst, n, off) < 0){
+		loadseterr("pread %lld bytes at %lld / %lld: %r", n, off, loadctx.fsz);
+		return -1;
 	}
+	return 0;
+}
+
+static int
+shardread(int fd, ShardJob *j, uchar *dst, vlong off, vlong len)
+{
+	if(j->direct)
+		return loadpread(fd, dst, len, j->foff + off);
+	memmove(dst, j->src + off, (ulong)len);
 	return 0;
 }
 
@@ -191,12 +187,8 @@ copyshard(ShardJob *j, int tid, int fd)
 		off = (vlong)r0 * tensorbytes(t->kind, 1, t->cols);
 		len = (vlong)nrows * tensorbytes(t->kind, 1, t->cols);
 		dst = slaballoc(tid, len);
-		if(j->direct){
-			if(preadfull(fd, dst, len, j->foff + off) < 0)
-				return;
-		} else {
-			memmove(dst, j->src + off, (ulong)len);
-		}
+		if(shardread(fd, j, dst, off, len) < 0)
+			return;
 		sh->data = dst;
 		break;
 	case Q8_K64:
@@ -204,12 +196,8 @@ copyshard(ShardJob *j, int tid, int fd)
 		v3geom(t->kind, r0, t->cols, nil, nil, &blkoff);
 		v3geom(t->kind, nrows, t->cols, nil, nil, &blklen);
 		dst = slaballoc(tid, blklen);
-		if(j->direct){
-			if(preadfull(fd, dst, blklen, j->foff + blkoff) < 0)
-				return;
-		} else {
-			memmove(dst, j->src + blkoff, (ulong)blklen);
-		}
+		if(shardread(fd, j, dst, blkoff, blklen) < 0)
+			return;
 		sh->data = dst;
 		break;
 	case Q4_K128:
@@ -224,15 +212,10 @@ copyshard(ShardJob *j, int tid, int fd)
 		srcdoff = (totblk + 63) & ~63LL;
 		dst = slaballoc(tid, ((blklen + 63) & ~63LL) + dlen);
 		dstd = (ushort*)(dst + ((blklen + 63) & ~63LL));
-		if(j->direct){
-			if(preadfull(fd, dst, blklen, j->foff + blkoff) < 0)
-				return;
-			if(preadfull(fd, (uchar*)dstd, dlen, j->foff + srcdoff + doff) < 0)
-				return;
-		} else {
-			memmove(dst, j->src + blkoff, (ulong)blklen);
-			memmove(dstd, j->src + srcdoff + doff, (ulong)dlen);
-		}
+		if(shardread(fd, j, dst, blkoff, blklen) < 0)
+			return;
+		if(shardread(fd, j, (uchar*)dstd, srcdoff + doff, dlen) < 0)
+			return;
 		sh->data = dst;
 		sh->d = dstd;
 		break;
@@ -278,12 +261,12 @@ flushjobs(void)
 		ailoadstep(0);
 	} else {
 		pool.nactive = loadctx.nshards;
-		pool.taskmode = 3;
+		pool.taskmode = TASK_LOAD;
 		targetgen = ++pool.taskgen;
 		ailoadstep(0);
 		for(i = 1; i < loadctx.nshards; i++)
 			mwait(&pool.donegen[i], targetgen);
-		pool.taskmode = 0;
+		pool.taskmode = TASK_FORWARD;
 	}
 	loadctx.njobs = 0;
 	return loadctx.err ? -1 : 0;
@@ -316,7 +299,7 @@ streamensure(vlong need)
 		return -1;
 	}
 	if(toread > 0){
-		if(preadfull(loadctx.fd, loadctx.rbuf + rem, toread, loadctx.foff + rem) < 0)
+		if(loadpread(loadctx.fd, loadctx.rbuf + rem, toread, loadctx.foff + rem) < 0)
 			return -1;
 		loadctx.rlen = rem + toread;
 	}
@@ -344,16 +327,129 @@ streamalign64(void)
 }
 
 static int
+streamreadgpu(Tensor *out, vlong nbytes)
+{
+	int gsize = 0, ngroups = 0, gid;
+	vlong blkbytes = 0;
+
+	v3geom(out->kind, out->rows, out->cols, &gsize, &ngroups, &blkbytes);
+	if(nbytes > STAGESZ){
+		if(flushjobs() < 0)
+			return -1;
+		gid = gpu.uploadfd(out->kind, out->rows, out->cols, gsize, ngroups,
+			loadctx.fd, loadctx.foff, blkbytes, nbytes, loadctx.rbuf, STAGESZ);
+		loadctx.foff += nbytes;
+		loadctx.rpos = 0;
+		loadctx.rlen = 0;
+	} else {
+		if(streamensure(nbytes) < 0)
+			return -1;
+		gid = gpu.upload(out->kind, out->rows, out->cols, gsize, ngroups,
+			loadctx.rbuf + loadctx.rpos, blkbytes, nbytes);
+		loadctx.rpos += nbytes;
+		loadctx.foff += nbytes;
+	}
+	if(gid <= 0){
+		loadseterr("gpuupload failed for tensor (%d x %d, kind %d)", out->rows, out->cols, out->kind);
+		return -1;
+	}
+	out->gpuid = gid;
+	out->data = (void*)(uintptr)gid;
+	return 0;
+}
+
+static int
+streamreadunsharded(Tensor *out, vlong nbytes)
+{
+	uchar *dst = sbrk64(nbytes);
+	vlong avail, take;
+
+	if(dst == (uchar*)-1){
+		loadseterr("sbrk64 failed allocating %lld bytes for tensor", nbytes);
+		return -1;
+	}
+	out->data = dst;
+	if(out->kind == Q4_K128 || out->kind == Z7_K128 || out->kind == D2_5H_K64){
+		vlong blkbytes;
+		v3geom(out->kind, out->rows, out->cols, nil, nil, &blkbytes);
+		out->d = (ushort*)(dst + ((blkbytes + 63) & ~63LL));
+	}
+	avail = loadctx.rlen - loadctx.rpos;
+	take = (avail < nbytes) ? avail : nbytes;
+	if(take > 0){
+		memmove(dst, loadctx.rbuf + loadctx.rpos, (ulong)take);
+		loadctx.rpos += take;
+		loadctx.foff += take;
+	}
+	if(take < nbytes){
+		if(flushjobs() < 0)
+			return -1;
+		loadctx.rpos = 0;
+		loadctx.rlen = 0;
+		if(loadpread(loadctx.fd, dst + take, nbytes - take, loadctx.foff) < 0)
+			return -1;
+		loadctx.foff += nbytes - take;
+	}
+	return 0;
+}
+
+static int
+streamreadsharded(Tensor *out, int mode, vlong nbytes)
+{
+	int splitcls = (mode == SHARD_CLSA);
+	int need = splitcls ? 2 : 1;
+	ShardJob *j;
+	uchar *src;
+
+	out->shards = allocshards(loadctx.nshards);
+	out->data = out->shards;
+	if(splitcls){
+		/* Split wcls into [0, clssplit) and [clssplit, nvocab) so draftvocab is balanced. */
+		Tensor *hi = out + 1;
+		*hi = *out;
+		hi->shards = allocshards(loadctx.nshards);
+		hi->data = hi->shards;
+	}
+	if(nbytes > STAGESZ){
+		if(flushjobs() < 0)
+			return -1;
+		j = &loadctx.jobs[loadctx.njobs++];
+		j->dst = out; j->mode = mode; j->direct = 1; j->src = nil; j->foff = loadctx.foff;
+		if(splitcls){
+			j = &loadctx.jobs[loadctx.njobs++];
+			j->dst = out + 1; j->mode = SHARD_CLSB; j->direct = 1; j->src = nil; j->foff = loadctx.foff;
+		}
+		if(flushjobs() < 0)
+			return -1;
+		loadctx.foff += nbytes;
+		loadctx.rpos = 0;
+		loadctx.rlen = 0;
+		return 0;
+	}
+	if(loadctx.njobs + need > MAXJOBS && flushjobs() < 0)
+		return -1;
+	if(streamensure(nbytes) < 0)
+		return -1;
+	src = loadctx.rbuf + loadctx.rpos;
+	j = &loadctx.jobs[loadctx.njobs++];
+	j->dst = out; j->mode = mode; j->direct = 0; j->src = src; j->foff = loadctx.foff;
+	if(splitcls){
+		j = &loadctx.jobs[loadctx.njobs++];
+		j->dst = out + 1; j->mode = SHARD_CLSB; j->direct = 0; j->src = src; j->foff = loadctx.foff;
+	}
+	loadctx.rpos += nbytes;
+	loadctx.foff += nbytes;
+	return 0;
+}
+
+static int
 streamreadtensor(Tensor *out, int mode)
 {
-	uchar *hdr, *dst;
-	vlong nbytes, avail, take;
-	ShardJob *j;
+	uchar *hdr;
+	vlong nbytes;
 
 	memset(out, 0, sizeof(*out));
-	if(streamalign64() < 0)
-		return -1;
-	if(streamensure(64) < 0)
+	if(streamalign64() < 0 || streamensure(64) < 0)
 		return -1;
 
 	hdr = loadctx.rbuf + loadctx.rpos;
@@ -368,142 +464,12 @@ streamreadtensor(Tensor *out, int mode)
 		loadseterr("tensor (%d x %d, kind %d) exceeds file size at %lld", out->rows, out->cols, out->kind, loadctx.foff);
 		return -1;
 	}
-
-	if((mode & SHARD_GPU) && gpusupports(out->kind, out->rows, out->cols)){
-		int gsize = 0, ngroups = 0, gid;
-		vlong blkbytes = 0;
-		v3geom(out->kind, out->rows, out->cols, &gsize, &ngroups, &blkbytes);
-		if(nbytes > STAGESZ){
-			if(flushjobs() < 0)
-				return -1;
-			gid = gpuuploadfd(out->kind, out->rows, out->cols, gsize, ngroups,
-				loadctx.fd, loadctx.foff, blkbytes, nbytes, loadctx.rbuf, STAGESZ);
-			loadctx.foff += nbytes;
-			loadctx.rpos = 0;
-			loadctx.rlen = 0;
-		} else {
-			if(streamensure(nbytes) < 0)
-				return -1;
-			gid = gpuupload(out->kind, out->rows, out->cols, gsize, ngroups,
-				loadctx.rbuf + loadctx.rpos, blkbytes, nbytes);
-			loadctx.rpos += nbytes;
-			loadctx.foff += nbytes;
-		}
-		if(gid <= 0){
-			loadseterr("gpuupload failed for tensor (%d x %d, kind %d)", out->rows, out->cols, out->kind);
-			return -1;
-		}
-		out->gpuid = gid;
-		out->data = (void*)(uintptr)gid;
-		return 0;
-	}
+	if((mode & SHARD_GPU) && gpu.supports != nil && gpu.supports(out->kind, out->rows, out->cols))
+		return streamreadgpu(out, nbytes);
 	mode &= ~SHARD_GPU;
-
-	if(mode == SHARD_NONE){
-		dst = sbrk64(nbytes);
-		if(dst == (uchar*)-1){
-			loadseterr("sbrk64 failed allocating %lld bytes for tensor", nbytes);
-			return -1;
-		}
-		out->data = dst;
-		if(out->kind == Q4_K128 || out->kind == Z7_K128 || out->kind == D2_5H_K64){
-			vlong blkbytes;
-			v3geom(out->kind, out->rows, out->cols, nil, nil, &blkbytes);
-			out->d = (ushort*)(dst + ((blkbytes + 63) & ~63LL));
-		}
-		avail = loadctx.rlen - loadctx.rpos;
-		take = (avail < nbytes) ? avail : nbytes;
-		if(take > 0){
-			memmove(dst, loadctx.rbuf + loadctx.rpos, (ulong)take);
-			loadctx.rpos += take;
-			loadctx.foff += take;
-		}
-		if(take < nbytes){
-			if(flushjobs() < 0)
-				return -1;
-			loadctx.rpos = 0;
-			loadctx.rlen = 0;
-			if(preadfull(loadctx.fd, dst + take, nbytes - take, loadctx.foff) < 0)
-				return -1;
-			loadctx.foff += nbytes - take;
-		}
-		return 0;
-	}
-
-	if(mode == SHARD_CLSA){
-		/* Split wcls into [0, clssplit) and [clssplit, nvocab) so draftvocab is balanced. */
-		Tensor *lo = out;
-		Tensor *hi = out + 1;
-		*hi = *lo;
-		lo->shards = allocshards(loadctx.nshards);
-		lo->data = lo->shards;
-		hi->shards = allocshards(loadctx.nshards);
-		hi->data = hi->shards;
-		if(nbytes > STAGESZ){
-			if(flushjobs() < 0)
-				return -1;
-			j = &loadctx.jobs[loadctx.njobs++];
-			j->dst = lo; j->mode = SHARD_CLSA; j->direct = 1; j->src = nil; j->foff = loadctx.foff;
-			j = &loadctx.jobs[loadctx.njobs++];
-			j->dst = hi; j->mode = SHARD_CLSB; j->direct = 1; j->src = nil; j->foff = loadctx.foff;
-			if(flushjobs() < 0)
-				return -1;
-			loadctx.foff += nbytes;
-			loadctx.rpos = 0;
-			loadctx.rlen = 0;
-			return 0;
-		}
-		if(loadctx.njobs + 2 > MAXJOBS){
-			if(flushjobs() < 0)
-				return -1;
-		}
-		if(streamensure(nbytes) < 0)
-			return -1;
-		j = &loadctx.jobs[loadctx.njobs++];
-		j->dst = lo; j->mode = SHARD_CLSA; j->direct = 0; j->src = loadctx.rbuf + loadctx.rpos; j->foff = loadctx.foff;
-		j = &loadctx.jobs[loadctx.njobs++];
-		j->dst = hi; j->mode = SHARD_CLSB; j->direct = 0; j->src = loadctx.rbuf + loadctx.rpos; j->foff = loadctx.foff;
-		loadctx.rpos += nbytes;
-		loadctx.foff += nbytes;
-		return 0;
-	}
-
-	out->shards = allocshards(loadctx.nshards);
-	out->data = out->shards;
-
-	if(nbytes > STAGESZ){
-		if(flushjobs() < 0)
-			return -1;
-		j = &loadctx.jobs[loadctx.njobs++];
-		j->dst = out;
-		j->mode = mode;
-		j->direct = 1;
-		j->src = nil;
-		j->foff = loadctx.foff;
-		if(flushjobs() < 0)
-			return -1;
-		loadctx.foff += nbytes;
-		loadctx.rpos = 0;
-		loadctx.rlen = 0;
-		return 0;
-	}
-
-	if(loadctx.njobs >= MAXJOBS){
-		if(flushjobs() < 0)
-			return -1;
-	}
-	if(streamensure(nbytes) < 0)
-		return -1;
-
-	j = &loadctx.jobs[loadctx.njobs++];
-	j->dst = out;
-	j->mode = mode;
-	j->direct = 0;
-	j->src = loadctx.rbuf + loadctx.rpos;
-	j->foff = loadctx.foff;
-	loadctx.rpos += nbytes;
-	loadctx.foff += nbytes;
-	return 0;
+	if(mode == SHARD_NONE)
+		return streamreadunsharded(out, nbytes);
+	return streamreadsharded(out, mode, nbytes);
 }
 
 static void
@@ -632,88 +598,63 @@ addone(Tensor *t)
 }
 
 static void
-uploadaux(Tensor *t)
-{
-	if(t->data == nil || t->gpuid > 0)
-		return;
-	ensuref32(t);
-	t->gpuid = gpuuploadf32((float*)t->data, (vlong)t->rows * t->cols);
-}
-
-static void
-uploadlayeraux(LayerWeights *lw)
-{
-	uploadaux(&lw->rmsattweight);
-	uploadaux(&lw->rmsffnweight);
-	if(lw->type == LAYER_LINEAR_ATTN){
-		uploadaux(&lw->in_proj_a);
-		uploadaux(&lw->in_proj_b);
-		uploadaux(&lw->conv1d_w);
-		uploadaux(&lw->dt_bias);
-		uploadaux(&lw->A_log);
-		uploadaux(&lw->lin_norm);
-	} else {
-		uploadaux(&lw->q_norm);
-		uploadaux(&lw->k_norm);
-		uploadaux(&lw->bq);
-		uploadaux(&lw->bk);
-		uploadaux(&lw->bv);
-	}
-}
-
-static void
-gpuloadaux(AI *ai)
+fixupqwen35(AI *ai)
 {
 	int l;
-	vlong ropen;
 
-	if(!gpuactive())
+	if(ai->arch != AQWEN35)
 		return;
-	uploadaux(&ai->rmsfinalweight);
-	for(l = 0; l < (int)ai->nlayers; l++)
-		uploadlayeraux(&ai->layers[l]);
-	if(ai->mtp_nlayers > 0){
-		uploadaux(&ai->mtp_norm);
-		for(l = 0; l < (int)ai->mtp_nlayers; l++)
-			uploadlayeraux(&ai->mtp_layers[l]);
+	addone(&ai->rmsfinalweight);
+	for(l = 0; l < (int)ai->nlayers; l++){
+		LayerWeights *lw = &ai->layers[l];
+		addone(&lw->rmsattweight);
+		addone(&lw->rmsffnweight);
+		addone(&lw->q_norm);
+		addone(&lw->k_norm);
+		ensuref32(&lw->conv1d_w);
+		if(lw->conv1d_w.data != nil && lw->conv1d_w.cols > 1){
+			int cr, cc, rows, cols;
+			float *src, *tmp;
+			rows = lw->conv1d_w.rows;
+			cols = lw->conv1d_w.cols;
+			src = (float*)lw->conv1d_w.data;
+			tmp = malloc((vlong)rows * cols * sizeof(float));
+			if(tmp == nil)
+				sysfatal("oom transposing conv1d_w");
+			for(cr = 0; cr < rows; cr++)
+				for(cc = 0; cc < cols; cc++)
+					tmp[(vlong)cc * rows + cr] = src[(vlong)cr * cols + cc];
+			memmove(src, tmp, (vlong)rows * cols * sizeof(float));
+			free(tmp);
+			lw->conv1d_w.rows = cols;
+			lw->conv1d_w.cols = rows;
+		}
+		ensuref32(&lw->dt_bias);
+		ensuref32(&lw->A_log);
+		ensuref32(&lw->lin_norm);
 	}
-	ropen = (vlong)ai->maxseq * (ai->ropedim / 2);
-	ai->gpuropecos = gpuuploadf32(ai->ropecos, ropen);
-	ai->gpuropesin = gpuuploadf32(ai->ropesin, ropen);
+	if(ai->mtp_nlayers > 0){
+		addone(&ai->mtp_pre_fc_norm_embed);
+		addone(&ai->mtp_pre_fc_norm_hidden);
+		addone(&ai->mtp_norm);
+		for(l = 0; l < (int)ai->mtp_nlayers; l++){
+			LayerWeights *lw = &ai->mtp_layers[l];
+			addone(&lw->rmsattweight);
+			addone(&lw->rmsffnweight);
+			addone(&lw->q_norm);
+			addone(&lw->k_norm);
+		}
+	}
 }
 
-int
-aiload(AI *ai, char *aifile)
+static int
+loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 {
-	int fd, l, hasbias, hasqknorm, i, nshards;
-	vlong sz, vsz, slabcap;
-	uchar hdr[4096], *ptr, *base;
-	uintptr raw;
+	uchar hdr[4096], *ptr;
 	u32int magic, ver;
-
-	fd = pathopen("/lib/ai/model", &aifile, nil);
-	if(fd < 0){
-		werrstr("unable to open model file %s: %r", aifile);
-		return -1;
-	}
-
-	sz = seek(fd, 0, 2);
-	seek(fd, 0, 0);
-
-	if(sz < 4096){
-		close(fd);
-		werrstr("file %s too small (%lld bytes)", aifile, sz);
-		return -1;
-	}
-
-	memset(ai, 0, sizeof(AI));
-	memset(&loadctx, 0, sizeof(loadctx));
-	loadctx.path = aifile;
-	loadctx.fd = fd;
-	loadctx.fsz = sz;
+	int l;
 
 	if(preadfull(fd, hdr, 4096, 0) < 0){
-		close(fd);
 		werrstr("%s", loadctx.errbuf);
 		return -1;
 	}
@@ -722,12 +663,10 @@ aiload(AI *ai, char *aifile)
 	magic = r32(&ptr);
 	ver = r32(&ptr);
 	if(magic != AIMAGIC){
-		close(fd);
 		werrstr("invalid magic 0x%ux in %s", magic, aifile);
 		return -1;
 	}
 	if(ver != 3){
-		close(fd);
 		werrstr("invalid version %d in %s: only v3 is supported", ver, aifile);
 		return -1;
 	}
@@ -761,8 +700,8 @@ aiload(AI *ai, char *aifile)
 	ai->nmerges     = r32(&ptr);
 	ai->ntensors    = r32(&ptr);
 	ai->tiedembed   = r32(&ptr);
-	hasbias         = r32(&ptr);
-	hasqknorm       = r32(&ptr);
+	*hasbiasout     = r32(&ptr);
+	*hasqknormout   = r32(&ptr);
 
 	ai->linear_conv_dim = r32(&ptr);
 	ai->linear_val_dim  = r32(&ptr);
@@ -790,26 +729,32 @@ aiload(AI *ai, char *aifile)
 	ai->shared_dff          = r32(&ptr);
 	ai->mtp_nlayers         = r32(&ptr);
 	ai->mtp_dedicated_embed = r32(&ptr);
+	return 0;
+}
+
+static int
+loadvocab(AI *ai, int fd, vlong fsz, vlong *vszout)
+{
+	vlong vsz;
+	uchar *ptr, *mp;
+	u32int m, maxid, tid;
 
 	vsz = (vlong)ai->nstrpool
 		+ (vlong)ai->nvocab * sizeof(u32int)
 		+ 256 * sizeof(u32int)
 		+ (vlong)(ai->nvocab + 1) * sizeof(u32int)
 		+ (vlong)ai->nmerges * 12;
-	if(4096 + vsz > sz){
-		close(fd);
+	if(4096 + vsz > fsz){
 		werrstr("vocab section (%lld bytes) exceeds file size", vsz);
 		return -1;
 	}
 
 	ai->buf = sbrk64(vsz);
 	if(ai->buf == (uchar*)-1){
-		close(fd);
 		werrstr("sbrk64 failed allocating %lld bytes for vocab", vsz);
 		return -1;
 	}
 	if(preadfull(fd, ai->buf, vsz, 4096) < 0){
-		close(fd);
 		werrstr("%s", loadctx.errbuf);
 		return -1;
 	}
@@ -817,66 +762,67 @@ aiload(AI *ai, char *aifile)
 	ptr = ai->buf;
 	ai->strpool = (char*)ptr;
 	ptr += ai->nstrpool;
-
 	ai->tokoff = (u32int*)ptr;
 	ptr += (vlong)ai->nvocab * sizeof(u32int);
-
 	ai->bytetotok = (u32int*)ptr;
 	ptr += 256 * sizeof(u32int);
-
 	ai->csroff = (u32int*)ptr;
 	ptr += (vlong)(ai->nvocab + 1) * sizeof(u32int);
-
 	ai->merges = ptr;
-	ptr += (vlong)ai->nmerges * 12;
 
-	{
-		u32int m, maxid, tid;
-		uchar *mp;
-
-		maxid = 0;
-		for(m = 0; m < 256; m++){
-			if(ai->bytetotok[m] < ai->nvocab && ai->bytetotok[m] > maxid)
-				maxid = ai->bytetotok[m];
-		}
-		for(m = 0; m < ai->nmerges; m++){
-			mp = ai->merges + (vlong)m * 12;
-			tid = GBIT32(mp + 8);
-			if(tid < ai->nvocab && tid > maxid)
-				maxid = tid;
-		}
-		ai->specstart = (maxid > 0 && maxid + 1 < ai->nvocab) ? (maxid + 1) : ai->nvocab;
-		/* Older v3 files missed "<think>" in safetensors.c; recover from vocab. */
-		if(ai->thinkstart == 0 || ai->thinkstart >= ai->nvocab){
-			for(tid = ai->specstart; tid < ai->nvocab; tid++){
-				if(strcmp(ai->strpool + ai->tokoff[tid], "<think>") == 0){
-					ai->thinkstart = tid;
-					break;
-				}
-			}
-		}
-		if(ai->thinkend == 0 || ai->thinkend >= ai->nvocab){
-			for(tid = ai->specstart; tid < ai->nvocab; tid++){
-				if(strcmp(ai->strpool + ai->tokoff[tid], "</think>") == 0){
-					ai->thinkend = tid;
-					break;
-				}
-			}
-		}
-		if(ai->eos > 0 && ai->eos < ai->specstart)
-			ai->specstart = ai->eos;
-		if(ai->imstart > 0 && ai->imstart < ai->specstart)
-			ai->specstart = ai->imstart;
-		if(ai->imend > 0 && ai->imend < ai->specstart)
-			ai->specstart = ai->imend;
-		if(ai->thinkstart > 0 && ai->thinkstart < ai->nvocab && ai->thinkstart < ai->specstart)
-			ai->specstart = ai->thinkstart;
-		if(ai->thinkend > 0 && ai->thinkend < ai->nvocab && ai->thinkend < ai->specstart)
-			ai->specstart = ai->thinkend;
-		if(ai->specstart < ai->nvocab)
-			ai->specstart &= ~15U;
-		ai->clssplit = (32768U < ai->specstart) ? 32768U : 0;
+	maxid = 0;
+	for(m = 0; m < 256; m++){
+		if(ai->bytetotok[m] < ai->nvocab && ai->bytetotok[m] > maxid)
+			maxid = ai->bytetotok[m];
 	}
+	for(m = 0; m < ai->nmerges; m++){
+		mp = ai->merges + (vlong)m * 12;
+		tid = GBIT32(mp + 8);
+		if(tid < ai->nvocab && tid > maxid)
+			maxid = tid;
+	}
+	ai->specstart = (maxid > 0 && maxid + 1 < ai->nvocab) ? (maxid + 1) : ai->nvocab;
+	/* Older v3 files missed "<think>" in safetensors.c; recover from vocab. */
+	if(ai->thinkstart == 0 || ai->thinkstart >= ai->nvocab){
+		for(tid = ai->specstart; tid < ai->nvocab; tid++){
+			if(strcmp(ai->strpool + ai->tokoff[tid], "<think>") == 0){
+				ai->thinkstart = tid;
+				break;
+			}
+		}
+	}
+	if(ai->thinkend == 0 || ai->thinkend >= ai->nvocab){
+		for(tid = ai->specstart; tid < ai->nvocab; tid++){
+			if(strcmp(ai->strpool + ai->tokoff[tid], "</think>") == 0){
+				ai->thinkend = tid;
+				break;
+			}
+		}
+	}
+	if(ai->eos > 0 && ai->eos < ai->specstart)
+		ai->specstart = ai->eos;
+	if(ai->imstart > 0 && ai->imstart < ai->specstart)
+		ai->specstart = ai->imstart;
+	if(ai->imend > 0 && ai->imend < ai->specstart)
+		ai->specstart = ai->imend;
+	if(ai->thinkstart > 0 && ai->thinkstart < ai->nvocab && ai->thinkstart < ai->specstart)
+		ai->specstart = ai->thinkstart;
+	if(ai->thinkend > 0 && ai->thinkend < ai->nvocab && ai->thinkend < ai->specstart)
+		ai->specstart = ai->thinkend;
+	if(ai->specstart < ai->nvocab)
+		ai->specstart &= ~15U;
+	ai->clssplit = (32768U < ai->specstart) ? 32768U : 0;
+	*vszout = vsz;
+	return 0;
+}
+
+static int
+loadslabs(AI *ai, vlong fsz, vlong vsz)
+{
+	int i, nshards;
+	vlong slabcap;
+	uintptr raw;
+	uchar *base;
 
 	/*
 	 * Allocate one contiguous 2 MiB-aligned weight slab per worker thread so
@@ -887,11 +833,10 @@ aiload(AI *ai, char *aifile)
 	ai->nshards = nshards;
 	boundsinitai(ai, nshards);
 
-	slabcap = (sz / nshards) + (sz / nshards) / 4 + 64 * 1024 * 1024;
+	slabcap = (fsz / nshards) + (fsz / nshards) / 4 + 64 * 1024 * 1024;
 	slabcap = (slabcap + SLABALIGN - 1) & ~(vlong)(SLABALIGN - 1);
 	raw = (uintptr)sbrk((vlong)nshards * slabcap + SLABALIGN);
 	if((void*)raw == (void*)-1){
-		close(fd);
 		werrstr("sbrk failed allocating %d x %lld byte weight slabs", nshards, slabcap);
 		return -1;
 	}
@@ -907,128 +852,117 @@ aiload(AI *ai, char *aifile)
 	loadctx.foff = (4096 + vsz + 63) & ~63LL;
 	loadctx.rbuf = malloc(STAGESZ + 64);
 	if(loadctx.rbuf == nil){
-		close(fd);
 		werrstr("OOM allocating %d byte load staging buffer", STAGESZ);
 		return -1;
 	}
+	return 0;
+}
 
-	if(nshards > 1)
-		poolsetgenerating(1);
+static int
+loadtensors(AI *ai, int hasbias, int hasqknorm)
+{
+	int l;
 
 	if(ai->tiedembed){
 		if(streamreadtensor(&ai->wclslo, SHARD_CLSA) < 0)
-			goto fail;
+			return -1;
 		ai->tokenembeddingtable = ai->wclslo;
 		ai->tokenembeddingtable.shards = ai->wclslo.shards;
 		ai->tokenembeddingtable.data = ai->wclslo.shards;
 	} else {
 		if(streamreadtensor(&ai->tokenembeddingtable, SHARD_NONE) < 0)
-			goto fail;
+			return -1;
 	}
 
 	ai->layers = sbrk64((vlong)ai->nlayers * sizeof(LayerWeights));
 	if(ai->layers == (void*)-1){
 		loadseterr("sbrk64 failed for LayerWeights array");
-		goto fail;
+		return -1;
 	}
 	memset(ai->layers, 0, (vlong)ai->nlayers * sizeof(LayerWeights));
-
 	for(l = 0; l < (int)ai->nlayers; l++){
 		if(layerread(ai, ai->layer_types[l], ai->layer_moe[l], hasbias, hasqknorm, &ai->layers[l]) < 0)
-			goto fail;
+			return -1;
 	}
 
 	if(streamreadtensor(&ai->rmsfinalweight, SHARD_NONE) < 0)
-		goto fail;
-	if(!ai->tiedembed){
-		if(streamreadtensor(&ai->wclslo, SHARD_CLSA | SHARD_GPU) < 0)
-			goto fail;
-	}
+		return -1;
+	if(!ai->tiedembed && streamreadtensor(&ai->wclslo, SHARD_CLSA | SHARD_GPU) < 0)
+		return -1;
 	ai->wcls = ai->wclslo;
 
 	if(ai->mtp_nlayers > 0){
-		if(streamreadtensor(&ai->mtp_pre_fc_norm_embed, SHARD_NONE) < 0)  goto fail;
-		if(streamreadtensor(&ai->mtp_pre_fc_norm_hidden, SHARD_NONE) < 0) goto fail;
-		if(streamreadtensor(&ai->mtp_fc, SHARD_R | SHARD_GPU) < 0)        goto fail;
-		if(streamreadtensor(&ai->mtp_norm, SHARD_NONE) < 0)               goto fail;
+		if(streamreadtensor(&ai->mtp_pre_fc_norm_embed, SHARD_NONE) < 0)  return -1;
+		if(streamreadtensor(&ai->mtp_pre_fc_norm_hidden, SHARD_NONE) < 0) return -1;
+		if(streamreadtensor(&ai->mtp_fc, SHARD_R | SHARD_GPU) < 0)        return -1;
+		if(streamreadtensor(&ai->mtp_norm, SHARD_NONE) < 0)               return -1;
 		ai->mtp_layers = sbrk64((vlong)ai->mtp_nlayers * sizeof(LayerWeights));
 		if(ai->mtp_layers == (void*)-1){
 			loadseterr("sbrk64 failed for MTP LayerWeights array");
-			goto fail;
+			return -1;
 		}
 		memset(ai->mtp_layers, 0, (vlong)ai->mtp_nlayers * sizeof(LayerWeights));
 		for(l = 0; l < (int)ai->mtp_nlayers; l++){
 			if(layerread(ai, LAYER_FULL_ATTN, (ai->nexperts > 0), hasbias, hasqknorm, &ai->mtp_layers[l]) < 0)
-				goto fail;
+				return -1;
 		}
 	}
 
-	if(flushjobs() < 0)
-		goto fail;
+	return flushjobs();
+}
 
-	if(nshards > 1)
+int
+aiload(AI *ai, char *aifile)
+{
+	int fd, hasbias, hasqknorm, ok;
+	vlong sz, vsz;
+
+	fd = pathopen("/lib/ai/model", &aifile, nil);
+	if(fd < 0){
+		werrstr("unable to open model file %s: %r", aifile);
+		return -1;
+	}
+	sz = seek(fd, 0, 2);
+	seek(fd, 0, 0);
+	if(sz < 4096){
+		close(fd);
+		werrstr("file %s too small (%lld bytes)", aifile, sz);
+		return -1;
+	}
+
+	memset(ai, 0, sizeof(AI));
+	memset(&loadctx, 0, sizeof(loadctx));
+	loadctx.path = aifile;
+	loadctx.fd = fd;
+	loadctx.fsz = sz;
+
+	if(loadheader(ai, fd, aifile, &hasbias, &hasqknorm) < 0
+	|| loadvocab(ai, fd, sz, &vsz) < 0
+	|| loadslabs(ai, sz, vsz) < 0){
+		close(fd);
+		return -1;
+	}
+
+	if(loadctx.nshards > 1)
+		poolsetgenerating(1);
+	ok = loadtensors(ai, hasbias, hasqknorm);
+	if(loadctx.nshards > 1)
 		poolsetgenerating(0);
+
 	free(loadctx.rbuf);
 	loadctx.rbuf = nil;
 	close(fd);
-
-	if(ai->arch == AQWEN35){
-		addone(&ai->rmsfinalweight);
-		for(l = 0; l < (int)ai->nlayers; l++){
-			LayerWeights *lw = &ai->layers[l];
-			addone(&lw->rmsattweight);
-			addone(&lw->rmsffnweight);
-			addone(&lw->q_norm);
-			addone(&lw->k_norm);
-			ensuref32(&lw->conv1d_w);
-			if(lw->conv1d_w.data != nil && lw->conv1d_w.cols > 1){
-				int cr, cc, rows, cols;
-				float *src, *tmp;
-				rows = lw->conv1d_w.rows;
-				cols = lw->conv1d_w.cols;
-				src = (float*)lw->conv1d_w.data;
-				tmp = malloc((vlong)rows * cols * sizeof(float));
-				if(tmp == nil)
-					sysfatal("oom transposing conv1d_w");
-				for(cr = 0; cr < rows; cr++)
-					for(cc = 0; cc < cols; cc++)
-						tmp[(vlong)cc * rows + cr] = src[(vlong)cr * cols + cc];
-				memmove(src, tmp, (vlong)rows * cols * sizeof(float));
-				free(tmp);
-				lw->conv1d_w.rows = cols;
-				lw->conv1d_w.cols = rows;
-			}
-			ensuref32(&lw->dt_bias);
-			ensuref32(&lw->A_log);
-			ensuref32(&lw->lin_norm);
-		}
-		if(ai->mtp_nlayers > 0){
-			addone(&ai->mtp_pre_fc_norm_embed);
-			addone(&ai->mtp_pre_fc_norm_hidden);
-			addone(&ai->mtp_norm);
-			for(l = 0; l < (int)ai->mtp_nlayers; l++){
-				LayerWeights *lw = &ai->mtp_layers[l];
-				addone(&lw->rmsattweight);
-				addone(&lw->rmsffnweight);
-				addone(&lw->q_norm);
-				addone(&lw->k_norm);
-			}
-		}
+	if(ok < 0){
+		if(loadctx.err)
+			werrstr("%s", loadctx.errbuf);
+		return -1;
 	}
 
+	fixupqwen35(ai);
 	initropecache(ai);
-	gpuloadaux(ai);
+	if(gpu.loadaux != nil)
+		gpu.loadaux(ai);
 	return 0;
-
-fail:
-	if(nshards > 1)
-		poolsetgenerating(0);
-	free(loadctx.rbuf);
-	loadctx.rbuf = nil;
-	close(fd);
-	if(loadctx.err)
-		werrstr("%s", loadctx.errbuf);
-	return -1;
 }
 
 void
