@@ -70,114 +70,58 @@ opensession(void)
 }
 
 static int
-writectl(char *cmd)
+writefile(char *name, char *data)
 {
 	char path[512];
-	int fd;
-	long n, len;
-
-	snprint(path, sizeof(path), "%s/ctl", sessdir);
-	fd = open(path, OWRITE);
-	if(fd < 0){
-		fprint(2, "ai/infer: open %s: %r\n", path);
-		return -1;
-	}
-	len = strlen(cmd);
-	n = write(fd, cmd, len);
-	if(n != len){
-		fprint(2, "ai/infer: write %s: %r\n", path);
-		close(fd);
-		return -1;
-	}
-	close(fd);
-	return 0;
-}
-
-static int
-writesysprompt(char *sp)
-{
-	char *buf, *p;
-	long cap, len;
-	int rc;
-
-	/* Quote with Plan 9 single quotes so parsecmd/tokenize keeps spaces in cb->f[1] */
-	len = strlen(sp);
-	cap = 16 + 2 * len;
-	buf = malloc(cap);
-	if(buf == nil)
-		sysfatal("out of memory");
-	p = buf;
-	strcpy(p, "sysprompt '");
-	p += 11;
-	while(*sp != '\0'){
-		if(*sp == '\''){
-			*p++ = '\'';
-			*p++ = '\'';
-		}else{
-			*p++ = *sp;
-		}
-		sp++;
-	}
-	*p++ = '\'';
-	*p++ = '\n';
-	*p = '\0';
-
-	rc = writectl(buf);
-	free(buf);
-	return rc;
-}
-
-static long
-readline(int fd, char *buf, long max)
-{
-	long i, n;
-	char c;
-
-	i = 0;
-	n = 0;
-	while(i < max - 1){
-		n = read(fd, &c, 1);
-		if(n <= 0)
-			break;
-		if(c == '\n' || c == '\r')
-			break;
-		buf[i++] = c;
-	}
-	buf[i] = '\0';
-	if(i == 0 && n <= 0)
-		return -1;
-	return i;
-}
-
-static int
-runprompt(char *pbuf)
-{
-	char path[512];
-	char buf[4096];
-	int fd;
 	long n, off, len;
+	int fd;
 
-	if(pbuf == nil || pbuf[0] == '\0')
-		return 0;
-
-	snprint(path, sizeof(path), "%s/prompt", sessdir);
+	snprint(path, sizeof(path), "%s/%s", sessdir, name);
 	fd = open(path, OWRITE);
 	if(fd < 0){
 		fprint(2, "ai/infer: open %s: %r\n", path);
 		return -1;
 	}
-	len = strlen(pbuf);
-	off = 0;
-	while(off < len){
-		n = write(fd, pbuf + off, len - off);
+	len = strlen(data);
+	for(off = 0; off < len; off += n){
+		n = write(fd, data + off, len - off);
 		if(n <= 0){
 			fprint(2, "ai/infer: write %s: %r\n", path);
 			close(fd);
 			return -1;
 		}
-		off += n;
 	}
 	close(fd);
+	return 0;
+}
+
+static long
+readline(int fd, char *buf, long max)
+{
+	long i = 0, n = 0;
+	char c;
+
+	while(i < max - 1){
+		n = read(fd, &c, 1);
+		if(n <= 0 || c == '\n' || c == '\r')
+			break;
+		buf[i++] = c;
+	}
+	buf[i] = '\0';
+	return (i == 0 && n <= 0) ? -1 : i;
+}
+
+static int
+runprompt(char *pbuf)
+{
+	char path[512], buf[4096];
+	int fd;
+	long n;
+
+	if(pbuf == nil || pbuf[0] == '\0')
+		return 0;
+	if(writefile("prompt", pbuf) < 0)
+		return -1;
 
 	snprint(path, sizeof(path), "%s/response", sessdir);
 	fd = open(path, OREAD);
@@ -196,8 +140,7 @@ runprompt(char *pbuf)
 void
 main(int argc, char **argv)
 {
-	char linebuf[2048];
-	char ctlbuf[64];
+	char linebuf[2048], ctlbuf[64];
 
 	argparse(argc, argv);
 
@@ -206,13 +149,11 @@ main(int argc, char **argv)
 
 	if(maxsteps >= 0){
 		snprint(ctlbuf, sizeof(ctlbuf), "maxsteps %d\n", maxsteps);
-		if(writectl(ctlbuf) < 0)
+		if(writefile("ctl", ctlbuf) < 0)
 			exits("ctl");
 	}
-	if(sysprompt != nil){
-		if(writesysprompt(sysprompt) < 0)
-			exits("ctl");
-	}
+	if(sysprompt != nil && writefile("sysprompt", sysprompt) < 0)
+		exits("sysprompt");
 
 	if(prompt != nil){
 		if(runprompt(prompt) < 0)
@@ -229,7 +170,7 @@ main(int argc, char **argv)
 			if(strcmp(linebuf, "/q") == 0 || strcmp(linebuf, "quit") == 0 || strcmp(linebuf, "exit") == 0)
 				break;
 			if(strcmp(linebuf, "/reset") == 0){
-				writectl("reset\n");
+				writefile("ctl", "reset\n");
 				continue;
 			}
 			runprompt(linebuf);

@@ -63,12 +63,3 @@ corewire(int core)
 {
 	USED(core);
 }
-
-/* SSE fallback stubs (unused on AVX2 CPUs; AVX2 kernels come from avx.s) */
-void cvecaddf32(Tensor *dst, Tensor *src);
-void crmsnormf32(Tensor *out, Tensor *in, Tensor *w, float scale);
-float cvecsumsqf32(Tensor *src);
-
-void vecaddf32_sse(Tensor *dst, Tensor *src) { cvecaddf32(dst, src); }
-void rmsnormf32_sse(Tensor *out, Tensor *in, Tensor *w, float scale) { crmsnormf32(out, in, w, scale); }
-float vecsumsqf32_sse(Tensor *src) { return cvecsumsqf32(src); }

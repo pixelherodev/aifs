@@ -192,14 +192,6 @@ copyshard(ShardJob *j, int tid, int fd)
 		sh->data = dst;
 		break;
 	case Q8_K64:
-		assert((r0 & 15) == 0 && (r1 == t->rows || (r1 & 15) == 0));
-		v3geom(t->kind, r0, t->cols, nil, nil, &blkoff);
-		v3geom(t->kind, nrows, t->cols, nil, nil, &blklen);
-		dst = slaballoc(tid, blklen);
-		if(shardread(fd, j, dst, blkoff, blklen) < 0)
-			return;
-		sh->data = dst;
-		break;
 	case Q4_K128:
 	case Z7_K128:
 	case D2_5H_K64:
@@ -207,17 +199,19 @@ copyshard(ShardJob *j, int tid, int fd)
 		v3geom(t->kind, t->rows, t->cols, nil, &ngroups, &totblk);
 		v3geom(t->kind, r0, t->cols, nil, nil, &blkoff);
 		v3geom(t->kind, nrows, t->cols, nil, nil, &blklen);
-		doff = ((vlong)(r0 >> 4) * ngroups) * 16 * 2;
-		dlen = ((vlong)(nrows >> 4) * ngroups) * 16 * 2;
-		srcdoff = (totblk + 63) & ~63LL;
-		dst = slaballoc(tid, ((blklen + 63) & ~63LL) + dlen);
-		dstd = (ushort*)(dst + ((blklen + 63) & ~63LL));
+		dlen = (ngroups > 0) ? (((vlong)(nrows >> 4) * ngroups) * 16 * 2) : 0;
+		dst = slaballoc(tid, (dlen > 0 ? ((blklen + 63) & ~63LL) : blklen) + dlen);
 		if(shardread(fd, j, dst, blkoff, blklen) < 0)
 			return;
-		if(shardread(fd, j, (uchar*)dstd, srcdoff + doff, dlen) < 0)
-			return;
+		if(dlen > 0){
+			doff = ((vlong)(r0 >> 4) * ngroups) * 16 * 2;
+			srcdoff = (totblk + 63) & ~63LL;
+			dstd = (ushort*)(dst + ((blklen + 63) & ~63LL));
+			if(shardread(fd, j, (uchar*)dstd, srcdoff + doff, dlen) < 0)
+				return;
+			sh->d = dstd;
+		}
 		sh->data = dst;
-		sh->d = dstd;
 		break;
 	default:
 		sysfatal("copyshard: unsupported kind %d", t->kind);
@@ -369,11 +363,7 @@ streamreadunsharded(Tensor *out, vlong nbytes)
 		return -1;
 	}
 	out->data = dst;
-	if(out->kind == Q4_K128 || out->kind == Z7_K128 || out->kind == D2_5H_K64){
-		vlong blkbytes;
-		v3geom(out->kind, out->rows, out->cols, nil, nil, &blkbytes);
-		out->d = (ushort*)(dst + ((blkbytes + 63) & ~63LL));
-	}
+	tensorsetd(out);
 	avail = loadctx.rlen - loadctx.rpos;
 	take = (avail < nbytes) ? avail : nbytes;
 	if(take > 0){
@@ -393,13 +383,24 @@ streamreadunsharded(Tensor *out, vlong nbytes)
 	return 0;
 }
 
+static void
+pushshardjobs(Tensor *out, int mode, int splitcls, int direct, uchar *src, vlong foff)
+{
+	ShardJob *j;
+
+	j = &loadctx.jobs[loadctx.njobs++];
+	j->dst = out; j->mode = mode; j->direct = direct; j->src = src; j->foff = foff;
+	if(splitcls){
+		j = &loadctx.jobs[loadctx.njobs++];
+		j->dst = out + 1; j->mode = SHARD_CLSB; j->direct = direct; j->src = src; j->foff = foff;
+	}
+}
+
 static int
 streamreadsharded(Tensor *out, int mode, vlong nbytes)
 {
 	int splitcls = (mode == SHARD_CLSA);
 	int need = splitcls ? 2 : 1;
-	ShardJob *j;
-	uchar *src;
 
 	out->shards = allocshards(loadctx.nshards);
 	out->data = out->shards;
@@ -413,12 +414,7 @@ streamreadsharded(Tensor *out, int mode, vlong nbytes)
 	if(nbytes > STAGESZ){
 		if(flushjobs() < 0)
 			return -1;
-		j = &loadctx.jobs[loadctx.njobs++];
-		j->dst = out; j->mode = mode; j->direct = 1; j->src = nil; j->foff = loadctx.foff;
-		if(splitcls){
-			j = &loadctx.jobs[loadctx.njobs++];
-			j->dst = out + 1; j->mode = SHARD_CLSB; j->direct = 1; j->src = nil; j->foff = loadctx.foff;
-		}
+		pushshardjobs(out, mode, splitcls, 1, nil, loadctx.foff);
 		if(flushjobs() < 0)
 			return -1;
 		loadctx.foff += nbytes;
@@ -430,13 +426,7 @@ streamreadsharded(Tensor *out, int mode, vlong nbytes)
 		return -1;
 	if(streamensure(nbytes) < 0)
 		return -1;
-	src = loadctx.rbuf + loadctx.rpos;
-	j = &loadctx.jobs[loadctx.njobs++];
-	j->dst = out; j->mode = mode; j->direct = 0; j->src = src; j->foff = loadctx.foff;
-	if(splitcls){
-		j = &loadctx.jobs[loadctx.njobs++];
-		j->dst = out + 1; j->mode = SHARD_CLSB; j->direct = 0; j->src = src; j->foff = loadctx.foff;
-	}
+	pushshardjobs(out, mode, splitcls, 0, loadctx.rbuf + loadctx.rpos, loadctx.foff);
 	loadctx.rpos += nbytes;
 	loadctx.foff += nbytes;
 	return 0;
@@ -497,6 +487,23 @@ initropecache(AI *ai)
 	}
 }
 
+typedef struct TensorSpec TensorSpec;
+struct TensorSpec {
+	Tensor *t;
+	int mode;
+};
+
+static int
+readspecs(TensorSpec *sp, int n)
+{
+	int i;
+
+	for(i = 0; i < n; i++)
+		if(streamreadtensor(sp[i].t, sp[i].mode) < 0)
+			return -1;
+	return 0;
+}
+
 static int
 layerread(AI *ai, int type, int is_moe, int hasbias, int hasqknorm, LayerWeights *lw)
 {
@@ -505,31 +512,35 @@ layerread(AI *ai, int type, int is_moe, int hasbias, int hasqknorm, LayerWeights
 		return -1;
 
 	if(lw->type == LAYER_LINEAR_ATTN){
-		if(streamreadtensor(&lw->in_proj_qkv, SHARD_GDNQKV | SHARD_GPU) < 0) return -1;
-		if(streamreadtensor(&lw->in_proj_z,   SHARD_GDNZ | SHARD_GPU) < 0)   return -1;
-		if(streamreadtensor(&lw->in_proj_a,   SHARD_NONE) < 0)               return -1;
-		if(streamreadtensor(&lw->in_proj_b,   SHARD_NONE) < 0)               return -1;
-		if(streamreadtensor(&lw->conv1d_w,    SHARD_NONE) < 0)               return -1;
-		if(streamreadtensor(&lw->dt_bias,     SHARD_NONE) < 0)               return -1;
-		if(streamreadtensor(&lw->A_log,       SHARD_NONE) < 0)               return -1;
-		if(streamreadtensor(&lw->lin_norm,    SHARD_NONE) < 0)               return -1;
-		if(streamreadtensor(&lw->out_proj,    SHARD_R | SHARD_GPU) < 0)      return -1;
+		TensorSpec lin[] = {
+			{ &lw->in_proj_qkv, SHARD_GDNQKV | SHARD_GPU },
+			{ &lw->in_proj_z,   SHARD_GDNZ | SHARD_GPU },
+			{ &lw->in_proj_a,   SHARD_NONE },
+			{ &lw->in_proj_b,   SHARD_NONE },
+			{ &lw->conv1d_w,    SHARD_NONE },
+			{ &lw->dt_bias,     SHARD_NONE },
+			{ &lw->A_log,       SHARD_NONE },
+			{ &lw->lin_norm,    SHARD_NONE },
+			{ &lw->out_proj,    SHARD_R | SHARD_GPU },
+		};
+		if(readspecs(lin, nelem(lin)) < 0)
+			return -1;
 	}else{
-		if(streamreadtensor(&lw->wq, SHARD_Q | SHARD_GPU) < 0)  return -1;
-		if(streamreadtensor(&lw->wk, SHARD_KV | SHARD_GPU) < 0) return -1;
-		if(streamreadtensor(&lw->wv, SHARD_KV | SHARD_GPU) < 0) return -1;
-		if(streamreadtensor(&lw->wo, SHARD_R | SHARD_GPU) < 0)  return -1;
+		TensorSpec attn[] = {
+			{ &lw->wq, SHARD_Q | SHARD_GPU },
+			{ &lw->wk, SHARD_KV | SHARD_GPU },
+			{ &lw->wv, SHARD_KV | SHARD_GPU },
+			{ &lw->wo, SHARD_R | SHARD_GPU },
+		};
+		TensorSpec qkn[] = { { &lw->q_norm, SHARD_NONE }, { &lw->k_norm, SHARD_NONE } };
+		TensorSpec bias[] = { { &lw->bq, SHARD_NONE }, { &lw->bk, SHARD_NONE }, { &lw->bv, SHARD_NONE } };
 
-		if(hasqknorm){
-			if(streamreadtensor(&lw->q_norm, SHARD_NONE) < 0) return -1;
-			if(streamreadtensor(&lw->k_norm, SHARD_NONE) < 0) return -1;
-		}
-
-		if(hasbias){
-			if(streamreadtensor(&lw->bq, SHARD_NONE) < 0) return -1;
-			if(streamreadtensor(&lw->bk, SHARD_NONE) < 0) return -1;
-			if(streamreadtensor(&lw->bv, SHARD_NONE) < 0) return -1;
-		}
+		if(readspecs(attn, nelem(attn)) < 0)
+			return -1;
+		if(hasqknorm && readspecs(qkn, nelem(qkn)) < 0)
+			return -1;
+		if(hasbias && readspecs(bias, nelem(bias)) < 0)
+			return -1;
 	}
 
 	if(streamreadtensor(&lw->rmsffnweight, SHARD_NONE) < 0)
@@ -547,20 +558,32 @@ layerread(AI *ai, int type, int is_moe, int hasbias, int hasqknorm, LayerWeights
 			return -1;
 		}
 		for(e = 0; e < (int)ai->nexperts; e++){
-			if(streamreadtensor(&lw->ew1[e], SHARD_MOEFFN) < 0) return -1;
-			if(streamreadtensor(&lw->ew3[e], SHARD_MOEFFN) < 0) return -1;
-			if(streamreadtensor(&lw->ew2[e], SHARD_R) < 0)      return -1;
+			TensorSpec exp[] = {
+				{ &lw->ew1[e], SHARD_MOEFFN },
+				{ &lw->ew3[e], SHARD_MOEFFN },
+				{ &lw->ew2[e], SHARD_R },
+			};
+			if(readspecs(exp, nelem(exp)) < 0)
+				return -1;
 		}
 		if(ai->shared_dff > 0){
-			if(streamreadtensor(&lw->shared_gate, SHARD_NONE) < 0)               return -1;
-			if(streamreadtensor(&lw->sharedw1,    SHARD_SHARED | SHARD_GPU) < 0) return -1;
-			if(streamreadtensor(&lw->sharedw3,    SHARD_SHARED | SHARD_GPU) < 0) return -1;
-			if(streamreadtensor(&lw->shared_w2,   SHARD_R | SHARD_GPU) < 0)      return -1;
+			TensorSpec sh[] = {
+				{ &lw->shared_gate, SHARD_NONE },
+				{ &lw->sharedw1,    SHARD_SHARED | SHARD_GPU },
+				{ &lw->sharedw3,    SHARD_SHARED | SHARD_GPU },
+				{ &lw->shared_w2,   SHARD_R | SHARD_GPU },
+			};
+			if(readspecs(sh, nelem(sh)) < 0)
+				return -1;
 		}
 	}else{
-		if(streamreadtensor(&lw->w1, SHARD_FFN) < 0) return -1;
-		if(streamreadtensor(&lw->w3, SHARD_FFN) < 0) return -1;
-		if(streamreadtensor(&lw->w2, SHARD_R) < 0)   return -1;
+		TensorSpec mlp[] = {
+			{ &lw->w1, SHARD_FFN },
+			{ &lw->w3, SHARD_FFN },
+			{ &lw->w2, SHARD_R },
+		};
+		if(readspecs(mlp, nelem(mlp)) < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -732,12 +755,26 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 	return 0;
 }
 
+static u32int
+vocabfind(AI *ai, u32int cur, char *name)
+{
+	u32int tid;
+
+	if(cur > 0 && cur < ai->nvocab)
+		return cur;
+	for(tid = ai->specstart; tid < ai->nvocab; tid++)
+		if(strcmp(ai->strpool + ai->tokoff[tid], name) == 0)
+			return tid;
+	return cur;
+}
+
 static int
 loadvocab(AI *ai, int fd, vlong fsz, vlong *vszout)
 {
 	vlong vsz;
 	uchar *ptr, *mp;
-	u32int m, maxid, tid;
+	u32int m, maxid, tid, specials[5];
+	int i;
 
 	vsz = (vlong)ai->nstrpool
 		+ (vlong)ai->nvocab * sizeof(u32int)
@@ -783,32 +820,17 @@ loadvocab(AI *ai, int fd, vlong fsz, vlong *vszout)
 	}
 	ai->specstart = (maxid > 0 && maxid + 1 < ai->nvocab) ? (maxid + 1) : ai->nvocab;
 	/* Older v3 files missed "<think>" in safetensors.c; recover from vocab. */
-	if(ai->thinkstart == 0 || ai->thinkstart >= ai->nvocab){
-		for(tid = ai->specstart; tid < ai->nvocab; tid++){
-			if(strcmp(ai->strpool + ai->tokoff[tid], "<think>") == 0){
-				ai->thinkstart = tid;
-				break;
-			}
-		}
+	ai->thinkstart = vocabfind(ai, ai->thinkstart, "<think>");
+	ai->thinkend = vocabfind(ai, ai->thinkend, "</think>");
+	specials[0] = ai->eos;
+	specials[1] = ai->imstart;
+	specials[2] = ai->imend;
+	specials[3] = ai->thinkstart;
+	specials[4] = ai->thinkend;
+	for(i = 0; i < nelem(specials); i++){
+		if(specials[i] > 0 && specials[i] < ai->nvocab && specials[i] < ai->specstart)
+			ai->specstart = specials[i];
 	}
-	if(ai->thinkend == 0 || ai->thinkend >= ai->nvocab){
-		for(tid = ai->specstart; tid < ai->nvocab; tid++){
-			if(strcmp(ai->strpool + ai->tokoff[tid], "</think>") == 0){
-				ai->thinkend = tid;
-				break;
-			}
-		}
-	}
-	if(ai->eos > 0 && ai->eos < ai->specstart)
-		ai->specstart = ai->eos;
-	if(ai->imstart > 0 && ai->imstart < ai->specstart)
-		ai->specstart = ai->imstart;
-	if(ai->imend > 0 && ai->imend < ai->specstart)
-		ai->specstart = ai->imend;
-	if(ai->thinkstart > 0 && ai->thinkstart < ai->nvocab && ai->thinkstart < ai->specstart)
-		ai->specstart = ai->thinkstart;
-	if(ai->thinkend > 0 && ai->thinkend < ai->nvocab && ai->thinkend < ai->specstart)
-		ai->specstart = ai->thinkend;
 	if(ai->specstart < ai->nvocab)
 		ai->specstart &= ~15U;
 	ai->clssplit = (32768U < ai->specstart) ? 32768U : 0;
@@ -842,10 +864,8 @@ loadslabs(AI *ai, vlong fsz, vlong vsz)
 	}
 	base = (uchar*)((raw + SLABALIGN - 1) & ~(uintptr)(SLABALIGN - 1));
 	for(i = 0; i < nshards; i++){
-		ai->slabs[i] = base + (vlong)i * slabcap;
-		ai->slabsz[i] = slabcap;
-		loadctx.slabcur[i] = ai->slabs[i];
-		loadctx.slabend[i] = ai->slabs[i] + slabcap;
+		loadctx.slabcur[i] = base + (vlong)i * slabcap;
+		loadctx.slabend[i] = loadctx.slabcur[i] + slabcap;
 	}
 
 	loadctx.nshards = nshards;
@@ -859,10 +879,30 @@ loadslabs(AI *ai, vlong fsz, vlong vsz)
 }
 
 static int
-loadtensors(AI *ai, int hasbias, int hasqknorm)
+loadlayers(AI *ai, LayerWeights **out, int nlayers, int ismtp, int hasbias, int hasqknorm)
 {
+	LayerWeights *lw;
 	int l;
 
+	lw = sbrk64((vlong)nlayers * sizeof(LayerWeights));
+	if(lw == (void*)-1){
+		loadseterr("sbrk64 failed for LayerWeights array");
+		return -1;
+	}
+	memset(lw, 0, (vlong)nlayers * sizeof(LayerWeights));
+	*out = lw;
+	for(l = 0; l < nlayers; l++){
+		int type = ismtp ? LAYER_FULL_ATTN : ai->layer_types[l];
+		int is_moe = ismtp ? (ai->nexperts > 0) : ai->layer_moe[l];
+		if(layerread(ai, type, is_moe, hasbias, hasqknorm, &lw[l]) < 0)
+			return -1;
+	}
+	return 0;
+}
+
+static int
+loadtensors(AI *ai, int hasbias, int hasqknorm)
+{
 	if(ai->tiedembed){
 		if(streamreadtensor(&ai->wclslo, SHARD_CLSA) < 0)
 			return -1;
@@ -874,16 +914,8 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 			return -1;
 	}
 
-	ai->layers = sbrk64((vlong)ai->nlayers * sizeof(LayerWeights));
-	if(ai->layers == (void*)-1){
-		loadseterr("sbrk64 failed for LayerWeights array");
+	if(loadlayers(ai, &ai->layers, (int)ai->nlayers, 0, hasbias, hasqknorm) < 0)
 		return -1;
-	}
-	memset(ai->layers, 0, (vlong)ai->nlayers * sizeof(LayerWeights));
-	for(l = 0; l < (int)ai->nlayers; l++){
-		if(layerread(ai, ai->layer_types[l], ai->layer_moe[l], hasbias, hasqknorm, &ai->layers[l]) < 0)
-			return -1;
-	}
 
 	if(streamreadtensor(&ai->rmsfinalweight, SHARD_NONE) < 0)
 		return -1;
@@ -892,20 +924,16 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 	ai->wcls = ai->wclslo;
 
 	if(ai->mtp_nlayers > 0){
-		if(streamreadtensor(&ai->mtp_pre_fc_norm_embed, SHARD_NONE) < 0)  return -1;
-		if(streamreadtensor(&ai->mtp_pre_fc_norm_hidden, SHARD_NONE) < 0) return -1;
-		if(streamreadtensor(&ai->mtp_fc, SHARD_R | SHARD_GPU) < 0)        return -1;
-		if(streamreadtensor(&ai->mtp_norm, SHARD_NONE) < 0)               return -1;
-		ai->mtp_layers = sbrk64((vlong)ai->mtp_nlayers * sizeof(LayerWeights));
-		if(ai->mtp_layers == (void*)-1){
-			loadseterr("sbrk64 failed for MTP LayerWeights array");
+		TensorSpec mtphdr[] = {
+			{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
+			{ &ai->mtp_pre_fc_norm_hidden, SHARD_NONE },
+			{ &ai->mtp_fc,                 SHARD_R | SHARD_GPU },
+			{ &ai->mtp_norm,               SHARD_NONE },
+		};
+		if(readspecs(mtphdr, nelem(mtphdr)) < 0)
 			return -1;
-		}
-		memset(ai->mtp_layers, 0, (vlong)ai->mtp_nlayers * sizeof(LayerWeights));
-		for(l = 0; l < (int)ai->mtp_nlayers; l++){
-			if(layerread(ai, LAYER_FULL_ATTN, (ai->nexperts > 0), hasbias, hasqknorm, &ai->mtp_layers[l]) < 0)
-				return -1;
-		}
+		if(loadlayers(ai, &ai->mtp_layers, (int)ai->mtp_nlayers, 1, hasbias, hasqknorm) < 0)
+			return -1;
 	}
 
 	return flushjobs();

@@ -18,6 +18,15 @@ wallstart(int tid)
 }
 
 void
+cycleadd(uvlong *metric, uvlong t)
+{
+	uvlong t1;
+
+	cycles(&t1);
+	*metric += t1 - t;
+}
+
+void
 metricnorm(int tid, Tensor *w, int ntokens, vlong *w0)
 {
 	vlong w1;
@@ -42,7 +51,7 @@ void
 metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int aux)
 {
 	AI *ai;
-	vlong w1 = 0, dt = 0;
+	vlong w1, dt = 0;
 	int cnt, nch, nch8, t;
 
 	if(tid != 0)
@@ -205,6 +214,32 @@ metricsresetmtp(AISession *session)
 	memset(session->mtp_accepted_pos, 0, sizeof(session->mtp_accepted_pos));
 }
 
+#define MOFF(f) ((ulong)((uintptr)&((ThreadMetric*)0)->f))
+
+static struct {
+	char *name;
+	ulong off;
+} bartab[12] = {
+	{ "Sync Post-NormReduct", MOFF(syncnormred) },
+	{ "Sync Post-RMSNorm   ", MOFF(syncnorm) },
+	{ "Sync Post-QKV Proj  ", MOFF(syncproj) },
+	{ "Sync Post-RoPE/Norm ", MOFF(syncropenorm) },
+	{ "Sync Post-AttnCore  ", MOFF(syncattncore) },
+	{ "Sync Post-MoE Router", MOFF(syncrouter) },
+	{ "Sync Post-SwiGLU    ", MOFF(syncswiglu) },
+	{ "Sync Post-FFN       ", MOFF(syncffn) },
+	{ "Sync Post-Wcls Logit", MOFF(synccls) },
+	{ "Sync Post-GDN Proj  ", MOFF(syncgdnproj) },
+	{ "Sync Post-GDN Conv  ", MOFF(syncgdnconv) },
+	{ "Sync Post-GDN Rec   ", MOFF(syncgdnrec) },
+};
+
+static uvlong
+metricfield(ThreadMetric *m, ulong off)
+{
+	return *(uvlong*)((uchar*)m + off);
+}
+
 static uvlong
 threadmatmulcycles(ThreadMetric *m)
 {
@@ -215,9 +250,12 @@ threadmatmulcycles(ThreadMetric *m)
 static uvlong
 threadsynccycles(ThreadMetric *m)
 {
-	return m->syncnormred + m->syncnorm + m->syncproj + m->syncropenorm +
-		m->syncattncore + m->syncrouter + m->syncswiglu + m->syncffn +
-		m->synccls + m->syncgdnproj + m->syncgdnconv + m->syncgdnrec;
+	uvlong sum = 0;
+	int b;
+
+	for(b = 0; b < nelem(bartab); b++)
+		sum += metricfield(m, bartab[b].off);
+	return sum;
 }
 
 static double
@@ -225,6 +263,15 @@ phasebw(vlong bytes, double ms)
 {
 	return (ms > 0.0) ? (((double)bytes / 1e9) / (ms / 1000.0)) : 0.0;
 }
+
+typedef struct PhaseRow PhaseRow;
+struct PhaseRow {
+	char *name;
+	double ms;
+	vlong bytes;
+	int show;
+	int showbw;
+};
 
 static char*
 fmtphaserow(char *p, char *e, char *name, double ms, vlong ngen, double genms, double bw, int showbw)
@@ -239,45 +286,48 @@ fmtphaserow(char *p, char *e, char *name, double ms, vlong ngen, double genms, d
 		name, ms, mspt, pct);
 }
 
+static char*
+fmtphaserows(char *p, char *e, PhaseRow *rows, int n, vlong ngen, double genms)
+{
+	int i;
+
+	for(i = 0; i < n; i++)
+		if(rows[i].show)
+			p = fmtphaserow(p, e, rows[i].name, rows[i].ms, ngen, genms,
+				rows[i].showbw ? phasebw(rows[i].bytes, rows[i].ms) : 0.0, rows[i].showbw);
+	return p;
+}
+
 static void
 metricsweightbytes(AI *model, vlong ngen, vlong *matmulout, vlong *otherout, vlong *routerout)
 {
-	vlong embedbytes = 0, normbytes = 0, qbytes = 0, kbytes = 0, vbytes = 0, wobytes = 0, rnbytes = 0;
-	vlong routerbytes = 0, swiglubytes = 0, w2bytes = 0, sharedw13bytes = 0, sharedw2bytes = 0, clsbytes;
-	vlong gdnprojbytes = 0, gdnconvbytes = 0, gdnrecbytes = 0, gdnoutbytes = 0;
-	vlong matmulweightbytes, otherweightbytes, l;
+	vlong mmest = 0, otherest = 0, routerbytes = 0, matmulweightbytes, otherweightbytes, l;
 	LayerWeights *lw;
 
 	for(l = 0; l < model->nlayers; l++){
 		lw = &model->layers[l];
-		normbytes += tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight);
+		otherest += tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight);
 		if(model->layer_types[l] == LAYER_LINEAR_ATTN){
-			gdnprojbytes += tbytes(&lw->in_proj_qkv) + tbytes(&lw->in_proj_z) + tbytes(&lw->in_proj_b) + tbytes(&lw->in_proj_a);
-			gdnconvbytes += tbytes(&lw->conv1d_w);
-			gdnrecbytes += tbytes(&lw->dt_bias) + tbytes(&lw->A_log) + tbytes(&lw->lin_norm);
-			gdnoutbytes += tbytes(&lw->out_proj);
+			mmest += tbytes(&lw->in_proj_qkv) + tbytes(&lw->in_proj_z) + tbytes(&lw->in_proj_b) +
+				tbytes(&lw->in_proj_a) + tbytes(&lw->out_proj);
+			otherest += tbytes(&lw->conv1d_w) + tbytes(&lw->dt_bias) + tbytes(&lw->A_log) + tbytes(&lw->lin_norm);
 		} else {
-			qbytes += tbytes(&lw->wq);
-			kbytes += tbytes(&lw->wk);
-			vbytes += tbytes(&lw->wv);
-			wobytes += tbytes(&lw->wo);
-			rnbytes += ropenormbytes(model, lw);
+			mmest += tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) + tbytes(&lw->wo);
+			otherest += ropenormbytes(model, lw);
 		}
 		if(lw->is_moe){
 			routerbytes += tbytes(&lw->gate);
-			swiglubytes += model->nexperts_used * (tbytes(&lw->ew1[0]) + tbytes(&lw->ew3[0]));
-			w2bytes += model->nexperts_used * tbytes(&lw->ew2[0]);
-			sharedw13bytes += tbytes(&lw->sharedw1) + tbytes(&lw->sharedw3) + tbytes(&lw->shared_gate);
-			sharedw2bytes += tbytes(&lw->shared_w2);
+			mmest += tbytes(&lw->gate) +
+				model->nexperts_used * (tbytes(&lw->ew1[0]) + tbytes(&lw->ew3[0]) + tbytes(&lw->ew2[0])) +
+				tbytes(&lw->sharedw1) + tbytes(&lw->sharedw3) + tbytes(&lw->shared_gate) + tbytes(&lw->shared_w2);
 		} else {
-			swiglubytes += tbytes(&lw->w1) + tbytes(&lw->w3);
-			w2bytes += tbytes(&lw->w2);
+			mmest += tbytes(&lw->w1) + tbytes(&lw->w3) + tbytes(&lw->w2);
 		}
 	}
-	normbytes += tbytes(&model->rmsfinalweight);
+	otherest += tbytes(&model->rmsfinalweight);
 	if(model->tokenembeddingtable.data != nil)
-		embedbytes = tensorbytes(model->tokenembeddingtable.kind, 1, model->dmodel);
-	clsbytes = tbytes(&model->wcls);
+		otherest += tensorbytes(model->tokenembeddingtable.kind, 1, model->dmodel);
+	mmest += tbytes(&model->wcls);
 
 	matmulweightbytes = pool.wall.bytes_qkv + pool.wall.bytes_wo + pool.wall.bytes_gdn_proj +
 		pool.wall.bytes_gdn_out + pool.wall.bytes_router + pool.wall.bytes_w13 +
@@ -285,11 +335,11 @@ metricsweightbytes(AI *model, vlong ngen, vlong *matmulout, vlong *otherout, vlo
 		pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpushared +
 		pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc;
 	if(matmulweightbytes == 0)
-		matmulweightbytes = (qbytes + kbytes + vbytes + wobytes + gdnprojbytes + gdnoutbytes + routerbytes + swiglubytes + w2bytes + sharedw13bytes + sharedw2bytes + clsbytes) * ngen;
+		matmulweightbytes = mmest * ngen;
 	otherweightbytes = pool.wall.bytes_embed + pool.wall.bytes_norm +
 		pool.wall.bytes_ropenorm + pool.wall.bytes_gdn_conv + pool.wall.bytes_gdn_rec;
 	if(otherweightbytes == 0 && (pool.wall.gpuattn + pool.wall.gpugdn + pool.wall.gpucls) == 0)
-		otherweightbytes = (embedbytes + normbytes + rnbytes + gdnconvbytes + gdnrecbytes) * ngen;
+		otherweightbytes = otherest * ngen;
 
 	*matmulout = matmulweightbytes;
 	*otherout = otherweightbytes;
@@ -308,7 +358,7 @@ struct CycleSummary {
 static void
 metricscollect(CycleSummary *cs, int nactive, int nbars)
 {
-	uvlong vals[12], tsync, tmatmul;
+	uvlong v, tsync, tmatmul;
 	int i, b;
 
 	memset(cs, 0, sizeof(*cs));
@@ -323,31 +373,17 @@ metricscollect(CycleSummary *cs, int nactive, int nbars)
 		cs->totattnsm  += m->cyclesattnsm;
 		cs->totattnacc += m->cyclesattnacc;
 		cs->totsyncgpu += m->syncgpu;
-		cs->totcycles += m->cyclesq + m->cyclesk + m->cyclesv + m->cycleswo +
-			m->cyclesrouter + m->cyclesswiglu + m->cyclesw2 + m->cyclescls +
-			m->cyclesgdnproj + m->cyclesgdnconv + m->cyclesgdnrec + m->cyclesgdnout +
-			m->cyclesattn + m->cyclesropenorm + m->cyclesact + m->cyclesres +
-			m->cyclesnorm + m->cyclesgpu + m->syncgpu;
-
-		vals[0]  = m->syncnormred;
-		vals[1]  = m->syncnorm;
-		vals[2]  = m->syncproj;
-		vals[3]  = m->syncropenorm;
-		vals[4]  = m->syncattncore;
-		vals[5]  = m->syncrouter;
-		vals[6]  = m->syncswiglu;
-		vals[7]  = m->syncffn;
-		vals[8]  = m->synccls;
-		vals[9]  = m->syncgdnproj;
-		vals[10] = m->syncgdnconv;
-		vals[11] = m->syncgdnrec;
+		cs->totcycles += threadmatmulcycles(m) +
+			m->cyclesgdnconv + m->cyclesgdnrec + m->cyclesattn + m->cyclesropenorm +
+			m->cyclesact + m->cyclesres + m->cyclesnorm + m->cyclesgpu + m->syncgpu;
 
 		tsync = 0;
 		for(b = 0; b < nbars; b++){
-			cs->barsum[b] += vals[b];
-			tsync += vals[b];
-			if(vals[b] < cs->barmin[b]) cs->barmin[b] = vals[b];
-			if(vals[b] > cs->barmax[b]) cs->barmax[b] = vals[b];
+			v = metricfield(m, bartab[b].off);
+			cs->barsum[b] += v;
+			tsync += v;
+			if(v < cs->barmin[b]) cs->barmin[b] = v;
+			if(v > cs->barmax[b]) cs->barmax[b] = v;
 		}
 		cs->totsync += tsync;
 		cs->totcycles += tsync;
@@ -367,23 +403,28 @@ static char*
 fmtcpuphases(char *p, char *e, AI *model, CycleSummary *cs, vlong ngen, double genms,
 	vlong matmulbytes, vlong routerbytes, double phasewallms, double bwoverall)
 {
-	double normms = (double)pool.wall.norm / 1e6;
-	double qkvms = (double)pool.wall.qkv / 1e6;
-	double ropenormms = (double)pool.wall.ropenorm / 1e6;
-	double attnsyncms = (double)pool.wall.attnsync / 1e6;
 	double attnms = (double)(pool.wall.attn - pool.wall.attnsync) / 1e6;
-	double woms = (double)pool.wall.wo / 1e6;
-	double gdnprojms = (double)pool.wall.gdn_proj / 1e6;
-	double gdnconvms = (double)pool.wall.gdn_conv / 1e6;
-	double gdnrecms = (double)pool.wall.gdn_rec / 1e6;
-	double gdnoutms = (double)pool.wall.gdn_out / 1e6;
-	double routerms = (double)pool.wall.router / 1e6;
-	double w13ms = (double)pool.wall.w13 / 1e6;
-	double w2ms = (double)pool.wall.w2 / 1e6;
-	double mtpfcms = (double)pool.wall.mtp_fc / 1e6;
-	double clsms = (double)pool.wall.cls / 1e6;
-	double matmulms = qkvms + woms + gdnprojms + gdnoutms + routerms + w13ms + w2ms + mtpfcms + clsms;
+	double matmulms = (double)(pool.wall.qkv + pool.wall.wo + pool.wall.gdn_proj + pool.wall.gdn_out +
+		pool.wall.router + pool.wall.w13 + pool.wall.w2 + pool.wall.mtp_fc + pool.wall.cls) / 1e6;
 	double dotms = 0.0, smms = 0.0, accms = 0.0;
+	int hasgdn = (model->linear_conv_dim > 0);
+	PhaseRow rows[] = {
+		{ "RMSNorm",               (double)pool.wall.norm / 1e6,     pool.wall.bytes_norm,                                        1, 1 },
+		{ "QKV Proj (Wq/Wk/Wv)",   (double)pool.wall.qkv / 1e6,      pool.wall.bytes_qkv,                                         1, 1 },
+		{ "RoPE & Head Norm/Bias", (double)pool.wall.ropenorm / 1e6, pool.wall.bytes_ropenorm,                                    1, 1 },
+		{ "AttnCore",              attnms,                           pool.wall.bytes_attn,                                        1, 1 },
+		{ "AttnSync",              (double)pool.wall.attnsync / 1e6, 0,                                                           1, 0 },
+		{ "Wo+Res",                (double)pool.wall.wo / 1e6,       pool.wall.bytes_wo,                                          1, 1 },
+		{ "GDN Proj (QKVZBA)",     (double)pool.wall.gdn_proj / 1e6, pool.wall.bytes_gdn_proj,                                    hasgdn, 1 },
+		{ "GDN Conv1d+SiLU",       (double)pool.wall.gdn_conv / 1e6, pool.wall.bytes_gdn_conv + pool.wall.bytes_gdn_conv_state,   hasgdn, 1 },
+		{ "GDN Recurrence+Norm",   (double)pool.wall.gdn_rec / 1e6,  pool.wall.bytes_gdn_rec + pool.wall.bytes_gdn_rec_state,     hasgdn, 1 },
+		{ "GDN Out+Res",           (double)pool.wall.gdn_out / 1e6,  pool.wall.bytes_gdn_out,                                     hasgdn, 1 },
+		{ "MoE Router",            (double)pool.wall.router / 1e6,   pool.wall.bytes_router,                                      routerbytes > 0, 1 },
+		{ "W13+SwiGLU",            (double)pool.wall.w13 / 1e6,      pool.wall.bytes_w13,                                         1, 1 },
+		{ "W2+Res",                (double)pool.wall.w2 / 1e6,       pool.wall.bytes_w2,                                          1, 1 },
+		{ "MTP FC Proj",           (double)pool.wall.mtp_fc / 1e6,   pool.wall.bytes_mtp_fc,                                      pool.wall.mtp_fc > 0, 1 },
+		{ "Wcls (Logits)",         (double)pool.wall.cls / 1e6,      pool.wall.bytes_cls,                                         1, 1 },
+	};
 
 	if(cs->totattndot + cs->totattnsm + cs->totattnacc > 0){
 		double attsum = (double)(cs->totattndot + cs->totattnsm + cs->totattnacc);
@@ -392,25 +433,7 @@ fmtcpuphases(char *p, char *e, AI *model, CycleSummary *cs, vlong ngen, double g
 		accms = attnms * ((double)cs->totattnacc / attsum);
 	}
 
-	p = fmtphaserow(p, e, "RMSNorm", normms, ngen, genms, phasebw(pool.wall.bytes_norm, normms), 1);
-	p = fmtphaserow(p, e, "QKV Proj (Wq/Wk/Wv)", qkvms, ngen, genms, phasebw(pool.wall.bytes_qkv, qkvms), 1);
-	p = fmtphaserow(p, e, "RoPE & Head Norm/Bias", ropenormms, ngen, genms, phasebw(pool.wall.bytes_ropenorm, ropenormms), 1);
-	p = fmtphaserow(p, e, "AttnCore", attnms, ngen, genms, phasebw(pool.wall.bytes_attn, attnms), 1);
-	p = fmtphaserow(p, e, "AttnSync", attnsyncms, ngen, genms, 0.0, 0);
-	p = fmtphaserow(p, e, "Wo+Res", woms, ngen, genms, phasebw(pool.wall.bytes_wo, woms), 1);
-	if(model->linear_conv_dim > 0){
-		p = fmtphaserow(p, e, "GDN Proj (QKVZBA)", gdnprojms, ngen, genms, phasebw(pool.wall.bytes_gdn_proj, gdnprojms), 1);
-		p = fmtphaserow(p, e, "GDN Conv1d+SiLU", gdnconvms, ngen, genms, phasebw(pool.wall.bytes_gdn_conv + pool.wall.bytes_gdn_conv_state, gdnconvms), 1);
-		p = fmtphaserow(p, e, "GDN Recurrence+Norm", gdnrecms, ngen, genms, phasebw(pool.wall.bytes_gdn_rec + pool.wall.bytes_gdn_rec_state, gdnrecms), 1);
-		p = fmtphaserow(p, e, "GDN Out+Res", gdnoutms, ngen, genms, phasebw(pool.wall.bytes_gdn_out, gdnoutms), 1);
-	}
-	if(routerbytes > 0)
-		p = fmtphaserow(p, e, "MoE Router", routerms, ngen, genms, phasebw(pool.wall.bytes_router, routerms), 1);
-	p = fmtphaserow(p, e, "W13+SwiGLU", w13ms, ngen, genms, phasebw(pool.wall.bytes_w13, w13ms), 1);
-	p = fmtphaserow(p, e, "W2+Res", w2ms, ngen, genms, phasebw(pool.wall.bytes_w2, w2ms), 1);
-	if(mtpfcms > 0.0)
-		p = fmtphaserow(p, e, "MTP FC Proj", mtpfcms, ngen, genms, phasebw(pool.wall.bytes_mtp_fc, mtpfcms), 1);
-	p = fmtphaserow(p, e, "Wcls (Logits)", clsms, ngen, genms, phasebw(pool.wall.bytes_cls, clsms), 1);
+	p = fmtphaserows(p, e, rows, nelem(rows), ngen, genms);
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
 	p = fmtphaserow(p, e, "Total MatMul Phases", matmulms, ngen, genms, phasebw(matmulbytes, matmulms), 1);
 	p = fmtphaserow(p, e, "Total Phased Wall", phasewallms, ngen, genms, bwoverall, 1);
@@ -430,35 +453,20 @@ fmtgpuphases(char *p, char *e, vlong ngen, double genms, vlong routerbytes,
 	double gpuwallms, double cpuwallms, double phasewallms,
 	vlong gpuvrambytes, vlong gpustatebytes, vlong cpuweightbytes, double bwoverall)
 {
-	double normms = (double)pool.wall.norm / 1e6;
-	double gpuattnms = (double)pool.wall.gpuattn / 1e6;
-	double gpugdnms = (double)pool.wall.gpugdn / 1e6;
-	double routerms = (double)pool.wall.router / 1e6;
-	double w13ms = (double)pool.wall.w13 / 1e6;
-	double w2ms = (double)pool.wall.w2 / 1e6;
-	double gpumtpfcms = (double)pool.wall.gpumtpfc / 1e6;
-	double mtpfcms = (double)pool.wall.mtp_fc / 1e6;
-	double gpuclsms = (double)pool.wall.gpucls / 1e6;
-	double clsms = (double)pool.wall.cls / 1e6;
+	PhaseRow rows[] = {
+		{ "RMSNorm (CPU)",     (double)pool.wall.norm / 1e6,     pool.wall.bytes_norm,                                 pool.wall.norm > 0, 1 },
+		{ "GPU Attn Spine",    (double)pool.wall.gpuattn / 1e6,  pool.wall.bytesgpuattn + pool.wall.bytesgpukv,        pool.wall.gpuattn > 0, 1 },
+		{ "GPU GDN Spine",     (double)pool.wall.gpugdn / 1e6,   pool.wall.bytesgpugdn + pool.wall.bytesgpugdnstate,   pool.wall.gpugdn > 0, 1 },
+		{ "MoE Router (CPU)",  (double)pool.wall.router / 1e6,   pool.wall.bytes_router,                               routerbytes > 0, 1 },
+		{ "W13+SwiGLU (CPU)",  (double)pool.wall.w13 / 1e6,      pool.wall.bytes_w13,                                  1, 1 },
+		{ "W2+Res (CPU)",      (double)pool.wall.w2 / 1e6,       pool.wall.bytes_w2,                                   1, 1 },
+		{ "GPU MTP FC",        (double)pool.wall.gpumtpfc / 1e6, pool.wall.bytesgpumtpfc,                              pool.wall.gpumtpfc > 0, 1 },
+		{ "MTP FC Proj (CPU)", (double)pool.wall.mtp_fc / 1e6,   pool.wall.bytes_mtp_fc,                               pool.wall.gpumtpfc <= 0 && pool.wall.mtp_fc > 0, 1 },
+		{ "GPU Final+Wcls",    (double)pool.wall.gpucls / 1e6,   pool.wall.bytesgpucls,                                pool.wall.gpucls > 0, 1 },
+		{ "Wcls (CPU)",        (double)pool.wall.cls / 1e6,      pool.wall.bytes_cls,                                  pool.wall.gpucls <= 0 && pool.wall.cls > 0, 1 },
+	};
 
-	if(normms > 0.0)
-		p = fmtphaserow(p, e, "RMSNorm (CPU)", normms, ngen, genms, phasebw(pool.wall.bytes_norm, normms), 1);
-	if(gpuattnms > 0.0)
-		p = fmtphaserow(p, e, "GPU Attn Spine", gpuattnms, ngen, genms, phasebw(pool.wall.bytesgpuattn + pool.wall.bytesgpukv, gpuattnms), 1);
-	if(gpugdnms > 0.0)
-		p = fmtphaserow(p, e, "GPU GDN Spine", gpugdnms, ngen, genms, phasebw(pool.wall.bytesgpugdn + pool.wall.bytesgpugdnstate, gpugdnms), 1);
-	if(routerbytes > 0)
-		p = fmtphaserow(p, e, "MoE Router (CPU)", routerms, ngen, genms, phasebw(pool.wall.bytes_router, routerms), 1);
-	p = fmtphaserow(p, e, "W13+SwiGLU (CPU)", w13ms, ngen, genms, phasebw(pool.wall.bytes_w13, w13ms), 1);
-	p = fmtphaserow(p, e, "W2+Res (CPU)", w2ms, ngen, genms, phasebw(pool.wall.bytes_w2, w2ms), 1);
-	if(gpumtpfcms > 0.0)
-		p = fmtphaserow(p, e, "GPU MTP FC", gpumtpfcms, ngen, genms, phasebw(pool.wall.bytesgpumtpfc, gpumtpfcms), 1);
-	else if(mtpfcms > 0.0)
-		p = fmtphaserow(p, e, "MTP FC Proj (CPU)", mtpfcms, ngen, genms, phasebw(pool.wall.bytes_mtp_fc, mtpfcms), 1);
-	if(gpuclsms > 0.0)
-		p = fmtphaserow(p, e, "GPU Final+Wcls", gpuclsms, ngen, genms, phasebw(pool.wall.bytesgpucls, gpuclsms), 1);
-	else if(clsms > 0.0)
-		p = fmtphaserow(p, e, "Wcls (CPU)", clsms, ngen, genms, phasebw(pool.wall.bytes_cls, clsms), 1);
+	p = fmtphaserows(p, e, rows, nelem(rows), ngen, genms);
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
 	p = fmtphaserow(p, e, "Total GPU Phases", gpuwallms, ngen, genms, phasebw(gpuvrambytes + gpustatebytes, gpuwallms), 1);
 	p = fmtphaserow(p, e, "Total CPU Phases", cpuwallms, ngen, genms, phasebw(cpuweightbytes, cpuwallms), 1);
@@ -469,20 +477,6 @@ fmtgpuphases(char *p, char *e, vlong ngen, double genms, vlong routerbytes,
 static char*
 fmtbarriers(char *p, char *e, CycleSummary *cs, int nactive, int nbars, int hasgpu, double genms)
 {
-	static char *barnames[12] = {
-		"Sync Post-NormReduct",
-		"Sync Post-RMSNorm   ",
-		"Sync Post-QKV Proj  ",
-		"Sync Post-RoPE/Norm ",
-		"Sync Post-AttnCore  ",
-		"Sync Post-MoE Router",
-		"Sync Post-SwiGLU    ",
-		"Sync Post-FFN       ",
-		"Sync Post-Wcls Logit",
-		"Sync Post-GDN Proj  ",
-		"Sync Post-GDN Conv  ",
-		"Sync Post-GDN Rec   "
-	};
 	double perthread = (double)(cs->totcycles / nactive);
 	int b, i;
 
@@ -497,7 +491,7 @@ fmtbarriers(char *p, char *e, CycleSummary *cs, int nactive, int nbars, int hasg
 		bmaxms = genms * ((double)cs->barmax[b] / perthread);
 		bskew  = (bms > 0.0) ? (100.0 * (bmaxms - bminms) / bms) : 0.0;
 		p = seprint(p, e, "  %s : %8.2f ms | %5.2f%% Wall | min %6.2f ms | max %6.2f ms | skew %5.1f%%\n",
-			barnames[b], bms, 100.0 * (double)cs->barsum[b] / (double)cs->totcycles,
+			bartab[b].name, bms, 100.0 * (double)cs->barsum[b] / (double)cs->totcycles,
 			bminms, bmaxms, bskew);
 	}
 	if(cs->totsyncgpu > 0 && nactive > 1){
@@ -518,38 +512,45 @@ fmtbarriers(char *p, char *e, CycleSummary *cs, int nactive, int nbars, int hasg
 }
 
 static char*
+fmtskewrow(char *p, char *e, char *label, uvlong tot, uvlong minc, uvlong maxc,
+	uvlong totcycles, double perthread, double genms)
+{
+	double avgms = genms * ((double)tot / (double)totcycles);
+	double minms = genms * ((double)minc / perthread);
+	double maxms = genms * ((double)maxc / perthread);
+	double delta = maxms - minms;
+	double skew = (avgms > 0.0) ? (100.0 * delta / avgms) : 0.0;
+
+	return seprint(p, e, "  %-16s : min %6.2f ms | max %6.2f ms | delta %6.2f ms (%5.1f%% skew)\n",
+		label, minms, maxms, delta, skew);
+}
+
+static char*
+fmtperthread(char *p, char *e, char *hdr, int nactive, double genms, double perthread, uvlong (*fn)(ThreadMetric*))
+{
+	int i;
+
+	p = seprint(p, e, "  %s\n   ", hdr);
+	for(i = 0; i < nactive; i++){
+		p = seprint(p, e, " T%02d:%6.1f", i, genms * ((double)fn(&pool.metrics[i]) / perthread));
+		if((i % 8) == 7)
+			p = seprint(p, e, "\n   ");
+	}
+	return seprint(p, e, "\n");
+}
+
+static char*
 fmtskew(char *p, char *e, CycleSummary *cs, int nactive, double genms)
 {
 	double perthread = (double)(cs->totcycles / nactive);
-	double avgmatmulms = genms * ((double)cs->totcpumatmul / (double)cs->totcycles);
-	double syncms = genms * ((double)cs->totsync / (double)cs->totcycles);
-	double minmatmulms = genms * ((double)cs->minmatmul / perthread);
-	double maxmatmulms = genms * ((double)cs->maxmatmul / perthread);
-	double deltamatmulms = maxmatmulms - minmatmulms;
-	double skewmatmul = (avgmatmulms > 0.0) ? (100.0 * deltamatmulms / avgmatmulms) : 0.0;
-	double minsyncms = genms * ((double)cs->minsync / perthread);
-	double maxsyncms = genms * ((double)cs->maxsync / perthread);
-	double deltasyncms = maxsyncms - minsyncms;
-	double skewsync = (syncms > 0.0) ? (100.0 * deltasyncms / syncms) : 0.0;
-	int i;
 
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
 	p = seprint(p, e, "THREAD EXECUTION SKEW ANALYSIS (%d threads):\n", nactive);
-	p = seprint(p, e, "  MatMul Work Skew : min %6.2f ms | max %6.2f ms | delta %6.2f ms (%5.1f%% skew)\n",
-		minmatmulms, maxmatmulms, deltamatmulms, skewmatmul);
-	p = seprint(p, e, "  Sync Wait Skew   : min %6.2f ms | max %6.2f ms | delta %6.2f ms (%5.1f%% skew)\n",
-		minsyncms, maxsyncms, deltasyncms, skewsync);
-	p = seprint(p, e, "  Per-Thread MatMul Work (ms):\n   ");
-	for(i = 0; i < nactive; i++){
-		p = seprint(p, e, " T%02d:%6.1f", i, genms * ((double)threadmatmulcycles(&pool.metrics[i]) / perthread));
-		if((i % 8) == 7) p = seprint(p, e, "\n   ");
-	}
-	p = seprint(p, e, "\n  Per-Thread Sync Wait (ms):\n   ");
-	for(i = 0; i < nactive; i++){
-		p = seprint(p, e, " T%02d:%6.1f", i, genms * ((double)threadsynccycles(&pool.metrics[i]) / perthread));
-		if((i % 8) == 7) p = seprint(p, e, "\n   ");
-	}
-	return seprint(p, e, "\n=========================================================================\n");
+	p = fmtskewrow(p, e, "MatMul Work Skew", cs->totcpumatmul, cs->minmatmul, cs->maxmatmul, cs->totcycles, perthread, genms);
+	p = fmtskewrow(p, e, "Sync Wait Skew", cs->totsync, cs->minsync, cs->maxsync, cs->totcycles, perthread, genms);
+	p = fmtperthread(p, e, "Per-Thread MatMul Work (ms):", nactive, genms, perthread, threadmatmulcycles);
+	p = fmtperthread(p, e, "Per-Thread Sync Wait (ms):", nactive, genms, perthread, threadsynccycles);
+	return seprint(p, e, "=========================================================================\n");
 }
 
 static char*
@@ -573,39 +574,60 @@ fmtmtp(char *p, char *e, AISession *session)
 	return seprint(p, e, "]\n");
 }
 
+typedef struct MetricTotals MetricTotals;
+struct MetricTotals {
+	double prefillsec, prefilltps, gensec, genms, mspertok, tps;
+	double statebytes, bwoverall;
+	vlong matmulbytes, totalbytes, routerbytes, gpustatebytes;
+};
+
+static void
+metricstotals(MetricTotals *mt, AI *model, vlong nprefill, vlong ngen,
+	vlong starttime, vlong prefilltime, vlong endtime)
+{
+	vlong otherbytes;
+
+	memset(mt, 0, sizeof(*mt));
+	mt->prefillsec = (double)(prefilltime - starttime) / 1e9;
+	mt->prefilltps = (mt->prefillsec > 0.0 && nprefill > 0) ? ((double)nprefill / mt->prefillsec) : 0.0;
+	mt->gensec = (double)(endtime - prefilltime) / 1e9;
+	mt->genms = mt->gensec * 1000.0;
+	mt->mspertok = (ngen > 0) ? (mt->genms / (double)ngen) : 0.0;
+	mt->tps = (mt->gensec > 0.0 && ngen > 0) ? ((double)ngen / mt->gensec) : 0.0;
+	if(ngen <= 0)
+		return;
+	metricsweightbytes(model, ngen, &mt->matmulbytes, &otherbytes, &mt->routerbytes);
+	mt->totalbytes = mt->matmulbytes + otherbytes;
+	mt->gpustatebytes = pool.wall.bytesgpukv + pool.wall.bytesgpugdnstate;
+	mt->statebytes = (double)(pool.wall.bytes_attn + pool.wall.bytes_gdn_conv_state +
+		pool.wall.bytes_gdn_rec_state + mt->gpustatebytes);
+	mt->bwoverall = (mt->gensec > 0.0) ? ((((double)mt->totalbytes + mt->statebytes) / 1e9) / mt->gensec) : 0.0;
+}
+
 int
 metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit)
 {
 	CycleSummary cs;
-	double prefillsec, prefilltps, gensec, genms, mspertok, tps;
-	double gpuwallms, cpuwallms, phasewallms, embedms, statebytes, bwoverall;
-	vlong matmulbytes, otherbytes, totalbytes, routerbytes;
-	vlong cpuweightbytes, gpuvrambytes, gpustatebytes, gpusharedbytes;
+	MetricTotals mt;
+	double gpuwallms, cpuwallms, phasewallms, embedms;
+	vlong cpuweightbytes, gpuvrambytes, gpusharedbytes;
 	int nbars, nactive, hasgpu;
 	char *p, *e;
 
 	assert(buf != nil && cap > 0 && model != nil && session != nil);
 	p = buf;
 	e = buf + cap;
-
-	prefillsec = (double)(prefilltime - starttime) / 1e9;
-	prefilltps = (prefillsec > 0.0 && nprefill > 0) ? ((double)nprefill / prefillsec) : 0.0;
-	gensec = (double)(endtime - prefilltime) / 1e9;
-	genms = gensec * 1000.0;
-	mspertok = (ngen > 0) ? (genms / (double)ngen) : 0.0;
-	tps = (gensec > 0.0 && ngen > 0) ? ((double)ngen / gensec) : 0.0;
+	metricstotals(&mt, model, nprefill, ngen, starttime, prefilltime, endtime);
 
 	if(ngen <= 0){
 		p = seprint(p, e, "Prefill Wall Time             : %10.3f s (%lld tokens, %.2f tok/s%s)\n",
-			prefillsec, nprefill, prefilltps, cachehit ? ", cache hit" : "");
+			mt.prefillsec, nprefill, mt.prefilltps, cachehit ? ", cache hit" : "");
 		p = seprint(p, e, "Generation Throughput         : %10.2f tok/s (0 tokens)\n", 0.0);
 		return (int)(p - buf);
 	}
 
 	nbars = (model->linear_conv_dim > 0) ? 12 : 9;
 	nactive = pool.nactive > 0 ? pool.nactive : 1;
-	metricsweightbytes(model, ngen, &matmulbytes, &otherbytes, &routerbytes);
-	totalbytes = matmulbytes + otherbytes;
 	metricscollect(&cs, nactive, nbars);
 
 	embedms = (double)pool.wall.embed / 1e6;
@@ -617,41 +639,37 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 	hasgpu = (gpuwallms > 0.0);
 	phasewallms = cpuwallms + gpuwallms;
 
-	gpustatebytes = pool.wall.bytesgpukv + pool.wall.bytesgpugdnstate;
-	statebytes = (double)(pool.wall.bytes_attn + pool.wall.bytes_gdn_conv_state +
-		pool.wall.bytes_gdn_rec_state + gpustatebytes);
-	bwoverall = (gensec > 0.0) ? ((((double)totalbytes + statebytes) / 1e9) / gensec) : 0.0;
 	gpusharedbytes = pool.wall.bytesgpushared;
 	gpuvrambytes = pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc;
-	cpuweightbytes = totalbytes - gpuvrambytes - gpusharedbytes;
+	cpuweightbytes = mt.totalbytes - gpuvrambytes - gpusharedbytes;
 	if(cpuweightbytes < 0)
 		cpuweightbytes = 0;
 
 	p = seprint(p, e, "\n================ WALL-CLOCK TIMING & BANDWIDTH BREAKDOWN ================\n");
 	p = seprint(p, e, "Prefill Wall Time             : %10.3f s (%lld tokens, %.2f tok/s%s)\n",
-		prefillsec, nprefill, prefilltps, cachehit ? ", cache hit" : "");
-	p = seprint(p, e, "Total Generation Wall Time    : %10.2f ms (%.2f ms/token)\n", genms, mspertok);
-	p = seprint(p, e, "Generation Throughput         : %10.2f tok/s (%lld tokens)\n", tps, ngen);
+		mt.prefillsec, nprefill, mt.prefilltps, cachehit ? ", cache hit" : "");
+	p = seprint(p, e, "Total Generation Wall Time    : %10.2f ms (%.2f ms/token)\n", mt.genms, mt.mspertok);
+	p = seprint(p, e, "Generation Throughput         : %10.2f tok/s (%lld tokens)\n", mt.tps, ngen);
 	p = seprint(p, e, "Effective Memory Bandwidth    : %10.2f GB/s (Weights: %.2f GB, KV/State: %.2f MB)\n",
-		bwoverall, (double)totalbytes / 1e9, statebytes / 1e6);
+		mt.bwoverall, (double)mt.totalbytes / 1e9, mt.statebytes / 1e6);
 	if(hasgpu){
 		p = seprint(p, e, "  CPU Phases (Host RAM)       : %10.2f GB/s (Weights: %.2f GB in %.2f ms)\n",
 			phasebw(cpuweightbytes, cpuwallms), (double)cpuweightbytes / 1e9, cpuwallms);
 		p = seprint(p, e, "  GPU Phases (VRAM)           : %10.2f GB/s (Weights: %.2f GB, KV/State: %.2f MB in %.2f ms; +%.2f GB Shared overlapped)\n",
-			phasebw(gpuvrambytes + gpustatebytes, gpuwallms),
-			(double)gpuvrambytes / 1e9, (double)gpustatebytes / 1e6, gpuwallms,
+			phasebw(gpuvrambytes + mt.gpustatebytes, gpuwallms),
+			(double)gpuvrambytes / 1e9, (double)mt.gpustatebytes / 1e6, gpuwallms,
 			(double)gpusharedbytes / 1e9);
 	}
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
 	p = seprint(p, e, "Phase (Thread-0 Wall)    Total (ms)   ms/token     %% Wall     BW (GB/s)\n");
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
-	p = fmtphaserow(p, e, "Embed", embedms, ngen, genms, phasebw(pool.wall.bytes_embed, embedms), 1);
+	p = fmtphaserow(p, e, "Embed", embedms, ngen, mt.genms, phasebw(pool.wall.bytes_embed, embedms), 1);
 	if(!hasgpu)
-		p = fmtcpuphases(p, e, model, &cs, ngen, genms, matmulbytes, routerbytes, phasewallms, bwoverall);
+		p = fmtcpuphases(p, e, model, &cs, ngen, mt.genms, mt.matmulbytes, mt.routerbytes, phasewallms, mt.bwoverall);
 	else
-		p = fmtgpuphases(p, e, ngen, genms, routerbytes, gpuwallms, cpuwallms, phasewallms, gpuvrambytes, gpustatebytes, cpuweightbytes, bwoverall);
-	p = fmtbarriers(p, e, &cs, nactive, nbars, hasgpu, genms);
-	p = fmtskew(p, e, &cs, nactive, genms);
+		p = fmtgpuphases(p, e, ngen, mt.genms, mt.routerbytes, gpuwallms, cpuwallms, phasewallms, gpuvrambytes, mt.gpustatebytes, cpuweightbytes, mt.bwoverall);
+	p = fmtbarriers(p, e, &cs, nactive, nbars, hasgpu, mt.genms);
+	p = fmtskew(p, e, &cs, nactive, mt.genms);
 	p = fmtmtp(p, e, session);
 	return (int)(p - buf);
 }
@@ -659,37 +677,20 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 int
 metricsformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit)
 {
-	vlong matmulweightbytes, otherweightbytes, totalweightbytes, routerbytes;
-	double prefillsec, prefilltps, gensec, genms, tps, statebytes, bwoverall, mtppct;
-	char *p, *e;
+	MetricTotals mt;
+	double mtppct;
+	char *p;
 
 	assert(buf != nil && cap > 0 && model != nil && session != nil);
-	p = buf;
-	e = buf + cap;
-
-	prefillsec = (double)(prefilltime - starttime) / 1e9;
-	prefilltps = (prefillsec > 0.0 && nprefill > 0) ? ((double)nprefill / prefillsec) : 0.0;
-	gensec = (double)(endtime - prefilltime) / 1e9;
-	genms = gensec * 1000.0;
-	tps = (gensec > 0.0 && ngen > 0) ? ((double)ngen / gensec) : 0.0;
-
-	if(ngen > 0){
-		metricsweightbytes(model, ngen, &matmulweightbytes, &otherweightbytes, &routerbytes);
-		totalweightbytes = matmulweightbytes + otherweightbytes;
-		statebytes = (double)(pool.wall.bytes_attn + pool.wall.bytes_gdn_conv_state + pool.wall.bytes_gdn_rec_state +
-			pool.wall.bytesgpukv + pool.wall.bytesgpugdnstate);
-		bwoverall = (gensec > 0.0) ? ((((double)totalweightbytes + statebytes) / 1e9) / gensec) : 0.0;
-	} else {
-		bwoverall = 0.0;
-	}
+	metricstotals(&mt, model, nprefill, ngen, starttime, prefilltime, endtime);
 	mtppct = (session->mtp_drafted > 0) ? (100.0 * (double)session->mtp_accepted / (double)session->mtp_drafted) : 0.0;
 
-	p = seprint(p, e,
+	p = seprint(buf, buf + cap,
 		"ts=%lld.%03lld sid=%d turn=%d pos=%ud cache=%d prefill_tok=%lld prefill_s=%.3f prefill_tps=%.2f gen_tok=%lld gen_ms=%.2f gen_tps=%.2f bw_gbs=%.2f mtp_k=%d mtp_acc=%lld/%lld mtp_pct=%.1f\n",
 		tsns / 1000000000LL, (tsns % 1000000000LL) / 1000000LL,
 		sid, turn, session->pos, cachehit ? 1 : 0,
-		nprefill, prefillsec, prefilltps,
-		ngen, genms, tps, bwoverall,
+		nprefill, mt.prefillsec, mt.prefilltps,
+		ngen, mt.genms, mt.tps, mt.bwoverall,
 		session->mtp_k, session->mtp_accepted, session->mtp_drafted, mtppct);
 	return (int)(p - buf);
 }

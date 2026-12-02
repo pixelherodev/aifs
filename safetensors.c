@@ -9,7 +9,7 @@
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|compact|f32|<kind>] [-M q8|q6|q4|q3] [-t threads] <model source> <name>\n");
+	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|compact|f32|<kind>] [-M q8|q4|q3] [-t threads] <model source> <name>\n");
 	threadexitsall("usage");
 }
 
@@ -25,7 +25,6 @@ enum {
 
 enum {
 	MTPQ8 = 0,
-	MTPQ6,
 	MTPQ4,
 	MTPQ3,
 };
@@ -975,21 +974,28 @@ headeremit(void)
 }
 
 static void
-vocabemit(void)
+emitwriteu32s(u32int *vals, u32int n, char *what)
 {
 	uchar *buf, *p;
-	u32int i, sz = ai.nvocab * 4;
+	u32int i;
+	vlong sz = (vlong)n * 4;
 
+	buf = malloc(sz);
+	expect(buf != nil, "oom in %s", what);
+	p = buf;
+	for(i = 0; i < n; i++)
+		putu32s(&p, 1, vals[i]);
+	expect(write(outfd, buf, sz) == sz, "%s write failed: %r", what);
+	free(buf);
+}
+
+static void
+vocabemit(void)
+{
 	print("emitting vocabulary rules...\n");
 	if(tokenizer.nstrpool > 0)
 		expect(write(outfd, tokenizer.strpool, tokenizer.nstrpool) == (vlong)tokenizer.nstrpool, "vocabemit strpool write failed: %r");
-
-	buf = malloc(sz);
-	p = buf;
-	for(i = 0; i < ai.nvocab; i++)
-		putu32s(&p, 1, tokenizer.tokoff[i]);
-
-	expect(write(outfd, buf, sz) == (vlong)sz, "vocabemit tokoff write failed: %r");
+	emitwriteu32s(tokenizer.tokoff, ai.nvocab, "vocabemit tokoff");
 }
 
 static void
@@ -1018,6 +1024,7 @@ bytetableemit(void)
 static void
 mergesemit(void)
 {
+	static uchar zero64[64];
 	u32int *csroff, i, total = 0, target;
 	uchar *buf, *p;
 	MergeNode *m;
@@ -1034,12 +1041,8 @@ mergesemit(void)
 	csroff[ai.nvocab] = total;
 	expect(total == ai.nmerges, "merge count mismatch");
 
-	buf = malloc((ai.nvocab + 1) * 4);
-	p = buf;
-	for(i = 0; i <= ai.nvocab; i++)
-		putu32s(&p, 1, csroff[i]);
-
-	expect(write(outfd, buf, (ai.nvocab + 1) * 4) == (vlong)((ai.nvocab + 1) * 4), "csroff write failed: %r");
+	emitwriteu32s(csroff, ai.nvocab + 1, "csroff");
+	free(csroff);
 
 	if(total > 0){
 		buf = malloc(total * 12);
@@ -1053,14 +1056,13 @@ mergesemit(void)
 			}
 		}
 		expect(write(outfd, buf, total * 12) == (vlong)(total * 12), "merges write failed: %r");
+		free(buf);
 	}
 
 	pos = 4096 + tokenizer.nstrpool + (vlong)ai.nvocab * 4 + 1024 + (vlong)(ai.nvocab + 1) * 4 + (vlong)ai.nmerges * 12;
 	pad = ((pos + 63) & ~63) - pos;
-	if(pad > 0){
-		buf = calloc(1, pad);
-		expect(write(outfd, buf, pad) == pad, "merge padding write failed: %r");
-	}
+	if(pad > 0)
+		expect(write(outfd, zero64, pad) == pad, "merge padding write failed: %r");
 	print("merge rules emitted.\n");
 }
 
@@ -1125,11 +1127,27 @@ v3fallback(int target, int rows, int cols)
 }
 
 static int
+hasany(char *s, char **pats, int n)
+{
+	int i;
+
+	for(i = 0; i < n; i++)
+		if(strstr(s, pats[i]) != nil)
+			return 1;
+	return 0;
+}
+
+static int
+ismtplayer(char *name)
+{
+	return strncmp(name, "mtp.layers.", 11) == 0 || strstr(name, ".mtp.layers.") != nil;
+}
+
+static int
 isspinetensor(char *name)
 {
-	return strstr(name, "self_attn.") != nil ||
-		strstr(name, "linear_attn.") != nil ||
-		strstr(name, "shared_expert.") != nil;
+	static char *pats[] = { "self_attn.", "linear_attn.", "shared_expert." };
+	return hasany(name, pats, nelem(pats));
 }
 
 static int
@@ -1147,23 +1165,18 @@ iscompactband(char *name, int layer)
 static int
 tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 {
+	static char *f32pats[] = {
+		"norm", "bias", "A_log", "dt_bias", "conv1d",
+		"shared_expert_gate", "in_proj_a", "in_proj_b", "mtp.fc.",
+	};
 	int rows, cols, target;
 	int isfirst, issecond, islast;
 
-	if(quantmode == QMODEF32)
-		return F32;
-	if(st->ndim < 2)
+	if(quantmode == QMODEF32 || st->ndim < 2 || hasany(name, f32pats, nelem(f32pats)))
 		return F32;
 
 	rows = (int)st->shape[0];
 	cols = (int)st->shape[st->ndim - 1];
-
-	if(strstr(name, "norm") != nil || strstr(name, "bias") != nil)
-		return F32;
-	if(strstr(name, "A_log") != nil || strstr(name, "dt_bias") != nil || strstr(name, "conv1d") != nil || strstr(name, "shared_expert_gate") != nil)
-		return F32;
-	if(strstr(name, "in_proj_a") != nil || strstr(name, "in_proj_b") != nil || strstr(name, "mtp.fc.") != nil)
-		return F32;
 
 	if(strstr(name, "embed_tokens") != nil || strstr(name, "mlp.gate.") != nil)
 		return (quantmode != QMODEFIXED) ? BF16 : F32;
@@ -1174,12 +1187,8 @@ tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 		return v3fallback(quantkind, rows, cols);
 	}
 
-	if(strncmp(name, "mtp.layers.", 11) == 0 || strstr(name, ".mtp.layers.") != nil){
-		if(quantmode == QMODELOSSLESS && !mtpexplicit)
-			target = Q8_K64;
-		else if(isspinetensor(name))
-			target = Q8_K64;
-		else if(mtpexplicit && mtpmode == MTPQ8)
+	if(ismtplayer(name)){
+		if((quantmode == QMODELOSSLESS && !mtpexplicit) || isspinetensor(name) || (mtpexplicit && mtpmode == MTPQ8))
 			target = Q8_K64;
 		else if(mtpexplicit && mtpmode == MTPQ3)
 			target = Z7_K128;
@@ -1188,27 +1197,21 @@ tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 		return v3fallback(target, rows, cols);
 	}
 
-	if(strstr(name, "lm_head.") != nil){
-		if(quantmode == QMODELOSSLESS || quantmode == QMODEBALANCED)
-			target = Q8_K64;
-		else
-			target = Q4_K128;
-		return v3fallback(target, rows, cols);
-	}
+	if(strstr(name, "lm_head.") != nil)
+		return v3fallback((quantmode == QMODELOSSLESS || quantmode == QMODEBALANCED) ? Q8_K64 : Q4_K128, rows, cols);
 
 	isfirst = (layer == 0);
 	issecond = (layer == 1);
 	islast = (ai.nlayers > 0 && layer == (int)ai.nlayers - 1);
 
-	if(quantmode == QMODELOSSLESS || isfirst || isspinetensor(name)){
+	if(quantmode == QMODELOSSLESS || isfirst || isspinetensor(name))
 		target = Q8_K64;
-	} else if(quantmode == QMODEBALANCED || issecond || islast){
+	else if(quantmode == QMODEBALANCED || issecond || islast)
 		target = Q4_K128;
-	} else if(quantmode == QMODECOMPACT && iscompactband(name, layer) && rhtk <= 4.5f){
+	else if(quantmode == QMODECOMPACT && iscompactband(name, layer) && rhtk <= 4.5f)
 		target = D2_5H_K64;
-	} else {
+	else
 		target = Z7_K128;
-	}
 
 	return v3fallback(target, rows, cols);
 }
@@ -1216,13 +1219,9 @@ tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 static int
 needsrhtk(char *name, int layer)
 {
-	if(quantmode != QMODECOMPACT)
-		return 0;
-	if(strncmp(name, "mtp.layers.", 11) == 0 || strstr(name, ".mtp.layers.") != nil)
-		return 0;
-	if(isspinetensor(name))
-		return 0;
-	if(strstr(name, "lm_head.") != nil || strstr(name, "embed_tokens") != nil || strstr(name, "mlp.gate.") != nil)
+	static char *skippats[] = { "lm_head.", "embed_tokens", "mlp.gate." };
+
+	if(quantmode != QMODECOMPACT || ismtplayer(name) || isspinetensor(name) || hasany(name, skippats, nelem(skippats)))
 		return 0;
 	return iscompactband(name, layer);
 }
@@ -1597,8 +1596,9 @@ quantstatsprint(void)
 }
 
 static void
-emitwriter(OutBuf *ob)
+emitwriter(void)
 {
+	OutBuf *ob = &outb;
 	int w;
 	Tensor wres;
 
@@ -1653,36 +1653,12 @@ emitwriter(OutBuf *ob)
 }
 
 static void
-p9procdone(void)
+p9runproc(void *arg)
 {
+	((void(*)(void))arg)();
 	lock(&epool.lk);
 	epool.nrunning--;
 	unlock(&epool.lk);
-}
-
-static void
-p9writerproc(void *arg)
-{
-	emitwriter((OutBuf*)arg);
-	p9procdone();
-	threadexits(nil);
-}
-
-static void
-p9readerproc(void *arg)
-{
-	USED(arg);
-	emitreader();
-	p9procdone();
-	threadexits(nil);
-}
-
-static void
-p9workerproc(void *arg)
-{
-	USED(arg);
-	emitworker();
-	p9procdone();
 	threadexits(nil);
 }
 
@@ -1698,11 +1674,11 @@ emitall(void)
 		nr = 1;
 
 	epool.nrunning = 1 + nr + (nworkers - 1);
-	proccreate(p9writerproc, &outb, 65536);
+	proccreate(p9runproc, emitwriter, 65536);
 	for(i = 0; i < nr; i++)
-		proccreate(p9readerproc, nil, 65536);
+		proccreate(p9runproc, emitreader, 65536);
 	for(i = 1; i < nworkers; i++)
-		proccreate(p9workerproc, nil, 256*1024);
+		proccreate(p9runproc, emitworker, 256*1024);
 	emitworker();
 	for(;;){
 		int rem;
@@ -1738,16 +1714,44 @@ planbyname(int emit, int layer, char *fmt, ...)
 }
 
 static void
+planlist(int emit, int jlayer, char *base, u32int layer, char *sub, char **names, int n)
+{
+	int k;
+
+	for(k = 0; k < n; k++)
+		planbyname(emit, jlayer, "%s.layers.%ud.%s.%s", base, layer, sub, names[k]);
+}
+
+static void
+checkshape3(STTensor *t, char *what, u32int d0, u32int d1, u32int d2)
+{
+	if(t->ndim != 3 || t->shape[0] != d0 || t->shape[1] != d1 || t->shape[2] != d2)
+		sysfatal("unexpected %s shape: ndim=%d [%ud, %ud, %ud] expected [%ud, %ud, %ud]",
+			what, t->ndim, t->shape[0], t->shape[1], t->shape[2], d0, d1, d2);
+}
+
+static STTensor*
+stslice2d(STTensor *src, u32int rows, u32int cols, uvlong offstart, uvlong bytes)
+{
+	STTensor *t = mallocz(sizeof(STTensor), 1);
+
+	expect(t != nil, "oom allocating STTensor slice");
+	*t = *src;
+	t->ndim = 2;
+	t->shape[0] = rows;
+	t->shape[1] = cols;
+	t->offstart = offstart;
+	t->offend = offstart + bytes;
+	return t;
+}
+
+static void
 layerplan(u32int layer, int ismtp, int emit)
 {
-	int k, hasbias, hasqknorm, jlayer;
-	char *base;
+	int hasbias = (ai.arch == AQWEN2), hasqknorm = !hasbias;
+	int jlayer = ismtp ? -1 : (int)layer;
+	char *base = ismtp ? "mtp" : prefix;
 	STTensor *tqkv, *tconv, *stgu, *stdn;
-
-	base = ismtp ? "mtp" : prefix;
-	jlayer = ismtp ? -1 : (int)layer;
-	hasbias = (ai.arch == AQWEN2);
-	hasqknorm = (ai.arch != AQWEN2);
 
 	planbyname(emit, jlayer, "%s.layers.%ud.input_layernorm.weight", base, layer);
 
@@ -1767,8 +1771,7 @@ layerplan(u32int layer, int ismtp, int emit)
 				ai.linear_d_v      = checktensor("%s.layers.%ud.linear_attn.norm.weight", base, layer)->shape[0];
 			}
 		}
-		for(k = 0; k < nelem(linattn); k++)
-			planbyname(emit, jlayer, "%s.layers.%ud.linear_attn.%s", base, layer, linattn[k]);
+		planlist(emit, jlayer, base, layer, "linear_attn", linattn, nelem(linattn));
 	} else {
 		if(!emit && !ismtp){
 			if(haslayertypes)
@@ -1776,16 +1779,13 @@ layerplan(u32int layer, int ismtp, int emit)
 			else
 				ai.layer_types[layer] = LAYER_FULL_ATTN;
 		}
-		for(k = 0; k < nelem(fullattn); k++)
-			planbyname(emit, jlayer, "%s.layers.%ud.self_attn.%s", base, layer, fullattn[k]);
+		planlist(emit, jlayer, base, layer, "self_attn", fullattn, nelem(fullattn));
 		if(hasqknorm){
 			planbyname(emit, jlayer, "%s.layers.%ud.self_attn.q_norm.weight", base, layer);
 			planbyname(emit, jlayer, "%s.layers.%ud.self_attn.k_norm.weight", base, layer);
 		}
-		if(hasbias){
-			for(k = 0; k < nelem(biasattn); k++)
-				planbyname(emit, jlayer, "%s.layers.%ud.self_attn.%s", base, layer, biasattn[k]);
-		}
+		if(hasbias)
+			planlist(emit, jlayer, base, layer, "self_attn", biasattn, nelem(biasattn));
 	}
 
 	planbyname(emit, jlayer, "%s.layers.%ud.post_attention_layernorm.weight", base, layer);
@@ -1799,60 +1799,35 @@ layerplan(u32int layer, int ismtp, int emit)
 		stgu = sttensorfindfmt("%s.layers.%ud.mlp.experts.gate_up_proj", base, layer);
 		if(stgu != nil){
 			stdn = checktensor("%s.layers.%ud.mlp.experts.down_proj", base, layer);
-			if(stgu->ndim != 3 || stgu->shape[0] != ai.nexperts || stgu->shape[1] != 2 * ai.moe_dff || stgu->shape[2] != ai.dmodel)
-				sysfatal("unexpected gate_up_proj shape: ndim=%d [%ud, %ud, %ud] expected [%ud, %ud, %ud]",
-					stgu->ndim, stgu->shape[0], stgu->shape[1], stgu->shape[2], ai.nexperts, 2 * ai.moe_dff, ai.dmodel);
-			if(stdn->ndim != 3 || stdn->shape[0] != ai.nexperts || stdn->shape[1] != ai.dmodel || stdn->shape[2] != ai.moe_dff)
-				sysfatal("unexpected down_proj shape: ndim=%d [%ud, %ud, %ud] expected [%ud, %ud, %ud]",
-					stdn->ndim, stdn->shape[0], stdn->shape[1], stdn->shape[2], ai.nexperts, ai.dmodel, ai.moe_dff);
+			checkshape3(stgu, "gate_up_proj", ai.nexperts, 2 * ai.moe_dff, ai.dmodel);
+			checkshape3(stdn, "down_proj", ai.nexperts, ai.dmodel, ai.moe_dff);
 			if(emit){
-				uvlong esz = (stgu->dtype == F32) ? 4 : 2;
-				uvlong guhalf = (uvlong)ai.moe_dff * ai.dmodel * esz;
+				uvlong guhalf = (uvlong)ai.moe_dff * ai.dmodel * ((stgu->dtype == F32) ? 4 : 2);
 				uvlong dnslice = (uvlong)ai.dmodel * ai.moe_dff * ((stdn->dtype == F32) ? 4 : 2);
 				int qgu = tensorquantrule(stgu->name, stgu, jlayer, 3.0f);
 				int qdn = tensorquantrule(stdn->name, stdn, jlayer, 3.0f);
 				for(e = 0; e < ai.nexperts; e++){
-					STTensor *ge = mallocz(sizeof(STTensor), 1);
-					STTensor *ue = mallocz(sizeof(STTensor), 1);
-					STTensor *de = mallocz(sizeof(STTensor), 1);
-					*ge = *stgu;
-					ge->ndim = 2;
-					ge->shape[0] = ai.moe_dff;
-					ge->shape[1] = ai.dmodel;
-					ge->offstart = stgu->offstart + (uvlong)e * 2 * guhalf;
-					ge->offend = ge->offstart + guhalf;
-					*ue = *ge;
-					ue->offstart = ge->offend;
-					ue->offend = ue->offstart + guhalf;
-					*de = *stdn;
-					de->ndim = 2;
-					de->shape[0] = ai.dmodel;
-					de->shape[1] = ai.moe_dff;
-					de->offstart = stdn->offstart + (uvlong)e * dnslice;
-					de->offend = de->offstart + dnslice;
-					jobpush(qgu, jlayer, ge);
-					jobpush(qgu, jlayer, ue);
-					jobpush(qdn, jlayer, de);
+					uvlong goff = stgu->offstart + (uvlong)e * 2 * guhalf;
+					jobpush(qgu, jlayer, stslice2d(stgu, ai.moe_dff, ai.dmodel, goff, guhalf));
+					jobpush(qgu, jlayer, stslice2d(stgu, ai.moe_dff, ai.dmodel, goff + guhalf, guhalf));
+					jobpush(qdn, jlayer, stslice2d(stdn, ai.dmodel, ai.moe_dff, stdn->offstart + (uvlong)e * dnslice, dnslice));
 				}
 			}
 		} else {
 			for(e = 0; e < ai.nexperts; e++){
-				planbyname(emit, jlayer, "%s.layers.%ud.mlp.experts.%ud.gate_proj.weight", base, layer, e);
-				planbyname(emit, jlayer, "%s.layers.%ud.mlp.experts.%ud.up_proj.weight", base, layer, e);
-				planbyname(emit, jlayer, "%s.layers.%ud.mlp.experts.%ud.down_proj.weight", base, layer, e);
+				char sub[64];
+				snprint(sub, sizeof sub, "mlp.experts.%ud", e);
+				planlist(emit, jlayer, base, layer, sub, mlpnames, nelem(mlpnames));
 			}
 		}
 		if(ai.shared_dff > 0){
 			planbyname(emit, jlayer, "%s.layers.%ud.mlp.shared_expert_gate.weight", base, layer);
-			planbyname(emit, jlayer, "%s.layers.%ud.mlp.shared_expert.gate_proj.weight", base, layer);
-			planbyname(emit, jlayer, "%s.layers.%ud.mlp.shared_expert.up_proj.weight", base, layer);
-			planbyname(emit, jlayer, "%s.layers.%ud.mlp.shared_expert.down_proj.weight", base, layer);
+			planlist(emit, jlayer, base, layer, "mlp.shared_expert", mlpnames, nelem(mlpnames));
 		}
 	} else {
 		if(!emit && !ismtp)
 			ai.layer_moe[layer] = 0;
-		for(k = 0; k < nelem(mlpnames); k++)
-			planbyname(emit, jlayer, "%s.layers.%ud.mlp.%s", base, layer, mlpnames[k]);
+		planlist(emit, jlayer, base, layer, "mlp", mlpnames, nelem(mlpnames));
 	}
 }
 

@@ -146,38 +146,28 @@ prefixcacheclear(PrefixCache *pc)
 }
 
 static int
+allocbuf(void **dst, vlong sz)
+{
+	if(sz <= 0)
+		return 0;
+	*dst = malloc((ulong)sz);
+	return (*dst != nil) ? 0 : -1;
+}
+
+static int
 prefixcachealloc(PrefixCache *pc, vlong kvbytes, vlong mtpkvbytes, AISessionSnapshot *tmpl)
 {
 	pc->kvbytes = kvbytes;
-	if(kvbytes > 0){
-		pc->kv = malloc((ulong)kvbytes);
-		if(pc->kv == nil)
-			return -1;
-	}
 	pc->mtpkvbytes = mtpkvbytes;
-	if(mtpkvbytes > 0){
-		pc->mtpkv = malloc((ulong)mtpkvbytes);
-		if(pc->mtpkv == nil)
-			return -1;
-	}
 	pc->snap.convsize = tmpl->convsize;
-	if(tmpl->convsize > 0){
-		pc->snap.gdnconv = malloc((ulong)tmpl->convsize);
-		if(pc->snap.gdnconv == nil)
-			return -1;
-	}
 	pc->snap.statesize = tmpl->statesize;
-	if(tmpl->statesize > 0){
-		pc->snap.gdnstate = malloc((ulong)tmpl->statesize);
-		if(pc->snap.gdnstate == nil)
-			return -1;
-	}
 	pc->snap.mtp_hsize = tmpl->mtp_hsize;
-	if(tmpl->mtp_hsize > 0){
-		pc->snap.mtp_h = malloc((ulong)tmpl->mtp_hsize);
-		if(pc->snap.mtp_h == nil)
-			return -1;
-	}
+	if(allocbuf((void**)&pc->kv, kvbytes) < 0
+	|| allocbuf((void**)&pc->mtpkv, mtpkvbytes) < 0
+	|| allocbuf((void**)&pc->snap.gdnconv, tmpl->convsize) < 0
+	|| allocbuf((void**)&pc->snap.gdnstate, tmpl->statesize) < 0
+	|| allocbuf((void**)&pc->snap.mtp_h, tmpl->mtp_hsize) < 0)
+		return -1;
 	return 0;
 }
 
@@ -227,6 +217,14 @@ prefixkvcopy(AISession *s, PrefixCache *pc, int tocache)
 }
 
 static int
+ioif(int fd, void *buf, vlong n, int dowrite)
+{
+	if(n <= 0)
+		return 0;
+	return dowrite ? writenbytes(fd, buf, n) : readnbytes(fd, buf, n);
+}
+
+static int
 prefixkvio(int fd, u16int *kbase, u16int *vbase, int nlayers, int nkvheads, int npos, vlong rowstride, int dhead, int dowrite)
 {
 	vlong slicebytes = (vlong)npos * dhead * sizeof(u16int);
@@ -237,17 +235,48 @@ prefixkvio(int fd, u16int *kbase, u16int *vbase, int nlayers, int nkvheads, int 
 	for(l = 0; l < nlayers; l++){
 		for(h = 0; h < nkvheads; h++){
 			vlong off = ((vlong)l * nkvheads + h) * rowstride;
-			if(dowrite){
-				if(writenbytes(fd, kbase + off, slicebytes) < 0
-				|| writenbytes(fd, vbase + off, slicebytes) < 0)
-					return -1;
-			} else {
-				if(readnbytes(fd, kbase + off, slicebytes) < 0
-				|| readnbytes(fd, vbase + off, slicebytes) < 0)
-					return -1;
-			}
+			if(ioif(fd, kbase + off, slicebytes, dowrite) < 0
+			|| ioif(fd, vbase + off, slicebytes, dowrite) < 0)
+				return -1;
 		}
 	}
+	return 0;
+}
+
+static int
+prefixkviopair(int fd, AISession *s, int npos, int mtppos, int dowrite)
+{
+	AI *ai = s->ai;
+	vlong rowstride = (vlong)ai->maxseq * ai->dhead;
+
+	if(prefixkvio(fd, (u16int*)s->kcache.data, (u16int*)s->vcache.data,
+		pstore.nfull, (int)ai->nkvheads, npos, rowstride, (int)ai->dhead, dowrite) < 0)
+		return -1;
+	if(ai->mtp_nlayers > 0 && mtppos > 0 && prefixkvio(fd,
+		(u16int*)s->mtp_kcache.data, (u16int*)s->mtp_vcache.data,
+		(int)ai->mtp_nlayers, (int)ai->nkvheads, mtppos, rowstride, (int)ai->dhead, dowrite) < 0)
+		return -1;
+	return 0;
+}
+
+static int
+prefixslotfill(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *sysprompt, ulong keylen, vlong kvbytes, vlong mtpkvbytes)
+{
+	prefixcacheclear(pc);
+	pc->h1 = h1;
+	pc->h2 = h2;
+	pc->syslen = keylen;
+	pc->sysprompt = sysprompt;
+	if(prefixcachealloc(pc, kvbytes, mtpkvbytes, pstore.tmpl) < 0){
+		prefixcacheclear(pc);
+		return -1;
+	}
+	aisnapsave(s, &pc->snap);
+	if(s->gpusessid > 0)
+		gpu.snapkvsave(s, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
+	else
+		prefixkvcopy(s, pc, 1);
+	pc->valid = 1;
 	return 0;
 }
 
@@ -266,18 +295,15 @@ prefixcheckhdr(PrefixDiskHdr *hdr, AI *ai, u64int h1, u64int h2, ulong keylen)
 static int
 prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong mtpkvbytes)
 {
-	AI *ai = s->ai;
-	vlong rowstride = (vlong)ai->maxseq * ai->dhead;
-
 	if(s->gpusessid > 0){
 		u16int *kvbuf = malloc((ulong)kvbytes);
 		u16int *mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
 		int ok = (kvbuf != nil && (mtpkvbytes == 0 || mtpkvbuf != nil)
-			&& readnbytes(fd, kvbuf, kvbytes) == 0
-			&& (mtpkvbytes == 0 || readnbytes(fd, mtpkvbuf, mtpkvbytes) == 0)
-			&& (hdr->convsize == 0 || readnbytes(fd, pstore.tmpl->gdnconv, hdr->convsize) == 0)
-			&& (hdr->statesize == 0 || readnbytes(fd, pstore.tmpl->gdnstate, hdr->statesize) == 0)
-			&& (hdr->mtphsize == 0 || readnbytes(fd, s->mtp_h, hdr->mtphsize) == 0));
+			&& ioif(fd, kvbuf, kvbytes, 0) == 0
+			&& ioif(fd, mtpkvbuf, mtpkvbytes, 0) == 0
+			&& ioif(fd, pstore.tmpl->gdnconv, hdr->convsize, 0) == 0
+			&& ioif(fd, pstore.tmpl->gdnstate, hdr->statesize, 0) == 0
+			&& ioif(fd, s->mtp_h, hdr->mtphsize, 0) == 0);
 		if(ok){
 			gpu.snapkvrestore(s, kvbuf, mtpkvbuf, (int)hdr->pos, (int)hdr->mtppos);
 			gpu.snaprestore(s, pstore.tmpl);
@@ -286,16 +312,10 @@ prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong
 		free(mtpkvbuf);
 		return ok ? 0 : -1;
 	}
-	if(prefixkvio(fd, (u16int*)s->kcache.data, (u16int*)s->vcache.data,
-		pstore.nfull, (int)ai->nkvheads, (int)hdr->pos, rowstride, (int)ai->dhead, 0) < 0)
-		return -1;
-	if(ai->mtp_nlayers > 0 && hdr->mtppos > 0 && prefixkvio(fd,
-		(u16int*)s->mtp_kcache.data, (u16int*)s->mtp_vcache.data,
-		(int)ai->mtp_nlayers, (int)ai->nkvheads, (int)hdr->mtppos, rowstride, (int)ai->dhead, 0) < 0)
-		return -1;
-	if((hdr->convsize > 0 && readnbytes(fd, s->state.gdn_conv.data, hdr->convsize) < 0)
-	|| (hdr->statesize > 0 && readnbytes(fd, s->state.gdn_state.data, hdr->statesize) < 0)
-	|| (hdr->mtphsize > 0 && readnbytes(fd, s->mtp_h, hdr->mtphsize) < 0))
+	if(prefixkviopair(fd, s, (int)hdr->pos, (int)hdr->mtppos, 0) < 0
+	|| ioif(fd, s->state.gdn_conv.data, hdr->convsize, 0) < 0
+	|| ioif(fd, s->state.gdn_state.data, hdr->statesize, 0) < 0
+	|| ioif(fd, s->mtp_h, hdr->mtphsize, 0) < 0)
 		return -1;
 	return 0;
 }
@@ -351,25 +371,10 @@ prefixreaddisk(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *key, u
 	s->mtp_has_pending = 0;
 	s->mtpbypass = 0;
 
-	if(pc != nil){
-		prefixcacheclear(pc);
-		pc->h1 = h1;
-		pc->h2 = h2;
-		pc->syslen = keylen;
-		pc->sysprompt = disksys;
-		if(prefixcachealloc(pc, kvbytes, mtpkvbytes, pstore.tmpl) == 0){
-			aisnapsave(s, &pc->snap);
-			if(s->gpusessid > 0)
-				gpu.snapkvsave(s, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
-			else
-				prefixkvcopy(s, pc, 1);
-			pc->valid = 1;
-		} else {
-			prefixcacheclear(pc);
-		}
-	} else {
+	if(pc != nil)
+		prefixslotfill(pc, s, h1, h2, disksys, keylen, kvbytes, mtpkvbytes);
+	else
 		free(disksys);
-	}
 	return 1;
 }
 
@@ -448,7 +453,7 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 {
 	PrefixDiskHdr hdr;
 	AI *ai = s->ai;
-	vlong rowstride, kvbytes, mtpkvbytes;
+	vlong kvbytes, mtpkvbytes;
 	char *path;
 	int fd;
 
@@ -464,7 +469,6 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 		return nil;
 	}
 
-	rowstride = (vlong)ai->maxseq * ai->dhead;
 	prefixkvdims(ai, s->pos, (u32int)s->mtp_pos, &kvbytes, &mtpkvbytes);
 
 	memset(&hdr, 0, sizeof(hdr));
@@ -487,22 +491,18 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 	memmove(hdr.rephist, s->rep_hist, sizeof(hdr.rephist));
 
 	if(writenbytes(fd, &hdr, sizeof(hdr)) < 0
-	|| (keylen > 0 && writenbytes(fd, key, keylen) < 0)
+	|| ioif(fd, key, keylen, 1) < 0
 	|| (s->gpusessid > 0 ? (
-		writenbytes(fd, kvpacked, kvbytes) < 0
-		|| (mtpkvbytes > 0 && writenbytes(fd, mtpkvpacked, mtpkvbytes) < 0)
-		|| (hdr.convsize > 0 && writenbytes(fd, snap->gdnconv, hdr.convsize) < 0)
-		|| (hdr.statesize > 0 && writenbytes(fd, snap->gdnstate, hdr.statesize) < 0)
+		ioif(fd, kvpacked, kvbytes, 1) < 0
+		|| ioif(fd, mtpkvpacked, mtpkvbytes, 1) < 0
+		|| ioif(fd, snap->gdnconv, hdr.convsize, 1) < 0
+		|| ioif(fd, snap->gdnstate, hdr.statesize, 1) < 0
 	) : (
-		prefixkvio(fd, (u16int*)s->kcache.data, (u16int*)s->vcache.data,
-			pstore.nfull, (int)ai->nkvheads, (int)s->pos, rowstride, (int)ai->dhead, 1) < 0
-		|| (ai->mtp_nlayers > 0 && s->mtp_pos > 0 && prefixkvio(fd,
-			(u16int*)s->mtp_kcache.data, (u16int*)s->mtp_vcache.data,
-			(int)ai->mtp_nlayers, (int)ai->nkvheads, s->mtp_pos, rowstride, (int)ai->dhead, 1) < 0)
-		|| (hdr.convsize > 0 && writenbytes(fd, s->state.gdn_conv.data, hdr.convsize) < 0)
-		|| (hdr.statesize > 0 && writenbytes(fd, s->state.gdn_state.data, hdr.statesize) < 0)
+		prefixkviopair(fd, s, (int)s->pos, s->mtp_pos, 1) < 0
+		|| ioif(fd, s->state.gdn_conv.data, hdr.convsize, 1) < 0
+		|| ioif(fd, s->state.gdn_state.data, hdr.statesize, 1) < 0
 	))
-	|| (hdr.mtphsize > 0 && writenbytes(fd, s->mtp_h, hdr.mtphsize) < 0)
+	|| ioif(fd, s->mtp_h, hdr.mtphsize, 1) < 0
 	|| seek(fd, 0, 0) < 0
 	|| write(fd, "AISNAP01", 8) != 8){
 		fprint(2, "aifs: prefix cache write %s failed: %r\n", path);
@@ -522,7 +522,7 @@ prefixsavehash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 	PrefixCache *pc;
 	AI *ai = s->ai;
 	vlong kvbytes, mtpkvbytes;
-	char *path;
+	char *path, *sysdup = nil;
 
 	if(s->pos == 0)
 		return nil;
@@ -553,29 +553,18 @@ prefixsavehash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 	pc = prefixfindslot(h1, h2, key, keylen);
 	if(pc == nil)
 		pc = prefixpickslot();
-	prefixcacheclear(pc);
-	pc->h1 = h1;
-	pc->h2 = h2;
-	pc->syslen = keylen;
 	if(keylen > 0){
-		pc->sysprompt = malloc(keylen + 1);
-		if(pc->sysprompt == nil)
+		sysdup = malloc(keylen + 1);
+		if(sysdup == nil)
 			return nil;
-		memmove(pc->sysprompt, key, keylen + 1);
+		memmove(sysdup, key, keylen + 1);
 	}
-	if(prefixcachealloc(pc, kvbytes, mtpkvbytes, pstore.tmpl) < 0){
+	if(prefixslotfill(pc, s, h1, h2, sysdup, keylen, kvbytes, mtpkvbytes) < 0){
 		fprint(2, "aifs: in-memory prefix cache alloc failed (%lld bytes)\n", kvbytes + mtpkvbytes);
-		prefixcacheclear(pc);
 		if(s->gpusessid > 0)
 			return nil;
 		return prefixwritedisk(s, h1, h2, key, keylen, nil, nil, nil);
 	}
-	aisnapsave(s, &pc->snap);
-	if(s->gpusessid > 0)
-		gpu.snapkvsave(s, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
-	else
-		prefixkvcopy(s, pc, 1);
-	pc->valid = 1;
 	pc->lastused = ++pstore.gen;
 	return prefixwritedisk(s, h1, h2, key, keylen, &pc->snap, pc->kv, pc->mtpkv);
 }

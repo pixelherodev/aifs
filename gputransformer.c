@@ -157,57 +157,42 @@ gpulayerready(LayerWeights *lw)
 }
 
 static int
+gpulayersready(LayerWeights *layers, u32int n)
+{
+	u32int l;
+
+	for(l = 0; l < n; l++)
+		if(!gpulayerready(&layers[l]))
+			return 0;
+	return 1;
+}
+
+static int
 gpuspineready(AISession *s)
 {
 	AI *ai = s->ai;
-	u32int l;
 
-	if(s->gpusessid <= 0 || ai->gpuropecos <= 0 || ai->rmsfinalweight.gpuid <= 0 || ai->wcls.gpuid <= 0)
-		return 0;
-	for(l = 0; l < ai->nlayers; l++){
-		if(!gpulayerready(&ai->layers[l]))
-			return 0;
-	}
-	return 1;
+	return s->gpusessid > 0 && ai->gpuropecos > 0 && ai->rmsfinalweight.gpuid > 0 &&
+		ai->wcls.gpuid > 0 && gpulayersready(ai->layers, ai->nlayers);
 }
 
 static int
 gpumtpready(AISession *s)
 {
 	AI *ai = s->ai;
-	u32int l;
 
-	if(s->gpusessid <= 0 || ai->gpuropecos <= 0 || ai->mtp_nlayers == 0 || ai->mtp_norm.gpuid <= 0)
-		return 0;
-	for(l = 0; l < ai->mtp_nlayers; l++){
-		if(!gpulayerready(&ai->mtp_layers[l]))
-			return 0;
-	}
-	return 1;
+	return s->gpusessid > 0 && ai->gpuropecos > 0 && ai->mtp_nlayers > 0 &&
+		ai->mtp_norm.gpuid > 0 && gpulayersready(ai->mtp_layers, ai->mtp_nlayers);
 }
 
 static void
 gpusessinit(AISession *s, int nfull, int nlinear)
 {
 	AI *ai = s->ai;
-	GpuSessionCfg gcfg;
 
 	if(!gpuactive() || ai->gpuropecos <= 0)
 		return;
-	memset(&gcfg, 0, sizeof(gcfg));
-	gcfg.nfull = nfull;
-	gcfg.nkvheads = (int)ai->nkvheads;
-	gcfg.maxseq = (int)ai->maxseq;
-	gcfg.dhead = (int)ai->dhead;
-	gcfg.nlinear = nlinear;
-	gcfg.nvheads = (int)ai->linear_nvheads;
-	gcfg.dk = (int)ai->linear_d_v;
-	gcfg.dv = (int)ai->linear_d_v;
-	gcfg.convdim = (int)ai->linear_conv_dim;
-	gcfg.K = (int)ai->linear_kernel;
-	gcfg.mtpnlayers = (int)ai->mtp_nlayers;
-	gcfg.hasbak = (ai->mtp_nlayers > 0);
-	s->gpusessid = gpusessioninit(&gcfg);
+	s->gpusessid = gpusessioninit(nfull, (int)ai->maxseq, nlinear, ai->mtp_nlayers > 0);
 }
 
 static void
@@ -257,32 +242,6 @@ gpusessgdnrollback(AISession *s, int slot)
 }
 
 static void
-gpugdnrun(AISession *s, LayerWeights *lw, int layer, int lidx, int cnt, uchar *xbq8, int bstride)
-{
-	uvlong t0, t1;
-	vlong w0 = nsec();
-
-	cycles(&t0);
-	gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, (float*)s->state.xb.data, xbq8, bstride);
-	cycles(&t1);
-	pool.metrics[0].cyclesgpu += (t1 - t0);
-	metricstep(0, M_GPUGDN, s, lw, &w0, 0);
-}
-
-static void
-gpuattnrun(AISession *s, LayerWeights *lw, int layer, int fidx, int ismtp, int cnt, uchar *xbq8, int bstride)
-{
-	uvlong t0, t1;
-	vlong w0 = nsec();
-
-	cycles(&t0);
-	gpuattnlayer(s->gpusessid, layer, fidx, ismtp, pool.startpos, cnt, (float*)s->state.xb.data, xbq8, bstride);
-	cycles(&t1);
-	pool.metrics[0].cyclesgpu += (t1 - t0);
-	metricstep(0, M_GPUATTN, s, lw, &w0, 0);
-}
-
-static void
 gpufinalclsrun(AISession *s, int ismtp, int ntok, int allowsplit, float *xbout, float *logitsout, int argmax, int wantp1)
 {
 	AI *ai = s->ai;
@@ -327,10 +286,17 @@ gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int 
 	hasshared = (lw->sharedw1.gpuid > 0 && lw->sharedw3.gpuid > 0 && lw->shared_w2.gpuid > 0);
 
 	if(tid == 0){
+		uvlong t0, t1;
+		vlong w0 = nsec();
+
+		cycles(&t0);
 		if(lw->type == LAYER_LINEAR_ATTN)
-			gpugdnrun(s, lw, layer, lidx, cnt, xbq8, bstride);
+			gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, (float*)st->xb.data, xbq8, bstride);
 		else
-			gpuattnrun(s, lw, layer, fidx, ismtp, cnt, xbq8, bstride);
+			gpuattnlayer(s->gpusessid, layer, fidx, ismtp, pool.startpos, cnt, (float*)st->xb.data, xbq8, bstride);
+		cycles(&t1);
+		pool.metrics[0].cyclesgpu += (t1 - t0);
+		metricstep(0, lw->type == LAYER_LINEAR_ATTN ? M_GPUGDN : M_GPUATTN, s, lw, &w0, 0);
 		if(hasshared)
 			metricstep(0, M_GPUSHARED, s, lw, nil, 0);
 	}
@@ -347,35 +313,20 @@ gpufinalstep(AISession *s, int tid, int nactive, int *localsense)
 	AI *ai = s->ai;
 	AIRunState *st = &s->state;
 	vlong dim = ai->dmodel;
-	Tensor xblast;
+	int isprefill = (!pool.verify_mode && pool.ntokens > 1);
 
-	if(pool.verify_mode){
-		if(tid == 0)
-			gpufinalclsrun(s, 0, pool.ntokens, 0, (float*)st->xb.data, pool.verify_logits, pool.gpuargmax, 0);
-		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncgpu);
-		return;
-	}
-	if(pool.ntokens == 1){
-		if(tid == 0){
-			gpufinalclsrun(s, 0, 1, 1, (float*)st->xb.data, (float*)st->logits.data, 0, 0);
-			if(ai->mtp_nlayers > 0 && s->mtp_h != nil){
-				memmove(s->mtp_h, st->xb.data, (ulong)dim * sizeof(float));
-				s->mtp_h_valid = 1;
-			}
-		}
-		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncgpu);
-		return;
-	}
-	/* Prefill (ntokens > 1): norm all tokens on GPU, then wcls on last token */
 	if(tid == 0){
-		gpufinalclsrun(s, 0, pool.ntokens, 0, (float*)st->xb.data, nil, 0, 0);
-		if(ai->mtp_nlayers > 0 && s->mtp_h != nil){
+		float *logits = pool.verify_mode ? pool.verify_logits : isprefill ? nil : (float*)st->logits.data;
+		gpufinalclsrun(s, 0, pool.ntokens, !pool.verify_mode && pool.ntokens == 1,
+			(float*)st->xb.data, logits, pool.verify_mode ? pool.gpuargmax : 0, 0);
+		if(!pool.verify_mode && ai->mtp_nlayers > 0 && s->mtp_h != nil){
 			memmove(s->mtp_h, (float*)st->xb.data + ((vlong)(pool.ntokens - 1) * dim), (ulong)dim * sizeof(float));
 			s->mtp_h_valid = 1;
 		}
 	}
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncgpu);
-	xblast = tensorvec((float*)st->xb.data + ((vlong)(pool.ntokens - 1) * dim), F32, dim);
+	if(!isprefill)
+		return;
 	if(tid == 0){
 		int bstride = 0;
 		uchar xbq8raw[128 * sizeof(V3XAct) + 64], *xbq8 = align64(xbq8raw);
@@ -385,7 +336,7 @@ gpufinalstep(AISession *s, int tid, int nactive, int *localsense)
 		cycles(&t0);
 		actprepkind(ai->wcls.kind, ai->wcls.cols, &bstride);
 		assert(bstride > 0 && bstride <= (int)(128 * sizeof(V3XAct)));
-		quantizev3act(xbq8, (float*)xblast.data, (int)dim);
+		quantizev3act(xbq8, (float*)st->xb.data + ((vlong)(pool.ntokens - 1) * dim), (int)dim);
 		gpucls((float*)st->logits.data, ai->nvocab, ai->wcls.gpuid, xbq8, bstride, 1, 0, ai->nvocab, 0, 0);
 		cycles(&t1);
 		pool.metrics[0].cyclescls += (t1 - t0);

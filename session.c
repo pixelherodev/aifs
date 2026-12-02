@@ -3,6 +3,7 @@
 #include "dat.h"
 #include "fns.h"
 
+static void* bufalloc(vlong sz, int usesbrk, void **raw);
 static int mtpalloc(AISession *s, int usesbrk);
 
 static void
@@ -13,14 +14,30 @@ rngseed(AISession *s)
 		s->rng_state = 1;
 }
 
-static void* bufalloc(vlong sz, int usesbrk, void **raw);
-static int mtpalloc(AISession *s, int usesbrk);
+static void
+gdnsizes(AI *ai, int nlinear, vlong *statesz, vlong *convsz)
+{
+	vlong dk = ai->linear_d_v;
+
+	*statesz = (vlong)nlinear * ai->linear_nvheads * dk * dk * sizeof(float);
+	*convsz = (vlong)nlinear * ai->linear_conv_dim * (ai->linear_kernel - 1) * sizeof(float);
+}
+
+static void
+sessionbaseinit(AISession *s, AI *ai, AISessionConfig *cfg)
+{
+	memset(s, 0, sizeof(AISession));
+	s->ai = ai;
+	if(cfg != nil)
+		s->config = *cfg;
+	rngseed(s);
+}
 
 static int
 sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 {
 	AI *ai = s->ai;
-	vlong ksize, dk, statesz, convsz;
+	vlong ksize, statesz, convsz;
 	void *kptr, *vptr, *sptr, *cptr;
 
 	if(gpu.sessinit != nil)
@@ -31,17 +48,17 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 	s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->dhead);
 	s->vcache = s->kcache;
 
-	if(s->gpusessid > 0){
-		if(nlinear > 0){
-			dk = ai->linear_d_v;
-			s->state.gdn_state.kind = F32;
-			s->state.gdn_state.rows = nlinear;
-			s->state.gdn_state.cols = (int)((vlong)ai->linear_nvheads * dk * dk);
-			s->state.gdn_conv.kind = F32;
-			s->state.gdn_conv.rows = nlinear;
-			s->state.gdn_conv.cols = (int)((vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
-		}
-	} else {
+	if(nlinear > 0){
+		vlong dk = ai->linear_d_v;
+		s->state.gdn_state.kind = F32;
+		s->state.gdn_state.rows = nlinear;
+		s->state.gdn_state.cols = (int)((vlong)ai->linear_nvheads * dk * dk);
+		s->state.gdn_conv.kind = F32;
+		s->state.gdn_conv.rows = nlinear;
+		s->state.gdn_conv.cols = (int)((vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
+	}
+
+	if(s->gpusessid == 0){
 		ksize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * ai->dhead * sizeof(u16int);
 		kptr = bufalloc(ksize, usesbrk, &s->kcache_raw);
 		vptr = bufalloc(ksize, usesbrk, &s->vcache_raw);
@@ -53,9 +70,7 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 		s->vcache.data = vptr;
 
 		if(nlinear > 0){
-			dk = ai->linear_d_v;
-			statesz = (vlong)nlinear * ai->linear_nvheads * dk * dk * sizeof(float);
-			convsz = (vlong)nlinear * ai->linear_conv_dim * (ai->linear_kernel - 1) * sizeof(float);
+			gdnsizes(ai, nlinear, &statesz, &convsz);
 			sptr = bufalloc(statesz, usesbrk, &s->gdnstate_raw);
 			cptr = bufalloc(convsz, usesbrk, &s->gdnconv_raw);
 			if(sptr == nil || cptr == nil){
@@ -64,12 +79,8 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 			}
 			memset(sptr, 0, (ulong)statesz);
 			memset(cptr, 0, (ulong)convsz);
-			s->state.gdn_state = tensorvec(sptr, F32, 0);
-			s->state.gdn_state.rows = nlinear;
-			s->state.gdn_state.cols = (int)((vlong)ai->linear_nvheads * dk * dk);
-			s->state.gdn_conv = tensorvec(cptr, F32, 0);
-			s->state.gdn_conv.rows = nlinear;
-			s->state.gdn_conv.cols = (int)((vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
+			s->state.gdn_state.data = sptr;
+			s->state.gdn_conv.data = cptr;
 		}
 	}
 
@@ -81,13 +92,7 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 int
 aisessioninit(AISession *s, AI *ai, AISessionConfig *cfg)
 {
-	memset(s, 0, sizeof(AISession));
-	s->ai = ai;
-	if(cfg != nil)
-		s->config = *cfg;
-	s->pos = 0;
-	rngseed(s);
-
+	sessionbaseinit(s, ai, cfg);
 	if(aiscratchinit(&s->state, &s->chunks, ai) < 0)
 		return -1;
 	return sessioninitstate(s, s->state.nfull, s->state.nlinear, 1);
@@ -353,12 +358,7 @@ aiscratchinit(AIRunState *st, Chunk **chunks, AI *ai)
 int
 aisessioninitshared(AISession *s, AI *ai, AISessionConfig *cfg, AIRunState *scratch, Chunk *chunks)
 {
-	memset(s, 0, sizeof(AISession));
-	s->ai = ai;
-	if(cfg != nil)
-		s->config = *cfg;
-	s->pos = 0;
-	rngseed(s);
+	sessionbaseinit(s, ai, cfg);
 	s->state = *scratch;
 	s->chunks = chunks;
 
@@ -388,48 +388,55 @@ aisessionfreeshared(AISession *s)
 	memset(s, 0, sizeof(AISession));
 }
 
+static void*
+snapalloc(vlong sz, char *what)
+{
+	void *p;
+
+	if(sz <= 0)
+		return nil;
+	p = bufalloc(sz, 1, nil);
+	if(p == nil)
+		werrstr("OOM allocating %s snapshot (%lld bytes): %r", what, sz);
+	return p;
+}
+
 int
 aisnapinitmodel(AI *ai, AIRunState *st, AISessionSnapshot *snap)
 {
-	vlong dk, dv;
-
 	memset(snap, 0, sizeof(AISessionSnapshot));
 	snap->sbrkalloc = 1;
 	if(st->nlinear > 0){
-		dk = ai->linear_d_v;
-		dv = ai->linear_d_v;
-		snap->convsize = (vlong)st->nlinear * ai->linear_conv_dim * (ai->linear_kernel - 1) * sizeof(float);
-		if(snap->convsize > 0){
-			snap->gdnconv = bufalloc(snap->convsize, 1, nil);
-			if(snap->gdnconv == nil){
-				werrstr("OOM allocating gdn_conv snapshot (%lld bytes): %r", snap->convsize);
-				return -1;
-			}
-		}
-		snap->statesize = (vlong)st->nlinear * ai->linear_nvheads * dk * dv * sizeof(float);
-		if(snap->statesize > 0){
-			snap->gdnstate = bufalloc(snap->statesize, 1, nil);
-			if(snap->gdnstate == nil){
-				werrstr("OOM allocating gdn_state snapshot (%lld bytes): %r", snap->statesize);
-				return -1;
-			}
-		}
+		gdnsizes(ai, st->nlinear, &snap->statesize, &snap->convsize);
+		if(snap->convsize > 0 && (snap->gdnconv = snapalloc(snap->convsize, "gdn_conv")) == nil)
+			return -1;
+		if(snap->statesize > 0 && (snap->gdnstate = snapalloc(snap->statesize, "gdn_state")) == nil)
+			return -1;
 	}
 	if(ai->mtp_nlayers > 0){
 		snap->mtp_hsize = (vlong)ai->dmodel * sizeof(float);
-		snap->mtp_h = bufalloc(snap->mtp_hsize, 1, nil);
-		if(snap->mtp_h == nil){
-			werrstr("OOM allocating mtp_h snapshot (%lld bytes): %r", snap->mtp_hsize);
+		if((snap->mtp_h = snapalloc(snap->mtp_hsize, "mtp_h")) == nil)
 			return -1;
-		}
 	}
 	return 0;
 }
 
-int
-aisnapinit(AISession *s, AISessionSnapshot *snap)
+static void
+snapxferbufs(AISession *s, AISessionSnapshot *snap, int save)
 {
-	return aisnapinitmodel(s->ai, &s->state, snap);
+	if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
+		memmove(save ? snap->mtp_h : s->mtp_h, save ? s->mtp_h : snap->mtp_h, (ulong)snap->mtp_hsize);
+	if(s->gpusessid > 0){
+		if(save)
+			gpu.snapsave(s, snap);
+		else
+			gpu.snaprestore(s, snap);
+		return;
+	}
+	if(snap->gdnconv != nil && s->state.gdn_conv.data != nil && snap->convsize > 0)
+		memmove(save ? snap->gdnconv : s->state.gdn_conv.data, save ? s->state.gdn_conv.data : snap->gdnconv, (ulong)snap->convsize);
+	if(snap->gdnstate != nil && s->state.gdn_state.data != nil && snap->statesize > 0)
+		memmove(save ? snap->gdnstate : s->state.gdn_state.data, save ? s->state.gdn_state.data : snap->gdnstate, (ulong)snap->statesize);
 }
 
 void
@@ -441,16 +448,7 @@ aisnapsave(AISession *s, AISessionSnapshot *snap)
 	snap->rep_len = s->rep_len;
 	snap->rep_pos = s->rep_pos;
 	memmove(snap->rep_hist, s->rep_hist, sizeof(s->rep_hist));
-	if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
-		memmove(snap->mtp_h, s->mtp_h, (ulong)snap->mtp_hsize);
-	if(s->gpusessid > 0){
-		gpu.snapsave(s, snap);
-	} else {
-		if(snap->gdnconv != nil && s->state.gdn_conv.data != nil && snap->convsize > 0)
-			memmove(snap->gdnconv, s->state.gdn_conv.data, snap->convsize);
-		if(snap->gdnstate != nil && s->state.gdn_state.data != nil && snap->statesize > 0)
-			memmove(snap->gdnstate, s->state.gdn_state.data, snap->statesize);
-	}
+	snapxferbufs(s, snap, 1);
 }
 
 void
@@ -466,16 +464,7 @@ aisnaprestore(AISession *s, AISessionSnapshot *snap)
 	s->mtp_qtail = 0;
 	s->mtp_has_pending = 0;
 	s->mtpbypass = 0;
-	if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
-		memmove(s->mtp_h, snap->mtp_h, (ulong)snap->mtp_hsize);
-	if(s->gpusessid > 0){
-		gpu.snaprestore(s, snap);
-	} else {
-		if(snap->gdnconv != nil && s->state.gdn_conv.data != nil && snap->convsize > 0)
-			memmove(s->state.gdn_conv.data, snap->gdnconv, snap->convsize);
-		if(snap->gdnstate != nil && s->state.gdn_state.data != nil && snap->statesize > 0)
-			memmove(s->state.gdn_state.data, snap->gdnstate, snap->statesize);
-	}
+	snapxferbufs(s, snap, 0);
 }
 
 void

@@ -192,6 +192,10 @@ def main():
             if s.endswith(":"):
                 out.append(s)
                 continue
+            lm = re.match(r"^([A-Za-z_]\w*:)\s*(.+)$", s)
+            if lm:
+                out.append(lm.group(1))
+                s = lm.group(2)
             parts = s.split(None, 1)
             mn = parts[0]
             rest = parts[1] if len(parts) > 1 else ""

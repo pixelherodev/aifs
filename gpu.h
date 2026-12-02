@@ -1,21 +1,5 @@
-typedef struct GpuSessionCfg GpuSessionCfg;
 typedef struct GpuModelCfg GpuModelCfg;
 typedef struct GpuLayerCfg GpuLayerCfg;
-
-struct GpuSessionCfg {
-	int nfull;
-	int nkvheads;
-	int maxseq;
-	int dhead;
-	int nlinear;
-	int nvheads;
-	int dk;
-	int dv;
-	int convdim;
-	int K;
-	int mtpnlayers;
-	int hasbak;
-};
 
 struct GpuModelCfg {
 	int dmodel;
@@ -77,7 +61,7 @@ int gpuuploadf32(float *src, long long nfloats);
 void gpumodelinit(GpuModelCfg *cfg);
 void gpulayerreg(int ismtp, int layer, GpuLayerCfg *cfg);
 void gpustats(long long *vrambytes, int *ntensors);
-int gpusessioninit(GpuSessionCfg *cfg);
+int gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak);
 void gpusessionreset(int sessid);
 void gpusessionfree(int sessid);
 void gpusnapsave(int sessid, float *gdnstate, long long statesz, float *gdnconv, long long convsz);

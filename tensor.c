@@ -6,27 +6,39 @@
 
 Kernels kernels;
 
+static void quantq8k64(Tensor *src, Tensor *dst);
+static void quantq4k128(Tensor *src, Tensor *dst);
+static void quantz7k128(Tensor *src, Tensor *dst);
+static void quantd25hk64(Tensor *src, Tensor *dst);
+
 typedef struct KindInfo KindInfo;
 struct KindInfo {
 	int blkelems;
 	int blkbytes;
+	int v3cols;
+	int hasd;
+	void (*quantfn)(Tensor*, Tensor*);
 };
 
 static KindInfo kindinfo[Nkind] = {
-	[BF16] = { 1, 2 },
-	[F16]  = { 1, 2 },
-	[F32]  = { 1, 4 },
-	[I32]  = { 1, 4 },
-	[I8]   = { 1, 1 },
+	[BF16]      = { 1, 2,   0, 0, nil },
+	[F16]       = { 1, 2,   0, 0, nil },
+	[F32]       = { 1, 4,   0, 0, nil },
+	[I32]       = { 1, 4,   0, 0, nil },
+	[I8]        = { 1, 1,   0, 0, nil },
+	[Q8_K64]    = { 0, 0,  64, 0, quantq8k64 },
+	[Q4_K128]   = { 0, 0, 128, 1, quantq4k128 },
+	[Z7_K128]   = { 0, 0, 128, 1, quantz7k128 },
+	[D2_5H_K64] = { 0, 0,  64, 1, quantd25hk64 },
 };
 
-static void
+void
 tensorsetd(Tensor *t)
 {
 	vlong blkbytes;
 
 	t->d = nil;
-	if((t->kind == Q4_K128 || t->kind == Z7_K128 || t->kind == D2_5H_K64) && t->data != nil && t->data != (void*)-1){
+	if(t->kind >= 0 && t->kind < Nkind && kindinfo[t->kind].hasd && t->data != nil && t->data != (void*)-1){
 		v3geom(t->kind, t->rows, t->cols, nil, nil, &blkbytes);
 		t->d = (ushort*)((uchar*)t->data + ((blkbytes + 63) & ~63LL));
 	}
@@ -48,29 +60,22 @@ tensorptr(Tensor *t, vlong elemsoff)
 vlong
 tensorbytes(int kind, int rows, int cols)
 {
-	vlong n = (vlong)rows * cols;
+	KindInfo *ki;
 	vlong blkbytes, dbytes;
 	int ngroups;
 
-	if(kind >= 0 && kind < Nkind && kindinfo[kind].blkelems > 0){
-		KindInfo *ki = &kindinfo[kind];
-		return ((n + ki->blkelems - 1) / ki->blkelems) * ki->blkbytes;
-	}
-	switch(kind){
-	case Q8_K64:
-		assert((rows & 15) == 0 && (cols & 63) == 0);
-		v3geom(kind, rows, cols, nil, nil, &blkbytes);
-		return (blkbytes + 63) & ~63LL;
-	case Q4_K128:
-	case Z7_K128:
-	case D2_5H_K64:
-		assert((rows & 15) == 0 && (cols & (kind == D2_5H_K64 ? 63 : 127)) == 0);
-		v3geom(kind, rows, cols, nil, &ngroups, &blkbytes);
-		dbytes = (((vlong)rows * ngroups * 2) + 63) & ~63LL;
-		return ((blkbytes + 63) & ~63LL) + dbytes;
-	default:
+	if(kind < 0 || kind >= Nkind)
 		sysfatal("tensorbytes: unsupported kind %d", kind);
+	ki = &kindinfo[kind];
+	if(ki->blkelems > 0)
+		return (((vlong)rows * cols + ki->blkelems - 1) / ki->blkelems) * ki->blkbytes;
+	if(ki->v3cols > 0){
+		assert((rows & 15) == 0 && (cols & (ki->v3cols - 1)) == 0);
+		v3geom(kind, rows, cols, nil, &ngroups, &blkbytes);
+		dbytes = ki->hasd ? ((((vlong)rows * ngroups * 2) + 63) & ~63LL) : 0;
+		return ((blkbytes + 63) & ~63LL) + dbytes;
 	}
+	sysfatal("tensorbytes: unsupported kind %d", kind);
 	return 0;
 }
 
@@ -96,12 +101,14 @@ tensorvec(void *data, int kind, int n)
 Tensor
 tensorslicerows(Tensor *t, int r0, int r1)
 {
+	KindInfo *ki;
 	Tensor v;
 	vlong blkbytes;
 	int ngroups;
 
 	assert(t != nil && t->data != nil);
 	assert(r0 >= 0 && r1 >= r0 && r1 <= t->rows);
+	assert(t->kind >= 0 && t->kind < Nkind);
 
 	v.kind = t->kind;
 	v.rows = r1 - r0;
@@ -110,30 +117,22 @@ tensorslicerows(Tensor *t, int r0, int r1)
 	v.shards = nil;
 	v.gpuid = 0;
 
-	if(t->kind >= 0 && t->kind < Nkind && kindinfo[t->kind].blkelems > 0){
+	ki = &kindinfo[t->kind];
+	if(ki->blkelems > 0){
 		v.data = tensorptr(t, (vlong)r0 * t->cols);
 		return v;
 	}
-	switch(t->kind){
-	case Q8_K64:
+	if(ki->v3cols > 0){
 		assert((r0 & 15) == 0 && (r1 == t->rows || (r1 & 15) == 0));
-		v3geom(t->kind, r0, t->cols, nil, nil, &blkbytes);
-		v.data = (uchar*)t->data + blkbytes;
-		break;
-	case Q4_K128:
-	case Z7_K128:
-	case D2_5H_K64:
-		assert((r0 & 15) == 0 && (r1 == t->rows || (r1 & 15) == 0));
-		assert(t->d != nil);
 		v3geom(t->kind, r0, t->cols, nil, &ngroups, &blkbytes);
 		v.data = (uchar*)t->data + blkbytes;
-		v.d = t->d + ((vlong)(r0 >> 4) * ngroups) * 16;
-		break;
-	default:
-		sysfatal("tensorslicerows: unsupported kind %d", t->kind);
-		break;
+		if(ki->hasd){
+			assert(t->d != nil);
+			v.d = t->d + ((vlong)(r0 >> 4) * ngroups) * 16;
+		}
+		return v;
 	}
-
+	sysfatal("tensorslicerows: unsupported kind %d", t->kind);
 	return v;
 }
 
@@ -324,11 +323,12 @@ vecamax(float *w, int n)
 	return amax;
 }
 
-typedef float (*V3ScaleFn)(float *w, void *ctx);
-typedef void (*V3PackFn)(uchar *bp, int r, float *w, float deff, void *ctx);
+typedef float (*V3ScaleFn)(float *w);
+typedef void (*V3PackFn)(uchar *bp, int r, float *w, float deff);
+typedef float (*V3SubErrFn)(float *wt, float ds, int *bsubout);
 
 static void
-quantv3run(Tensor *src, Tensor *dst, int kind, int blkcols, int blkbytes, V3ScaleFn scalefn, V3PackFn packfn, void *ctx)
+quantv3run(Tensor *src, Tensor *dst, int kind, int blkcols, int blkbytes, V3ScaleFn scalefn, V3PackFn packfn)
 {
 	int rows = src->rows, cols = src->cols;
 	int nrg = rows >> 4, gsize, ng, nbpg, rg, r, g, b, c;
@@ -356,7 +356,7 @@ quantv3run(Tensor *src, Tensor *dst, int kind, int blkcols, int blkbytes, V3Scal
 				for(c = 0; c < gsize; c += 32)
 					rht32(wrot + c, gr + c);
 				for(b = 0; b < nbpg; b++){
-					grpds[b] = scalefn(wrot + b * blkcols, ctx);
+					grpds[b] = scalefn(wrot + b * blkcols);
 					if(grpds[b] > maxd)
 						maxd = grpds[b];
 				}
@@ -367,13 +367,34 @@ quantv3run(Tensor *src, Tensor *dst, int kind, int blkcols, int blkbytes, V3Scal
 					uchar *bp = rgp + (vlong)(g * nbpg + b) * blkbytes;
 					uchar qds = (maxd >= 1e-12f && grpds[b] > 1e-12f) ? (uchar)v3log5enc(grpds[b] / dgrp) : 0;
 					bp[r] = qds;
-					packfn(bp, r, wrot + b * blkcols, dgrp * v3log5e8[qds], ctx);
+					packfn(bp, r, wrot + b * blkcols, dgrp * v3log5e8[qds]);
 				}
 			}
 		}
 	}
 	free(wrot);
 	free(rowbuf);
+}
+
+static float
+subblkscale(float *w, V3SubErrFn subfn)
+{
+	float amax = vecamax(w, 128), bestds, besterr = 1e38f;
+	int s, t;
+
+	if(amax < 1e-12f)
+		return 0.0f;
+	bestds = amax / 127.0f;
+	for(s = 0; s < 4; s++){
+		float ds = (amax * v3alphas[s]) / 127.0f, err = 0.0f;
+		for(t = 0; t < 4; t++)
+			err += subfn(w + t * 32, ds, nil);
+		if(err < besterr){
+			besterr = err;
+			bestds = ds;
+		}
+	}
+	return bestds;
 }
 
 static float
@@ -400,35 +421,18 @@ q4bestsub(float *wt, float ds, int *bsubout)
 }
 
 static float
-q4blkscale(float *w, void *ctx)
+q4blkscale(float *w)
 {
-	float amax = vecamax(w, 128), bestds, besterr = 1e38f;
-	int s, t;
-
-	USED(ctx);
-	if(amax < 1e-12f)
-		return 0.0f;
-	bestds = amax / 127.0f;
-	for(s = 0; s < 4; s++){
-		float ds = (amax * v3alphas[s]) / 127.0f, err = 0.0f;
-		for(t = 0; t < 4; t++)
-			err += q4bestsub(w + t * 32, ds, nil);
-		if(err < besterr){
-			besterr = err;
-			bestds = ds;
-		}
-	}
-	return bestds;
+	return subblkscale(w, q4bestsub);
 }
 
 static void
-q4blkpack(uchar *bp, int r, float *w, float deff, void *ctx)
+q4blkpack(uchar *bp, int r, float *w, float deff)
 {
 	uchar *qp = bp + 32, subbyte = 0;
 	float invd;
 	int t, p, c, i;
 
-	USED(ctx);
 	if(deff < 1e-18f){
 		bp[16 + r] = 0;
 		return;
@@ -454,7 +458,7 @@ q4blkpack(uchar *bp, int r, float *w, float deff, void *ctx)
 static void
 quantq4k128(Tensor *src, Tensor *dst)
 {
-	quantv3run(src, dst, Q4_K128, 128, 1056, q4blkscale, q4blkpack, nil);
+	quantv3run(src, dst, Q4_K128, 128, 1056, q4blkscale, q4blkpack);
 }
 
 static void
@@ -497,35 +501,18 @@ z7bestsub(float *wt, float ds, int *bsubout)
 }
 
 static float
-z7blkscale(float *w, void *ctx)
+z7blkscale(float *w)
 {
-	float amax = vecamax(w, 128), bestds, besterr = 1e38f;
-	int s, t;
-
-	USED(ctx);
-	if(amax < 1e-12f)
-		return 0.0f;
-	bestds = amax / 127.0f;
-	for(s = 0; s < 4; s++){
-		float ds = (amax * v3alphas[s]) / 127.0f, err = 0.0f;
-		for(t = 0; t < 4; t++)
-			err += z7bestsub(w + t * 32, ds, nil);
-		if(err < besterr){
-			besterr = err;
-			bestds = ds;
-		}
-	}
-	return bestds;
+	return subblkscale(w, z7bestsub);
 }
 
 static void
-z7blkpack(uchar *bp, int r, float *w, float deff, void *ctx)
+z7blkpack(uchar *bp, int r, float *w, float deff)
 {
 	int pr = r >> 1, hi = r & 1, t, st, i;
 	uchar *subp = bp + 16 + pr * 3, *qp = bp + 40;
 	u32int s12 = 0;
 
-	USED(ctx);
 	if(deff >= 1e-18f){
 		float invd = 1.0f / deff;
 		for(t = 0; t < 4; t++){
@@ -562,11 +549,11 @@ z7blkpack(uchar *bp, int r, float *w, float deff, void *ctx)
 static void
 quantz7k128(Tensor *src, Tensor *dst)
 {
-	quantv3run(src, dst, Z7_K128, 128, 808, z7blkscale, z7blkpack, nil);
+	quantv3run(src, dst, Z7_K128, 128, 808, z7blkscale, z7blkpack);
 }
 
 static float
-d25hbestpair(float x0, float x1, float *cnorm2, int *bkout, int *bsout)
+d25hbestpair(float x0, float x1, int *bkout, int *bsout)
 {
 	float bsc = 1e38f;
 	int bk = 0, bs = 1, k;
@@ -575,7 +562,7 @@ d25hbestpair(float x0, float x1, float *cnorm2, int *bkout, int *bsout)
 		float dot = x0 * v3d25hcx[k] + x1 * v3d25hcy[k];
 		int sg = (dot >= 0.0f) ? 1 : -1;
 		float ad = (dot >= 0.0f) ? dot : -dot;
-		float sc = cnorm2[k] - 2.0f * ad;
+		float sc = v3d25hcnorm2[k] - 2.0f * ad;
 		if(sc < bsc){
 			bsc = sc;
 			bk = k;
@@ -590,9 +577,8 @@ d25hbestpair(float x0, float x1, float *cnorm2, int *bkout, int *bsout)
 }
 
 static float
-d25hblkscale(float *w, void *ctx)
+d25hblkscale(float *w)
 {
-	float *cnorm2 = ctx;
 	float amax = vecamax(w, 64), bestds, besterr = 1e38f;
 	int s, it, i;
 
@@ -606,9 +592,9 @@ d25hblkscale(float *w, void *ctx)
 			invd = 1.0f / ds;
 			for(i = 0; i < 64; i += 2){
 				int bk, bs;
-				d25hbestpair(w[i] * invd, w[i + 1] * invd, cnorm2, &bk, &bs);
+				d25hbestpair(w[i] * invd, w[i + 1] * invd, &bk, &bs);
 				num += (float)bs * (w[i] * v3d25hcx[bk] + w[i + 1] * v3d25hcy[bk]);
-				den += cnorm2[bk];
+				den += v3d25hcnorm2[bk];
 			}
 			if(den > 1e-12f && num > 0.0f)
 				ds = num / den;
@@ -616,7 +602,7 @@ d25hblkscale(float *w, void *ctx)
 		invd = 1.0f / ds;
 		for(i = 0; i < 64; i += 2){
 			float x0 = w[i] * invd, x1 = w[i + 1] * invd;
-			float bsc = d25hbestpair(x0, x1, cnorm2, nil, nil);
+			float bsc = d25hbestpair(x0, x1, nil, nil);
 			err += (x0 * x0 + x1 * x1 + bsc) * ds * ds;
 		}
 		if(err < besterr){
@@ -628,9 +614,9 @@ d25hblkscale(float *w, void *ctx)
 }
 
 static void
-d25hblkpack(uchar *bp, int r, float *w, float deff, void *ctx)
+d25hblkpack(uchar *bp, int r, float *w, float deff)
 {
-	float *cnorm2 = ctx, invd;
+	float invd;
 	uchar *qp = bp + 16;
 	int s, pr;
 
@@ -642,7 +628,7 @@ d25hblkpack(uchar *bp, int r, float *w, float deff, void *ctx)
 		int bk[2], bs[2];
 		u32int sgmask = GBIT32(sp + 16);
 		for(pr = 0; pr < 2; pr++)
-			d25hbestpair(w[s * 4 + pr * 2] * invd, w[s * 4 + pr * 2 + 1] * invd, cnorm2, &bk[pr], &bs[pr]);
+			d25hbestpair(w[s * 4 + pr * 2] * invd, w[s * 4 + pr * 2 + 1] * invd, &bk[pr], &bs[pr]);
 		sp[r] = (uchar)((bk[0] & 15) | ((bk[1] & 15) << 4));
 		if(bs[0] < 0) sgmask |= (1U << (r * 2));
 		if(bs[1] < 0) sgmask |= (1U << (r * 2 + 1));
@@ -653,35 +639,24 @@ d25hblkpack(uchar *bp, int r, float *w, float deff, void *ctx)
 static void
 quantd25hk64(Tensor *src, Tensor *dst)
 {
-	float cnorm2[16];
-	int k;
-
-	v3lutsinit();
-	for(k = 0; k < 16; k++)
-		cnorm2[k] = v3d25hcx[k] * v3d25hcx[k] + v3d25hcy[k] * v3d25hcy[k];
-	quantv3run(src, dst, D2_5H_K64, 64, 336, d25hblkscale, d25hblkpack, cnorm2);
+	quantv3run(src, dst, D2_5H_K64, 64, 336, d25hblkscale, d25hblkpack);
 }
 
 Tensor
 tensorquantize(Tensor *src, int targetkind)
 {
+	KindInfo *ki;
 	Tensor dst;
 
 	assert(src != nil && src->data != nil);
 
 	if(targetkind == src->kind || targetkind == F32)
 		return *src;
-
-	if(targetkind != Q8_K64 && targetkind != Q4_K128
-	&& targetkind != Z7_K128 && targetkind != D2_5H_K64)
+	ki = (targetkind >= 0 && targetkind < Nkind) ? &kindinfo[targetkind] : nil;
+	if(ki == nil || ki->quantfn == nil)
 		sysfatal("tensorquantize: unsupported target kind %d", targetkind);
-
-	if((targetkind == Q8_K64 || targetkind == D2_5H_K64)
-	&& ((src->rows & 15) != 0 || (src->cols & 63) != 0))
-		sysfatal("tensorquantize: shape (%d,%d) not 16x64 aligned for kind %d", src->rows, src->cols, targetkind);
-	if((targetkind == Q4_K128 || targetkind == Z7_K128)
-	&& ((src->rows & 15) != 0 || (src->cols & 127) != 0))
-		sysfatal("tensorquantize: shape (%d,%d) not 16x128 aligned for kind %d", src->rows, src->cols, targetkind);
+	if((src->rows & 15) != 0 || (src->cols & (ki->v3cols - 1)) != 0)
+		sysfatal("tensorquantize: shape (%d,%d) not 16x%d aligned for kind %d", src->rows, src->cols, ki->v3cols, targetkind);
 
 	dst.kind = targetkind;
 	dst.rows = src->rows;
@@ -690,15 +665,7 @@ tensorquantize(Tensor *src, int targetkind)
 	if(dst.data == nil)
 		sysfatal("tensorquantize: OOM allocating quantized tensor");
 	tensorsetd(&dst);
-
-	if(targetkind == Q8_K64)
-		quantq8k64(src, &dst);
-	else if(targetkind == Q4_K128)
-		quantq4k128(src, &dst);
-	else if(targetkind == Z7_K128)
-		quantz7k128(src, &dst);
-	else
-		quantd25hk64(src, &dst);
+	ki->quantfn(src, &dst);
 	return dst;
 }
 
@@ -719,12 +686,9 @@ cvecaddbf16(Tensor *dst, Tensor *src)
 	vlong i, n = (vlong)dst->rows * dst->cols;
 	float *d = (float*)dst->data;
 	ushort *s = (ushort*)src->data;
-	u32int u;
 
-	for(i = 0; i < n; i++){
-		u = (u32int)s[i] << 16;
-		d[i] += *(float*)&u;
-	}
+	for(i = 0; i < n; i++)
+		d[i] += bf16tof32(s[i]);
 }
 
 void
@@ -757,11 +721,9 @@ cvecsumsqbf16(Tensor *src)
 	vlong i, n = (vlong)src->rows * src->cols;
 	ushort *s = (ushort*)src->data;
 	float sum = 0.0f, f;
-	u32int u;
 
 	for(i = 0; i < n; i++){
-		u = (u32int)s[i] << 16;
-		f = *(float*)&u;
+		f = bf16tof32(s[i]);
 		sum += f * f;
 	}
 

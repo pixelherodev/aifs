@@ -82,8 +82,6 @@ struct LayerWeights {
 
 struct AI {
 	uchar *buf;
-	uchar *slabs[MAXTHREADS];
-	vlong slabsz[MAXTHREADS];
 	int nshards;
 
 	u32int arch;

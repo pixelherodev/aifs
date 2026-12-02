@@ -1,12 +1,14 @@
 #include <u.h>
 #include <libc.h>
+#include <fcall.h>
 #include "dat.h"
 #include "fns.h"
 
 typedef struct PretokRule PretokRule;
 struct PretokRule {
 	u32int flag;
-	int (*match)(char *s, int rem);
+	int (*match)(char *s, int rem, int arg);
+	int arg;
 };
 
 typedef struct RuneRange RuneRange;
@@ -186,10 +188,11 @@ advance(int *consumed, char **sp, int *remp, int n)
 }
 
 static int
-pretokcontract(char *s, int rem)
+pretokcontract(char *s, int rem, int arg)
 {
 	int c1, c2;
 
+	USED(arg);
 	if(rem < 2 || s[0] != '\'')
 		return 0;
 
@@ -213,18 +216,15 @@ pretokcontract(char *s, int rem)
 }
 
 static int
-pretoklettersrun(char *s, int rem, int allowmark)
+pretokletters(char *s, int rem, int allowmark)
 {
 	Rune r;
-	int consumed, n, letters;
+	int consumed = 0, n, letters = 0;
 
-	consumed = 0;
 	n = chartorune(&r, s);
-
 	if(s[0] != '\r' && s[0] != '\n' && !isalpharune(r) && !isdigitrune(r) && !(allowmark && ismarkrune(r)))
 		advance(&consumed, &s, &rem, n);
 
-	letters = 0;
 	while(rem > 0){
 		n = chartorune(&r, s);
 		if(!isalpharune(r) && !(allowmark && ismarkrune(r)))
@@ -233,115 +233,58 @@ pretoklettersrun(char *s, int rem, int allowmark)
 		letters++;
 	}
 
-	if(letters == 0)
-		return 0;
-
-	return consumed;
+	return letters ? consumed : 0;
 }
 
 static int
-pretokletters(char *s, int rem)
-{
-	return pretoklettersrun(s, rem, 0);
-}
-
-static int
-pretoklettersm(char *s, int rem)
-{
-	return pretoklettersrun(s, rem, 1);
-}
-
-static int
-pretoknum1(char *s, int rem)
+pretoknum(char *s, int rem, int maxdigits)
 {
 	Rune r;
-	int n;
+	int consumed = 0, n, count = 0;
 
-	if(rem <= 0)
-		return 0;
-
-	n = chartorune(&r, s);
-	if(!isdigitrune(r))
-		return 0;
-
-	return n;
-}
-
-static int
-pretoknum3(char *s, int rem)
-{
-	Rune r;
-	int consumed, n, count;
-
-	consumed = 0;
-	count = 0;
-
-	while(rem > 0 && count < 3){
+	while(rem > 0 && count < maxdigits){
 		n = chartorune(&r, s);
 		if(!isdigitrune(r))
 			break;
 		advance(&consumed, &s, &rem, n);
 		count++;
 	}
-
 	return consumed;
 }
 
 static int
-pretokpunctrun(char *s, int rem, int allowmark)
+pretokpunct(char *s, int rem, int allowmark)
 {
 	Rune r;
-	int consumed, n, npunct;
+	int consumed = 0, n, npunct = 0;
 
-	consumed = 0;
-	if(rem > 0 && s[0] == ' '){
-		consumed++;
-		s++;
-		rem--;
-	}
+	if(rem > 0 && s[0] == ' ')
+		advance(&consumed, &s, &rem, 1);
 
-	npunct = 0;
 	while(rem > 0){
 		n = chartorune(&r, s);
 		if(isspacerune(r) || isalpharune(r) || isdigitrune(r) || (allowmark && ismarkrune(r)))
 			break;
-		consumed += n;
-		s += n;
-		rem -= n;
+		advance(&consumed, &s, &rem, n);
 		npunct++;
 	}
 
 	if(npunct == 0)
 		return 0;
 
-	while(rem > 0 && (s[0] == '\r' || s[0] == '\n')){
-		consumed++;
-		s++;
-		rem--;
-	}
+	while(rem > 0 && (s[0] == '\r' || s[0] == '\n'))
+		advance(&consumed, &s, &rem, 1);
 
 	return consumed;
 }
 
 static int
-pretokpunct(char *s, int rem)
-{
-	return pretokpunctrun(s, rem, 0);
-}
-
-static int
-pretokpunctm(char *s, int rem)
-{
-	return pretokpunctrun(s, rem, 1);
-}
-
-static int
-pretoknewline(char *s, int rem)
+pretoknewline(char *s, int rem, int arg)
 {
 	Rune r;
-	int consumed, n, hasnl;
+	int consumed = 0, n, hasnl = 0;
 
-	consumed = 0;
+	USED(arg);
 	while(rem > 0){
 		n = chartorune(&r, s);
 		if(!isspacerune(r) || s[0] == '\r' || s[0] == '\n')
@@ -349,85 +292,56 @@ pretoknewline(char *s, int rem)
 		advance(&consumed, &s, &rem, n);
 	}
 
-	hasnl = 0;
 	while(rem > 0 && (s[0] == '\r' || s[0] == '\n')){
 		advance(&consumed, &s, &rem, 1);
 		hasnl = 1;
 	}
 
-	if(!hasnl)
-		return 0;
-
-	return consumed;
+	return hasnl ? consumed : 0;
 }
 
 static int
-pretokspacetrail(char *s, int rem)
+pretokspace(char *s, int rem, int trail)
 {
 	Rune r;
-	char *p;
-	int consumed, n, lastn, rrem;
+	int consumed = 0, n, lastn = 0;
 
-	consumed = 0;
-	lastn = 0;
-	p = s;
-	rrem = rem;
-
-	while(rrem > 0){
-		n = chartorune(&r, p);
-		if(!isspacerune(r))
-			break;
-		lastn = n;
-		advance(&consumed, &p, &rrem, n);
-	}
-
-	if(consumed == 0)
-		return 0;
-
-	if(rrem > 0){
-		chartorune(&r, p);
-		if(!isspacerune(r))
-			return consumed - lastn;
-	}
-
-	return consumed;
-}
-
-static int
-pretokspace(char *s, int rem)
-{
-	Rune r;
-	int consumed, n;
-
-	consumed = 0;
 	while(rem > 0){
 		n = chartorune(&r, s);
 		if(!isspacerune(r))
 			break;
+		lastn = n;
 		advance(&consumed, &s, &rem, n);
 	}
 
+	if(consumed == 0)
+		return 0;
+	if(trail && rem > 0){
+		chartorune(&r, s);
+		if(!isspacerune(r))
+			return consumed - lastn;
+	}
 	return consumed;
 }
 
 static PretokRule pretokrules[] = {
-	{ PRETOK_CONTRACT,  pretokcontract },
-	{ PRETOK_LETTERS,   pretokletters },
-	{ PRETOK_LETTERSM,  pretoklettersm },
-	{ PRETOK_NUM1,      pretoknum1 },
-	{ PRETOK_NUM3,      pretoknum3 },
-	{ PRETOK_PUNCT,     pretokpunct },
-	{ PRETOK_PUNCTM,    pretokpunctm },
-	{ PRETOK_NEWLINE,   pretoknewline },
-	{ PRETOK_SPACETRAIL,pretokspacetrail },
-	{ PRETOK_SPACE,     pretokspace },
+	{ PRETOK_CONTRACT,   pretokcontract, 0 },
+	{ PRETOK_LETTERS,    pretokletters,  0 },
+	{ PRETOK_LETTERSM,   pretokletters,  1 },
+	{ PRETOK_NUM1,       pretoknum,      1 },
+	{ PRETOK_NUM3,       pretoknum,      3 },
+	{ PRETOK_PUNCT,      pretokpunct,    0 },
+	{ PRETOK_PUNCTM,     pretokpunct,    1 },
+	{ PRETOK_NEWLINE,    pretoknewline,  0 },
+	{ PRETOK_SPACETRAIL, pretokspace,    1 },
+	{ PRETOK_SPACE,      pretokspace,    0 },
 };
 
 int
 tchunk(AI *ai, char *text, Chunk *chunks, int maxchunks)
 {
 	char *p;
-	int rem, i, len, matched, nchunks;
+	int rem, i, len, nchunks;
 
 	assert(ai != nil && text != nil && chunks != nil);
 	assert(maxchunks > 0);
@@ -437,37 +351,25 @@ tchunk(AI *ai, char *text, Chunk *chunks, int maxchunks)
 	nchunks = 0;
 
 	while(*p != '\0' && rem > 0){
-		matched = 0;
+		len = 0;
 		for(i = 0; i < nelem(pretokrules); i++){
 			if((ai->pretokflags & pretokrules[i].flag) == 0)
 				continue;
-			len = pretokrules[i].match(p, rem);
-			if(len > 0){
-				if(nchunks >= maxchunks){
-					werrstr("chunk buffer overflow");
-					return -1;
-				}
-				chunks[nchunks].p = p;
-				chunks[nchunks].len = len;
-				nchunks++;
-				p += len;
-				rem -= len;
-				matched = 1;
+			len = pretokrules[i].match(p, rem, pretokrules[i].arg);
+			if(len > 0)
 				break;
-			}
 		}
-
-		if(!matched){
-			if(nchunks >= maxchunks){
-				werrstr("chunk buffer overflow");
-				return -1;
-			}
-			chunks[nchunks].p = p;
-			chunks[nchunks].len = 1;
-			nchunks++;
-			p += 1;
-			rem -= 1;
+		if(len <= 0)
+			len = 1;
+		if(nchunks >= maxchunks){
+			werrstr("chunk buffer overflow");
+			return -1;
 		}
+		chunks[nchunks].p = p;
+		chunks[nchunks].len = len;
+		nchunks++;
+		p += len;
+		rem -= len;
 	}
 
 	return nchunks;
@@ -476,7 +378,7 @@ tchunk(AI *ai, char *text, Chunk *chunks, int maxchunks)
 static int
 bpesearch(AI *ai, u32int id1, u32int id2, u32int *targetout)
 {
-	u32int start, end, v1;
+	u32int start, end;
 	uchar *p;
 
 	assert(ai != nil);
@@ -488,11 +390,10 @@ bpesearch(AI *ai, u32int id1, u32int id2, u32int *targetout)
 
 	while(start < end){
 		p = ai->merges + start * 12;
-		v1 = (u32int)p[0] | ((u32int)p[1]<<8) | ((u32int)p[2]<<16) | ((u32int)p[3]<<24);
-		if(v1 == id2){
+		if(GBIT32(p) == id2){
 			if(targetout != nil)
-				*targetout = (u32int)p[8] | ((u32int)p[9]<<8) | ((u32int)p[10]<<16) | ((u32int)p[11]<<24);
-			return (int)((u32int)p[4] | ((u32int)p[5]<<8) | ((u32int)p[6]<<16) | ((u32int)p[7]<<24));
+				*targetout = GBIT32(p + 8);
+			return (int)GBIT32(p + 4);
 		}
 		start += 1;
 	}

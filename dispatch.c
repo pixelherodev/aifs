@@ -28,11 +28,8 @@ void cattnaccbf16gqa(float **outs, u16int *vbase, float *probs, int nq, int npos
 float cattnsmvec(float *p, int n, float mval);
 
 void gemvbf16_avx2(Tensor *out, Tensor *w, Tensor *x);
-void vecaddf32_sse(Tensor *dst, Tensor *src);
 void vecaddf32_avx2(Tensor *dst, Tensor *src);
-void rmsnormf32_sse(Tensor *out, Tensor *in, Tensor *w, float scale);
 void rmsnormf32_avx2(Tensor *out, Tensor *in, Tensor *w, float scale);
-float vecsumsqf32_sse(Tensor *src);
 float vecsumsqf32_avx2(Tensor *src);
 void gdnconv_avx2(float *qkv, float *cs, float *cw, vlong convdim, vlong r0, vlong r1, vlong K);
 void gdnhead_avx2(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps);
@@ -57,45 +54,63 @@ v3q8prep(Tensor *w, Tensor *x, int colmask, uchar *raw, void **xq8s)
 }
 
 static void
-gemvq8k64_avx2(Tensor *out, Tensor *w, Tensor *x)
+v3dispatch(Tensor *w, float **outs, void **acts, int gsize, int nt)
 {
-	uchar raw[256 * sizeof(V3XAct) + 64];
-	float *outs[1] = { (float*)out->data };
-	void *xq8s[1];
-
-	if(!v3q8prep(w, x, 63, raw, xq8s)){
-		cgemvq8k64(out, w, x);
+	if(kernels.avx512vnni){
+		if(w->kind == Q8_K64)
+			v3q8k64_avx512(outs, w->data, acts, w->rows, w->cols, nt);
+		else if(w->kind == Q4_K128)
+			v3q4k128_avx512(outs, w->data, w->d, acts, w->rows, w->cols, gsize, v3lutq4u8, nt);
+		else if(w->kind == Z7_K128)
+			v3z7k128_avx512(outs, w->data, w->d, acts, w->rows, w->cols, gsize, v3lutz7u8, nt);
+		else if(w->kind == D2_5H_K64)
+			v3d25h_avx512(outs, w->data, w->d, acts, w->rows, w->cols, gsize, v3lut2d5hu16, nt);
+		else
+			sysfatal("v3dispatch: unexpected kind %d on AVX-512", w->kind);
 		return;
 	}
-	v3q8k64_avx2(outs, w->data, xq8s, w->rows, w->cols, 1);
+	if(w->kind == Q8_K64)
+		v3q8k64_avx2(outs, w->data, acts, w->rows, w->cols, nt);
+	else if(w->kind == Q4_K128)
+		v3q4k128_avx2(outs, w->data, w->d, acts, w->rows, w->cols, gsize, v3log5e8, v3q4basei8, v3q4sub4f, nt);
+	else if(w->kind == Z7_K128)
+		v3z7k128_avx2(outs, w->data, w->d, acts, w->rows, w->cols, gsize, v3log5e8, v3z7basei8, v3z7sub8f, nt);
+	else if(w->kind == D2_5H_K64)
+		v3d25h_actlut_avx2(outs, w->data, w->d, acts, w->rows, w->cols, gsize, v3log5e8, nt);
+	else
+		sysfatal("v3dispatch: unexpected kind %d on AVX2", w->kind);
 }
 
+static struct {
+	int kind;
+	int colmask;
+	void (*cfn)(Tensor*, Tensor*, Tensor*);
+} v3q8tab[] = {
+	{ Q8_K64,    63,  cgemvq8k64 },
+	{ Q4_K128,   127, cgemvq4k128 },
+	{ Z7_K128,   127, cgemvz7k128 },
+	{ D2_5H_K64, 63,  cgemvd25hk64 },
+};
+
 static void
-gemvq4k128_avx2(Tensor *out, Tensor *w, Tensor *x)
+gemvv3q8(Tensor *out, Tensor *w, Tensor *x)
 {
 	uchar raw[256 * sizeof(V3XAct) + 64];
 	float *outs[1] = { (float*)out->data };
 	void *xq8s[1];
+	int i;
 
-	if(!v3q8prep(w, x, 127, raw, xq8s)){
-		cgemvq4k128(out, w, x);
+	for(i = 0; i < nelem(v3q8tab); i++){
+		if(v3q8tab[i].kind != w->kind)
+			continue;
+		if(!v3q8prep(w, x, v3q8tab[i].colmask, raw, xq8s)){
+			v3q8tab[i].cfn(out, w, x);
+			return;
+		}
+		v3dispatch(w, outs, xq8s, v3gsize(w->cols), 1);
 		return;
 	}
-	v3q4k128_avx2(outs, w->data, w->d, xq8s, w->rows, w->cols, v3gsize(w->cols), v3log5e8, v3q4basei8, v3q4sub4f, 1);
-}
-
-static void
-gemvz7k128_avx2(Tensor *out, Tensor *w, Tensor *x)
-{
-	uchar raw[256 * sizeof(V3XAct) + 64];
-	float *outs[1] = { (float*)out->data };
-	void *xq8s[1];
-
-	if(!v3q8prep(w, x, 127, raw, xq8s)){
-		cgemvz7k128(out, w, x);
-		return;
-	}
-	v3z7k128_avx2(outs, w->data, w->d, xq8s, w->rows, w->cols, v3gsize(w->cols), v3log5e8, v3z7basei8, v3z7sub8f, 1);
+	sysfatal("gemvv3q8: unexpected kind %d", w->kind);
 }
 
 static void
@@ -111,62 +126,6 @@ gemvd25hk64_avx2(Tensor *out, Tensor *w, Tensor *x)
 	}
 	buildactlut2d5h(&al, (float*)x->data, w->cols);
 	v3d25h_actlut_avx2(outs, w->data, w->d, luts, w->rows, w->cols, v3gsize(w->cols), v3log5e8, 1);
-}
-
-static void
-gemvq8k64_avx512(Tensor *out, Tensor *w, Tensor *x)
-{
-	uchar raw[256 * sizeof(V3XAct) + 64];
-	float *outs[1] = { (float*)out->data };
-	void *xq8s[1];
-
-	if(!v3q8prep(w, x, 63, raw, xq8s)){
-		cgemvq8k64(out, w, x);
-		return;
-	}
-	v3q8k64_avx512(outs, w->data, xq8s, w->rows, w->cols, 1);
-}
-
-static void
-gemvq4k128_avx512(Tensor *out, Tensor *w, Tensor *x)
-{
-	uchar raw[256 * sizeof(V3XAct) + 64];
-	float *outs[1] = { (float*)out->data };
-	void *xq8s[1];
-
-	if(!v3q8prep(w, x, 127, raw, xq8s)){
-		cgemvq4k128(out, w, x);
-		return;
-	}
-	v3q4k128_avx512(outs, w->data, w->d, xq8s, w->rows, w->cols, v3gsize(w->cols), v3lutq4u8, 1);
-}
-
-static void
-gemvz7k128_avx512(Tensor *out, Tensor *w, Tensor *x)
-{
-	uchar raw[256 * sizeof(V3XAct) + 64];
-	float *outs[1] = { (float*)out->data };
-	void *xq8s[1];
-
-	if(!v3q8prep(w, x, 127, raw, xq8s)){
-		cgemvz7k128(out, w, x);
-		return;
-	}
-	v3z7k128_avx512(outs, w->data, w->d, xq8s, w->rows, w->cols, v3gsize(w->cols), v3lutz7u8, 1);
-}
-
-static void
-gemvd25hk64_avx512(Tensor *out, Tensor *w, Tensor *x)
-{
-	uchar raw[256 * sizeof(V3XAct) + 64];
-	float *outs[1] = { (float*)out->data };
-	void *xq8s[1];
-
-	if(!v3q8prep(w, x, 63, raw, xq8s)){
-		cgemvd25hk64(out, w, x);
-		return;
-	}
-	v3d25h_avx512(outs, w->data, w->d, xq8s, w->rows, w->cols, v3gsize(w->cols), v3lut2d5hu16, 1);
 }
 
 static void
@@ -187,30 +146,37 @@ vecaddscaled(float *dst, float *src, int n, float scale)
 		cvecaddscaled(dst, src, n, scale);
 }
 
+static int
+v3actkind(int wkind)
+{
+	if(!kernels.avx2)
+		return ACT_NONE;
+	if(wkind == D2_5H_K64 && !kernels.avx512vnni)
+		return ACT_V3LUT;
+	if(wkind == Q8_K64 || wkind == Q4_K128 || wkind == Z7_K128 || wkind == D2_5H_K64)
+		return ACT_V3Q8;
+	return ACT_NONE;
+}
+
 int
 actprepkind(int wkind, vlong cols, int *strideout)
 {
-	if(!kernels.avx2){
-		*strideout = 0;
-		return ACT_NONE;
-	}
-	if(wkind == D2_5H_K64 && !kernels.avx512vnni){
-		if((cols & 63) != 0 || cols > 4096){
-			*strideout = 0;
+	int kind;
+
+	*strideout = 0;
+	kind = v3actkind(wkind);
+	if(kind == ACT_V3LUT){
+		if((cols & 63) != 0 || cols > 4096)
 			return ACT_NONE;
-		}
 		*strideout = (cols <= 2048) ? (int)((272 + (cols >> 1) * 16 + 63) & ~63LL) : (int)sizeof(V3ActLut);
 		return ACT_V3LUT;
 	}
-	if(wkind == Q8_K64 || wkind == Q4_K128 || wkind == Z7_K128 || (wkind == D2_5H_K64 && kernels.avx512vnni)){
-		if((cols & 63) != 0 || ((cols + 127) >> 7) > 256){
-			*strideout = 0;
+	if(kind == ACT_V3Q8){
+		if((cols & 63) != 0 || ((cols + 127) >> 7) > 256)
 			return ACT_NONE;
-		}
 		*strideout = (int)(((cols + 127) >> 7) * (vlong)sizeof(V3XAct));
 		return ACT_V3Q8;
 	}
-	*strideout = 0;
 	return ACT_NONE;
 }
 
@@ -224,61 +190,11 @@ actprep(int actkind, void *dst, float *src, int cols)
 }
 
 static void
-v3dispatch(Tensor *w, float **outs, void **xq8s, int gsize, int nt)
-{
-	if(kernels.avx512vnni){
-		if(w->kind == Q8_K64)
-			v3q8k64_avx512(outs, w->data, xq8s, w->rows, w->cols, nt);
-		else if(w->kind == Q4_K128)
-			v3q4k128_avx512(outs, w->data, w->d, xq8s, w->rows, w->cols, gsize, v3lutq4u8, nt);
-		else if(w->kind == Z7_K128)
-			v3z7k128_avx512(outs, w->data, w->d, xq8s, w->rows, w->cols, gsize, v3lutz7u8, nt);
-		else if(w->kind == D2_5H_K64)
-			v3d25h_avx512(outs, w->data, w->d, xq8s, w->rows, w->cols, gsize, v3lut2d5hu16, nt);
-		else
-			sysfatal("gemmbatch: unexpected kind %d on AVX-512", w->kind);
-		return;
-	}
-	if(w->kind == Q8_K64)
-		v3q8k64_avx2(outs, w->data, xq8s, w->rows, w->cols, nt);
-	else if(w->kind == Q4_K128)
-		v3q4k128_avx2(outs, w->data, w->d, xq8s, w->rows, w->cols, gsize, v3log5e8, v3q4basei8, v3q4sub4f, nt);
-	else if(w->kind == Z7_K128)
-		v3z7k128_avx2(outs, w->data, w->d, xq8s, w->rows, w->cols, gsize, v3log5e8, v3z7basei8, v3z7sub8f, nt);
-	else
-		sysfatal("gemmbatch: unexpected kind %d on AVX2", w->kind);
-}
-
-static void
-gemmbatchlut(float **outs, Tensor *w, void **luts, int ntok)
-{
-	int off, c, k, gsize;
-	float *fouts[4];
-	void *fluts[4];
-
-	gsize = v3gsize(w->cols);
-	for(off = 0; off < ntok; off += 4){
-		c = ntok - off;
-		if(c > 4)
-			c = 4;
-		if(c == 1){
-			v3d25h_actlut_avx2(outs + off, w->data, w->d, luts + off, w->rows, w->cols, gsize, v3log5e8, 1);
-			continue;
-		}
-		for(k = 0; k < 4; k++){
-			fouts[k] = (k < c) ? outs[off + k] : outs[off];
-			fluts[k] = (k < c) ? luts[off + k] : luts[off];
-		}
-		v3d25h_actlut_avx2(fouts, w->data, w->d, fluts, w->rows, w->cols, gsize, v3log5e8, 4);
-	}
-}
-
-static void
-gemmbatchq8(float **outs, Tensor *w, void **xq8s, int ntok)
+gemmbatchv3(float **outs, Tensor *w, void **acts, int ntok)
 {
 	int off, c, k, gsize, step, nt;
 	float *fouts[8];
-	void *fxq8s[8];
+	void *facts[8];
 
 	gsize = v3gsize(w->cols);
 	step = (kernels.avx512vnni && ntok >= 5) ? 8 : 4;
@@ -287,26 +203,16 @@ gemmbatchq8(float **outs, Tensor *w, void **xq8s, int ntok)
 		if(c > step)
 			c = step;
 		if(c == 1){
-			v3dispatch(w, outs + off, xq8s + off, gsize, 1);
+			v3dispatch(w, outs + off, acts + off, gsize, 1);
 			continue;
 		}
 		nt = (c <= 4) ? 4 : 8;
 		for(k = 0; k < nt; k++){
 			fouts[k] = (k < c) ? outs[off + k] : outs[off];
-			fxq8s[k] = (k < c) ? xq8s[off + k] : xq8s[off];
+			facts[k] = (k < c) ? acts[off + k] : acts[off];
 		}
-		v3dispatch(w, fouts, fxq8s, gsize, nt);
+		v3dispatch(w, fouts, facts, gsize, nt);
 	}
-}
-
-static int
-actcompat(int actkind, int wkind)
-{
-	if(actkind == ACT_V3LUT)
-		return wkind == D2_5H_K64 && kernels.avx2 && !kernels.avx512vnni;
-	if(actkind == ACT_V3Q8)
-		return wkind == Q8_K64 || wkind == Q4_K128 || wkind == Z7_K128 || (wkind == D2_5H_K64 && kernels.avx512vnni);
-	return 0;
 }
 
 void
@@ -316,20 +222,11 @@ gemmbatch(float **outs, Tensor *w, float **xs, void **acts, int actkind, int nto
 	float *fouts[4], *fxs[4];
 	Tensor o, x;
 
-	if(acts != nil && actcompat(actkind, w->kind)){
-		if(actkind == ACT_V3LUT)
-			gemmbatchlut(outs, w, acts, ntok);
-		else
-			gemmbatchq8(outs, w, acts, ntok);
+	if(acts != nil && actkind != ACT_NONE && v3actkind(w->kind) == actkind){
+		gemmbatchv3(outs, w, acts, ntok);
 		return;
 	}
-	if(ntok == 1){
-		o = tensorvec(outs[0], F32, w->rows);
-		x = tensorvec(xs[0], F32, w->cols);
-		gemv(&o, w, &x);
-		return;
-	}
-	if(w->kind == BF16 && (w->cols & 31) == 0 && kernels.avx2){
+	if(ntok > 1 && w->kind == BF16 && (w->cols & 31) == 0 && kernels.avx2){
 		nblocks = w->cols >> 5;
 		step = (kernels.avx512bf16 && ntok >= 5) ? 8 : 4;
 		for(off = 0; off < ntok; off += step){
@@ -468,24 +365,6 @@ copynt(void *dst, void *src, int nbytes)
 		kernels.copynt(dst, src, nbytes);
 }
 
-void
-attndotbf16gqa(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale)
-{
-	if((nq & 3) != 0 || (dhead & 15) != 0)
-		cattndotbf16gqa(scores, qs, kbase, nq, npos, dhead, scale);
-	else
-		kernels.attndotbf16gqa(scores, qs, kbase, nq, npos, dhead, scale);
-}
-
-void
-attnaccbf16gqa(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead)
-{
-	if((nq & 1) != 0 || (dhead & 31) != 0)
-		cattnaccbf16gqa(outs, vbase, probs, nq, npos, dhead);
-	else
-		kernels.attnaccbf16gqa(outs, vbase, probs, nq, npos, dhead);
-}
-
 #ifdef ARCH6
 // Zen 1 and newer only.
 static void
@@ -534,15 +413,9 @@ dispatchinitbase(void)
 	kernels.attndotbf16gqa = cattndotbf16gqa;
 	kernels.attnaccbf16gqa = cattnaccbf16gqa;
 	kernels.attnsmvec = cattnsmvec;
-#ifdef ARCH6
-	kernels.vecadd[F32] = vecaddf32_sse;
-	kernels.rmsnorm[F32] = rmsnormf32_sse;
-	kernels.vecsumsq[F32] = vecsumsqf32_sse;
-#else
 	kernels.vecadd[F32] = cvecaddf32;
 	kernels.rmsnorm[F32] = crmsnormf32;
 	kernels.vecsumsq[F32] = cvecsumsqf32;
-#endif
 	kernels.gemv[BF16] = cgemvbf16;
 	kernels.gemv[F32] = cgemvf32;
 	kernels.gemv[Q8_K64] = cgemvq8k64;
@@ -560,9 +433,9 @@ dispatchinitavx2(void)
 {
 	kernels.avx2 = 1;
 	kernels.gemv[BF16] = gemvbf16_avx2;
-	kernels.gemv[Q8_K64] = gemvq8k64_avx2;
-	kernels.gemv[Q4_K128] = gemvq4k128_avx2;
-	kernels.gemv[Z7_K128] = gemvz7k128_avx2;
+	kernels.gemv[Q8_K64] = gemvv3q8;
+	kernels.gemv[Q4_K128] = gemvv3q8;
+	kernels.gemv[Z7_K128] = gemvv3q8;
 	kernels.gemv[D2_5H_K64] = gemvd25hk64_avx2;
 	kernels.swiglu = swiglu_avx2;
 	kernels.rmsnorm[F32] = rmsnormf32_avx2;
@@ -583,10 +456,7 @@ dispatchinitavx512(void)
 	Res r;
 
 	kernels.avx512vnni = 1;
-	kernels.gemv[Q8_K64] = gemvq8k64_avx512;
-	kernels.gemv[Q4_K128] = gemvq4k128_avx512;
-	kernels.gemv[Z7_K128] = gemvz7k128_avx512;
-	kernels.gemv[D2_5H_K64] = gemvd25hk64_avx512;
+	kernels.gemv[D2_5H_K64] = gemvv3q8;
 	kernels.gdnchunk = gdnchunk_avx512;
 	kernels.attndotbf16gqa = attndotbf16gqa_avx512;
 	kernels.attnaccbf16gqa = attnaccbf16gqa_avx512;

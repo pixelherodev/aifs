@@ -3,6 +3,18 @@
 #include "dat.h"
 #include "fns.h"
 
+static schar
+roundclamp127(float f)
+{
+	int q = (int)((f >= 0.0f) ? (f + 0.5f) : (f - 0.5f));
+
+	if(q > 127)
+		q = 127;
+	if(q < -127)
+		q = -127;
+	return (schar)q;
+}
+
 void
 quantizev3act(void *dst, float *src, int cols)
 {
@@ -33,11 +45,8 @@ quantizev3act(void *dst, float *src, int cols)
 			int xs = 0;
 			int base = half << 6;
 			for(i = 0; i < 64; i++){
-				float f = xr[base + i] * id;
-				int q = (int)((f >= 0.0f) ? (f + 0.5f) : (f - 0.5f));
-				if(q > 127) q = 127;
-				if(q < -127) q = -127;
-				xb[b].qs[base + i] = (schar)q;
+				schar q = roundclamp127(xr[base + i] * id);
+				xb[b].qs[base + i] = q;
 				xb[b].ax[base + i] = (uchar)((q < 0) ? -q : q);
 				xs += q;
 			}
@@ -74,13 +83,8 @@ buildactlut2d5h(void *dst, float *src, int cols)
 		al->d[b] = d;
 		invd = (am > 1e-15f) ? (127.0f / am) : 0.0f;
 		for(p = 0; p < 32; p++){
-			for(j = 0; j < 16; j++){
-				float f = tbuf[p][j] * invd;
-				int q = (int)((f >= 0.0f) ? (f + 0.5f) : (f - 0.5f));
-				if(q > 127) q = 127;
-				if(q < -127) q = -127;
-				outb[p * 16 + j] = (schar)q;
-			}
+			for(j = 0; j < 16; j++)
+				outb[p * 16 + j] = roundclamp127(tbuf[p][j] * invd);
 		}
 	}
 }
@@ -123,134 +127,20 @@ cgemvq8k64(Tensor *out, Tensor *w, Tensor *x)
 	}
 }
 
-void
-cgemvq4k128(Tensor *out, Tensor *w, Tensor *x)
-{
-	V3XAct xb[256];
-	uchar *wp = (uchar*)w->data;
-	float *o = (float*)out->data;
-	int gsize, ngroups, n128g, nrg = w->rows >> 4;
-	int rg, g, b, tile, p, r, c;
+typedef void (*V3BlockDot)(int *isum, uchar *wp, schar *xq);
 
-	assert((w->rows & 15) == 0 && (w->cols & 127) == 0 && (w->cols >> 7) <= 256);
-	v3geom(Q4_K128, w->rows, w->cols, &gsize, &ngroups, nil);
-	n128g = gsize >> 7;
-	quantizev3act(xb, (float*)x->data, w->cols);
-	for(rg = 0; rg < nrg; rg++){
-		float acc[16];
-		memset(acc, 0, sizeof(acc));
-		for(g = 0; g < ngroups; g++){
-			ushort *dp = w->d + ((vlong)rg * ngroups + g) * 16;
-			float dgrp[16];
-			for(r = 0; r < 16; r++)
-				dgrp[r] = bf16tof32(dp[r]);
-			for(b = 0; b < n128g; b++){
-				int bi = g * n128g + b;
-				uchar *ds = wp;
-				uchar *sub = wp + 16;
-				uchar *qp = wp + 32;
-				schar *xq = xb[bi].qs;
-				float xd = xb[bi].d[0];
-				int isum[16];
-				memset(isum, 0, sizeof(isum));
-				for(tile = 0; tile < 4; tile++){
-					for(p = 0; p < 4; p++){
-						uchar *sp = qp + (tile * 4 + p) * 64;
-						int ko = tile * 32 + (p << 3);
-						for(r = 0; r < 16; r++){
-							int sb = (sub[r] >> (tile * 2)) & 3;
-							for(c = 0; c < 4; c++){
-								uchar by = sp[r * 4 + c];
-								isum[r] += (int)v3q4sub2bi8[sb][by & 15] * (int)xq[ko + c];
-								isum[r] += (int)v3q4sub2bi8[sb][by >> 4] * (int)xq[ko + 4 + c];
-							}
-						}
-					}
-				}
-				for(r = 0; r < 16; r++)
-					acc[r] += (float)isum[r] * dgrp[r] * v3log5e8[ds[r]] * xd;
-				wp += 1056;
-			}
-		}
-		for(r = 0; r < 16; r++)
-			o[rg * 16 + r] = acc[r];
-	}
-}
-
-void
-cgemvz7k128(Tensor *out, Tensor *w, Tensor *x)
-{
-	V3XAct xb[256];
-	uchar *wp = (uchar*)w->data;
-	float *o = (float*)out->data;
-	int gsize, ngroups, n128g, nrg = w->rows >> 4;
-	int rg, g, b, tile, s, pr, r, c;
-
-	assert((w->rows & 15) == 0 && (w->cols & 127) == 0 && (w->cols >> 7) <= 256);
-	v3geom(Z7_K128, w->rows, w->cols, &gsize, &ngroups, nil);
-	n128g = gsize >> 7;
-	quantizev3act(xb, (float*)x->data, w->cols);
-	for(rg = 0; rg < nrg; rg++){
-		float acc[16];
-		memset(acc, 0, sizeof(acc));
-		for(g = 0; g < ngroups; g++){
-			ushort *dp = w->d + ((vlong)rg * ngroups + g) * 16;
-			float dgrp[16];
-			for(r = 0; r < 16; r++)
-				dgrp[r] = bf16tof32(dp[r]);
-			for(b = 0; b < n128g; b++){
-				int bi = g * n128g + b;
-				uchar *ds = wp;
-				uchar *subp = wp + 16;
-				uchar *qp = wp + 40;
-				ushort s12[16];
-				schar *xq = xb[bi].qs;
-				float xd = xb[bi].d[0];
-				int isum[16];
-				for(pr = 0; pr < 8; pr++){
-					u32int v24 = (u32int)subp[pr * 3] | ((u32int)subp[pr * 3 + 1] << 8) | ((u32int)subp[pr * 3 + 2] << 16);
-					s12[pr * 2] = (ushort)(v24 & 0xFFF);
-					s12[pr * 2 + 1] = (ushort)((v24 >> 12) & 0xFFF);
-				}
-				memset(isum, 0, sizeof(isum));
-				for(tile = 0; tile < 4; tile++){
-					for(s = 0; s < 8; s++){
-						uchar *sp = qp + (tile * 8 + s) * 24;
-						int ko = tile * 32 + (s << 2);
-						for(pr = 0; pr < 8; pr++){
-							u32int v24 = (u32int)sp[pr * 3] | ((u32int)sp[pr * 3 + 1] << 8) | ((u32int)sp[pr * 3 + 2] << 16);
-							int r0 = pr * 2, r1 = r0 + 1;
-							int sb0 = (s12[r0] >> (tile * 3)) & 7;
-							int sb1 = (s12[r1] >> (tile * 3)) & 7;
-							for(c = 0; c < 4; c++){
-								isum[r0] += (int)v3z7sub3bi8[sb0][(v24 >> (c * 3)) & 7] * (int)xq[ko + c];
-								isum[r1] += (int)v3z7sub3bi8[sb1][(v24 >> (12 + c * 3)) & 7] * (int)xq[ko + c];
-							}
-						}
-					}
-				}
-				for(r = 0; r < 16; r++)
-					acc[r] += (float)isum[r] * dgrp[r] * v3log5e8[ds[r]] * xd;
-				wp += 808;
-			}
-		}
-		for(r = 0; r < 16; r++)
-			o[rg * 16 + r] = acc[r];
-	}
-}
-
-void
-cgemvd25hk64(Tensor *out, Tensor *w, Tensor *x)
+static void
+v3cgemv(Tensor *out, Tensor *w, Tensor *x, int blkshift, int blkbytes, V3BlockDot dot)
 {
 	V3XAct xb[256];
 	uchar *wp = (uchar*)w->data;
 	float *o = (float*)out->data;
 	int gsize, ngroups, nbpg, nrg = w->rows >> 4;
-	int rg, g, b, s, r;
+	int rg, g, b, r;
 
-	assert((w->rows & 15) == 0 && (w->cols & 63) == 0 && ((w->cols + 127) >> 7) <= 256);
-	v3geom(D2_5H_K64, w->rows, w->cols, &gsize, &ngroups, nil);
-	nbpg = gsize >> 6;
+	assert((w->rows & 15) == 0 && (w->cols & ((1 << blkshift) - 1)) == 0 && ((w->cols + 127) >> 7) <= 256);
+	v3geom(w->kind, w->rows, w->cols, &gsize, &ngroups, nil);
+	nbpg = gsize >> blkshift;
 	quantizev3act(xb, (float*)x->data, w->cols);
 	for(rg = 0; rg < nrg; rg++){
 		float acc[16];
@@ -262,34 +152,117 @@ cgemvd25hk64(Tensor *out, Tensor *w, Tensor *x)
 				dgrp[r] = bf16tof32(dp[r]);
 			for(b = 0; b < nbpg; b++){
 				int bi = g * nbpg + b;
-				int sb = bi >> 1, half = bi & 1;
-				uchar *ds = wp;
-				uchar *qp = wp + 16;
-				schar *xq = xb[sb].qs + (half << 6);
-				float xd = xb[sb].d[half];
 				int isum[16];
-				memset(isum, 0, sizeof(isum));
-				for(s = 0; s < 16; s++){
-					uchar *sp = qp + s * 20;
-					u32int sg = (u32int)sp[16] | ((u32int)sp[17] << 8) | ((u32int)sp[18] << 16) | ((u32int)sp[19] << 24);
-					int ko = s << 2;
-					for(r = 0; r < 16; r++){
-						int k0 = sp[r] & 15;
-						int k1 = sp[r] >> 4;
-						int s0 = ((sg >> (r * 2)) & 1) ? -1 : 1;
-						int s1 = ((sg >> (r * 2 + 1)) & 1) ? -1 : 1;
-						isum[r] += s0 * ((int)v3d25hlut[k0][0] * (int)xq[ko + 0] + (int)v3d25hlut[k0][1] * (int)xq[ko + 1]);
-						isum[r] += s1 * ((int)v3d25hlut[k1][0] * (int)xq[ko + 2] + (int)v3d25hlut[k1][1] * (int)xq[ko + 3]);
-					}
+				schar *xq;
+				float xd;
+				if(blkshift == 6){
+					xq = xb[bi >> 1].qs + ((bi & 1) << 6);
+					xd = xb[bi >> 1].d[bi & 1];
+				}else{
+					xq = xb[bi].qs;
+					xd = xb[bi].d[0];
 				}
+				memset(isum, 0, sizeof(isum));
+				dot(isum, wp, xq);
 				for(r = 0; r < 16; r++)
-					acc[r] += (float)isum[r] * dgrp[r] * v3log5e8[ds[r]] * xd;
-				wp += 336;
+					acc[r] += (float)isum[r] * dgrp[r] * v3log5e8[wp[r]] * xd;
+				wp += blkbytes;
 			}
 		}
 		for(r = 0; r < 16; r++)
 			o[rg * 16 + r] = acc[r];
 	}
+}
+
+static void
+q4k128dot(int *isum, uchar *wp, schar *xq)
+{
+	uchar *sub = wp + 16, *qp = wp + 32;
+	int tile, p, r, c;
+
+	for(tile = 0; tile < 4; tile++){
+		for(p = 0; p < 4; p++){
+			uchar *sp = qp + (tile * 4 + p) * 64;
+			int ko = tile * 32 + (p << 3);
+			for(r = 0; r < 16; r++){
+				int sb = (sub[r] >> (tile * 2)) & 3;
+				for(c = 0; c < 4; c++){
+					uchar by = sp[r * 4 + c];
+					isum[r] += (int)v3q4sub2bi8[sb][by & 15] * (int)xq[ko + c];
+					isum[r] += (int)v3q4sub2bi8[sb][by >> 4] * (int)xq[ko + 4 + c];
+				}
+			}
+		}
+	}
+}
+
+static void
+z7k128dot(int *isum, uchar *wp, schar *xq)
+{
+	uchar *subp = wp + 16, *qp = wp + 40;
+	ushort s12[16];
+	int tile, s, pr, c;
+
+	for(pr = 0; pr < 8; pr++){
+		u32int v24 = (u32int)subp[pr * 3] | ((u32int)subp[pr * 3 + 1] << 8) | ((u32int)subp[pr * 3 + 2] << 16);
+		s12[pr * 2] = (ushort)(v24 & 0xFFF);
+		s12[pr * 2 + 1] = (ushort)((v24 >> 12) & 0xFFF);
+	}
+	for(tile = 0; tile < 4; tile++){
+		for(s = 0; s < 8; s++){
+			uchar *sp = qp + (tile * 8 + s) * 24;
+			int ko = tile * 32 + (s << 2);
+			for(pr = 0; pr < 8; pr++){
+				u32int v24 = (u32int)sp[pr * 3] | ((u32int)sp[pr * 3 + 1] << 8) | ((u32int)sp[pr * 3 + 2] << 16);
+				int r0 = pr * 2, r1 = r0 + 1;
+				int sb0 = (s12[r0] >> (tile * 3)) & 7;
+				int sb1 = (s12[r1] >> (tile * 3)) & 7;
+				for(c = 0; c < 4; c++){
+					isum[r0] += (int)v3z7sub3bi8[sb0][(v24 >> (c * 3)) & 7] * (int)xq[ko + c];
+					isum[r1] += (int)v3z7sub3bi8[sb1][(v24 >> (12 + c * 3)) & 7] * (int)xq[ko + c];
+				}
+			}
+		}
+	}
+}
+
+static void
+d25hk64dot(int *isum, uchar *wp, schar *xq)
+{
+	uchar *qp = wp + 16;
+	int s, r;
+
+	for(s = 0; s < 16; s++){
+		uchar *sp = qp + s * 20;
+		u32int sg = (u32int)sp[16] | ((u32int)sp[17] << 8) | ((u32int)sp[18] << 16) | ((u32int)sp[19] << 24);
+		int ko = s << 2;
+		for(r = 0; r < 16; r++){
+			int k0 = sp[r] & 15;
+			int k1 = sp[r] >> 4;
+			int s0 = ((sg >> (r * 2)) & 1) ? -1 : 1;
+			int s1 = ((sg >> (r * 2 + 1)) & 1) ? -1 : 1;
+			isum[r] += s0 * ((int)v3d25hlut[k0][0] * (int)xq[ko + 0] + (int)v3d25hlut[k0][1] * (int)xq[ko + 1]);
+			isum[r] += s1 * ((int)v3d25hlut[k1][0] * (int)xq[ko + 2] + (int)v3d25hlut[k1][1] * (int)xq[ko + 3]);
+		}
+	}
+}
+
+void
+cgemvq4k128(Tensor *out, Tensor *w, Tensor *x)
+{
+	v3cgemv(out, w, x, 7, 1056, q4k128dot);
+}
+
+void
+cgemvz7k128(Tensor *out, Tensor *w, Tensor *x)
+{
+	v3cgemv(out, w, x, 7, 808, z7k128dot);
+}
+
+void
+cgemvd25hk64(Tensor *out, Tensor *w, Tensor *x)
+{
+	v3cgemv(out, w, x, 6, 336, d25hk64dot);
 }
 
 float
@@ -319,8 +292,6 @@ crmsnormbf16(Tensor *out, Tensor *in, Tensor *w, float scale)
 	float *o, *x;
 	ushort *w16;
 	int i, d;
-	u32int u;
-	float wf;
 
 	assert(out != nil && out->data != nil);
 	assert(in != nil && in->data != nil);
@@ -332,11 +303,8 @@ crmsnormbf16(Tensor *out, Tensor *in, Tensor *w, float scale)
 	d = in->rows * in->cols;
 	assert(d > 0);
 
-	for(i = 0; i < d; i++){
-		u = (u32int)w16[i] << 16;
-		wf = *(float*)&u;
-		o[i] = x[i] * wf * scale;
-	}
+	for(i = 0; i < d; i++)
+		o[i] = x[i] * bf16tof32(w16[i]) * scale;
 }
 
 void
@@ -362,10 +330,9 @@ crmsnormf32(Tensor *out, Tensor *in, Tensor *w, float scale)
 void
 cgemvbf16(Tensor *out, Tensor *w, Tensor *x)
 {
-	float *o, *xptr, sum, val;
+	float *o, *xptr, sum;
 	ushort *w16, *wrow;
 	int r, c, rows, cols;
-	u32int u;
 
 	assert(out != nil && out->data != nil);
 	assert(w != nil && w->data != nil);
@@ -380,11 +347,8 @@ cgemvbf16(Tensor *out, Tensor *w, Tensor *x)
 	for(r = 0; r < rows; r++){
 		wrow = w16 + (vlong)r * cols;
 		sum = 0.0f;
-		for(c = 0; c < cols; c++){
-			u = (u32int)wrow[c] << 16;
-			val = *(float*)&u;
-			sum += val * xptr[c];
-		}
+		for(c = 0; c < cols; c++)
+			sum += bf16tof32(wrow[c]) * xptr[c];
 		o[r] = sum;
 	}
 }
@@ -548,17 +512,14 @@ cattndotbf16gqa(float *scores, float **qs, u16int *kbase, int nq, int npos, int 
 	int p, q, d;
 	u16int *kp;
 	float *qp, sum;
-	union { u32int u; float f; } cv;
 
 	for(p = 0; p < npos; p++){
 		kp = kbase + (vlong)p * dhead;
 		for(q = 0; q < nq; q++){
 			qp = qs[q];
 			sum = 0.0f;
-			for(d = 0; d < dhead; d++){
-				cv.u = (u32int)kp[d] << 16;
-				sum += qp[d] * cv.f;
-			}
+			for(d = 0; d < dhead; d++)
+				sum += qp[d] * bf16tof32(kp[d]);
 			scores[(vlong)q * npos + p] = sum * scale;
 		}
 	}
@@ -570,17 +531,14 @@ cattnaccbf16gqa(float **outs, u16int *vbase, float *probs, int nq, int npos, int
 	int p, q, d;
 	u16int *vp;
 	float *op, w;
-	union { u32int u; float f; } cv;
 
 	for(p = 0; p < npos; p++){
 		vp = vbase + (vlong)p * dhead;
 		for(q = 0; q < nq; q++){
 			w = probs[(vlong)q * npos + p];
 			op = outs[q];
-			for(d = 0; d < dhead; d++){
-				cv.u = (u32int)vp[d] << 16;
-				op[d] += w * cv.f;
-			}
+			for(d = 0; d < dhead; d++)
+				op[d] += w * bf16tof32(vp[d]);
 		}
 	}
 }

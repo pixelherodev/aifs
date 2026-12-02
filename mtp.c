@@ -239,18 +239,13 @@ mtpstep(int tid, int nactive)
 		metricstep(tid, M_MTPFC, s, nil, &w0, 0);
 	}
 
-	if(gpu.mtp != nil && gpu.mtp(s, tid, nactive, &localsense)){
-		pool.donegen[tid] = pool.taskgen;
+	if(gpu.mtp != nil && gpu.mtp(s, tid, nactive, &localsense))
 		return;
-	}
 
 	for(l = 0; l < (int)ai->mtp_nlayers; l++){
 		lw = &ai->mtp_layers[l];
 		loff = (vlong)l * ai->maxseq * kvdim;
-		normstep(&st->xb, &st->x, &lw->rmsattweight, pool.ntokens, tid, nactive, &localsense);
-		attnstep(s, lw, &s->mtp_kcache, &s->mtp_vcache, loff, tid, nactive, &localsense);
-		normstep(&st->xb, &st->x, &lw->rmsffnweight, pool.ntokens, tid, nactive, &localsense);
-		ffnstep(s, lw, tid, nactive, &localsense);
+		fullattnlayerstep(s, lw, &s->mtp_kcache, &s->mtp_vcache, loff, tid, nactive, &localsense);
 	}
 
 	if(!pool.mtp_prefill){
@@ -261,7 +256,6 @@ mtpstep(int tid, int nactive)
 			memmove(pool.mtp_h_out, xblast.data, (ulong)dim * sizeof(float));
 		clsstep(s, (float*)st->logits.data, &xblast, 1, tid, nactive, &localsense);
 	}
-	pool.donegen[tid] = pool.taskgen;
 }
 
 static void
@@ -348,21 +342,21 @@ aiprefill(AISession *s, u32int *tokens, int ntokens)
 static u32int
 draftcpupick(float *lg, u32int pend, u32int sstart, u32int nvocab, int wantp1, float *p1out)
 {
-	u32int i, best = 0;
+	u32int r[2][2] = { { 0, pend }, { sstart, nvocab } }, i, best = 0;
 	float maxv = lg[0], cut, sumexp = 0.0f;
+	int k;
 
-	for(i = 1; i < pend; i++)
-		if(lg[i] > maxv){ maxv = lg[i]; best = i; }
-	for(i = sstart; i < nvocab; i++)
-		if(lg[i] > maxv){ maxv = lg[i]; best = i; }
+	for(k = 0; k < 2; k++){
+		for(i = r[k][0]; i < r[k][1]; i++)
+			if(lg[i] > maxv){ maxv = lg[i]; best = i; }
+	}
 	if(wantp1){
 		cut = maxv - 12.0f;
-		for(i = 0; i < pend; i++)
-			if(lg[i] > cut)
-				sumexp += (float)exp((double)(lg[i] - maxv));
-		for(i = sstart; i < nvocab; i++)
-			if(lg[i] > cut)
-				sumexp += (float)exp((double)(lg[i] - maxv));
+		for(k = 0; k < 2; k++){
+			for(i = r[k][0]; i < r[k][1]; i++)
+				if(lg[i] > cut)
+					sumexp += (float)exp((double)(lg[i] - maxv));
+		}
 		*p1out = (sumexp > 0.0f) ? (1.0f / sumexp) : 1.0f;
 	}
 	return best;
@@ -536,32 +530,22 @@ aistep(AISession *s)
 {
 	AI *ai = s->ai;
 	u32int tok[MTP_MAX_DRAFT + 1];
-	int k, ndraft;
+	int usemtp, k, ndraft;
 
 	assert(s != nil && s->pos > 0 && s->pos < ai->maxseq);
 	if(s->mtp_qhead < s->mtp_qtail)
 		return (vlong)s->mtp_queue[s->mtp_qhead++];
 
-	if(ai->mtp_nlayers <= 0 || s->mtp_k <= 0 || !s->mtp_h_valid){
-		tok[0] = aisample(s);
-		if(tok[0] == ai->eos || tok[0] == ai->imend)
-			return (vlong)tok[0];
-		rephistpush(s, tok[0]);
-		if(aiforward(s, &tok[0], 1, s->pos) == nil)
-			return -1;
-		s->pos++;
-		return (vlong)tok[0];
-	}
-
-	tok[0] = s->mtp_has_pending ? s->mtp_pending_tok : aisample(s);
+	usemtp = (ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid);
+	tok[0] = (usemtp && s->mtp_has_pending) ? s->mtp_pending_tok : aisample(s);
 	s->mtp_has_pending = 0;
 	if(tok[0] == ai->eos || tok[0] == ai->imend)
 		return (vlong)tok[0];
 	rephistpush(s, tok[0]);
-	if(indraftgap(ai, s->draftvocab, tok[0]))
+	if(usemtp && indraftgap(ai, s->draftvocab, tok[0]))
 		s->mtpbypass = 1;
 
-	k = s->mtp_k;
+	k = usemtp ? s->mtp_k : 0;
 	if(k > MTP_MAX_DRAFT)
 		k = MTP_MAX_DRAFT;
 	if((int)(s->pos + 1 + k) > (int)ai->maxseq)
@@ -570,7 +554,8 @@ aistep(AISession *s)
 		if(aiforward(s, &tok[0], 1, s->pos) == nil)
 			return -1;
 		s->pos++;
-		s->mtp_pos = (int)s->pos - 1;
+		if(usemtp)
+			s->mtp_pos = (int)s->pos - 1;
 		return (vlong)tok[0];
 	}
 

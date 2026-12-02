@@ -276,6 +276,7 @@ float v3q4sub4f[4];
 float v3z7sub8f[8];
 float v3d25hcx[16];
 float v3d25hcy[16];
+float v3d25hcnorm2[16];
 static int v3lutsready;
 
 void
@@ -307,6 +308,7 @@ v3lutsinit(void)
 		v3lut2d5hu16[16 + i] = (ushort)((uchar)(-c0 + 128) | ((ushort)(uchar)(-c1 + 128) << 8));
 		v3d25hcx[i] = (float)c0;
 		v3d25hcy[i] = (float)c1;
+		v3d25hcnorm2[i] = (float)(c0 * c0 + c1 * c1);
 	}
 	v3q4sub4f[0] = 75.0f / 127.0f;
 	v3q4sub4f[1] = 93.0f / 127.0f;
@@ -329,37 +331,30 @@ v3gsize(int cols)
 	return cols;
 }
 
+static struct {
+	int colshift;
+	int blkbytes;
+	int hasd;
+} v3geomtab[Nkind] = {
+	[Q8_K64]    = { 6, 1056, 0 },
+	[Q4_K128]   = { 7, 1056, 1 },
+	[Z7_K128]   = { 7,  808, 1 },
+	[D2_5H_K64] = { 6,  336, 1 },
+};
+
 void
 v3geom(int kind, int rows, int cols, int *gsizeout, int *ngroupsout, vlong *blkbytesout)
 {
-	int gsize, ngroups;
-	vlong nblk, bsz;
+	int gsize;
 
+	assert(kind >= 0 && kind < Nkind && v3geomtab[kind].blkbytes > 0);
 	gsize = v3gsize(cols);
-	if(kind == Q8_K64){
-		nblk = (vlong)cols >> 6;
-		bsz = 1056;
-		ngroups = 0;
-	} else if(kind == Q4_K128){
-		nblk = (vlong)cols >> 7;
-		bsz = 1056;
-		ngroups = (cols > 0 && gsize > 0) ? (cols / gsize) : 0;
-	} else if(kind == Z7_K128){
-		nblk = (vlong)cols >> 7;
-		bsz = 808;
-		ngroups = (cols > 0 && gsize > 0) ? (cols / gsize) : 0;
-	} else {
-		assert(kind == D2_5H_K64);
-		nblk = (vlong)cols >> 6;
-		bsz = 336;
-		ngroups = (cols > 0 && gsize > 0) ? (cols / gsize) : 0;
-	}
 	if(gsizeout != nil)
 		*gsizeout = gsize;
 	if(ngroupsout != nil)
-		*ngroupsout = ngroups;
+		*ngroupsout = (v3geomtab[kind].hasd && cols > 0 && gsize > 0) ? (cols / gsize) : 0;
 	if(blkbytesout != nil)
-		*blkbytesout = ((vlong)rows >> 4) * nblk * bsz;
+		*blkbytesout = ((vlong)rows >> 4) * ((vlong)cols >> v3geomtab[kind].colshift) * v3geomtab[kind].blkbytes;
 }
 
 int

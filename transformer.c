@@ -95,36 +95,23 @@ wcls1(float *logits, AI *ai, Tensor *xb, int tid)
 }
 
 static void
-wclsbatchband(float *logits, Tensor *band, int b0, int b1, float *xbdata, int ntokens,
+wclsbatchband(float *logits, Tensor *band, int b0, int b1, float *xbdata,
 	int nvocab, int dim, int actkind, void **acts, int tid)
 {
-	float *outs[GEMM_CHUNK], *xs[GEMM_CHUNK];
-	Tensor ws, wslice;
-	int s0, s1, off, cnt, k;
+	Tensor ws, wslice, outt, in;
+	int s0, s1;
 
 	if(b1 <= b0)
 		return;
 	ws = tensorshard(band, tid, b0, b1);
+	outt = tensorvec(logits, F32, nvocab);
+	in = tensorvec(xbdata, F32, dim);
 	for(s0 = 0; s0 < ws.rows; s0 += CLSVSTRIP){
 		s1 = s0 + CLSVSTRIP;
 		if(s1 > ws.rows)
 			s1 = ws.rows;
 		wslice = tensorslicerows(&ws, s0, s1);
-		if(actkind != ACT_NONE){
-			for(k = 0; k < ntokens; k++)
-				outs[k] = logits + (vlong)k * nvocab + b0 + s0;
-			gemmbatch(outs, &wslice, nil, acts, actkind, ntokens);
-		} else {
-			for(off = 0; off < ntokens; off += GEMM_CHUNK){
-				cnt = ntokens - off;
-				if(cnt > GEMM_CHUNK) cnt = GEMM_CHUNK;
-				for(k = 0; k < cnt; k++){
-					xs[k] = xbdata + (vlong)(off + k) * dim;
-					outs[k] = logits + (vlong)(off + k) * nvocab + b0 + s0;
-				}
-				gemmbatch(outs, &wslice, xs, nil, ACT_NONE, cnt);
-			}
-		}
+		matmuldispatch(&wslice, &outt, b0 + s0, nvocab, &in, dim, actkind, acts);
 	}
 }
 
@@ -147,25 +134,23 @@ wclsbatch(float *logits, AI *ai, float *xbdata, int ntokens, int nvocab, int dim
 		}
 	}
 
-	wclsbatchband(logits, &ai->wclslo, b->clsa0, b->clsa1, xbdata, ntokens, nvocab, dim, actkind, acts, tid);
-	wclsbatchband(logits, &ai->wclshi, b->clsb0, b->clsb1, xbdata, ntokens, nvocab, dim, actkind, acts, tid);
+	wclsbatchband(logits, &ai->wclslo, b->clsa0, b->clsa1, xbdata, nvocab, dim, actkind, acts, tid);
+	wclsbatchband(logits, &ai->wclshi, b->clsb0, b->clsb1, xbdata, nvocab, dim, actkind, acts, tid);
 }
 
 void
 clsstep(AISession *s, float *logits, Tensor *xb, int ntokens, int tid, int nactive, int *localsense)
 {
 	AI *ai = s->ai;
-	uvlong t0, t1;
-	vlong w0 = 0;
+	uvlong t;
+	vlong w0 = wallstart(tid);
 
-	w0 = wallstart(tid);
-	cycles(&t0);
+	cycles(&t);
 	if(ntokens > 1)
 		wclsbatch(logits, ai, (float*)xb->data, ntokens, ai->nvocab, (int)ai->dmodel, tid);
 	else
 		wcls1(logits, ai, xb, tid);
-	cycles(&t1);
-	pool.metrics[tid].cyclescls += (t1 - t0);
+	cycleadd(&pool.metrics[tid].cyclescls, t);
 
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].synccls);
 	metricstep(tid, M_CLS, s, nil, &w0, ntokens);
@@ -196,7 +181,7 @@ normsplit(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive,
 	int r0 = b->r0, r1 = b->r1, dim = in->cols;
 	int base, nb, t;
 	Tensor insub, outsub, wsub;
-	uvlong t0, t1;
+	uvlong c0;
 
 	for(base = 0; base < ntokens; base += 16){
 		nb = ntokens - base;
@@ -205,13 +190,12 @@ normsplit(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive,
 		if(tid == 0)
 			pool.rmsnbatch = nb;
 		if(r1 > r0){
-			cycles(&t0);
+			cycles(&c0);
 			for(t = 0; t < nb; t++){
 				insub = tensorvec((float*)in->data + ((vlong)(base + t) * dim) + r0, F32, r1 - r0);
 				pool.rmsss[tid].ss[t] = vecsumsq(&insub);
 			}
-			cycles(&t1);
-			pool.metrics[tid].cyclesnorm += (t1 - t0);
+			cycleadd(&pool.metrics[tid].cyclesnorm, c0);
 		} else {
 			for(t = 0; t < nb; t++)
 				pool.rmsss[tid].ss[t] = 0.0f;
@@ -221,14 +205,13 @@ normsplit(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive,
 
 		if(r1 > r0){
 			wsub = tensorslicevec(w, r0, r1 - r0);
-			cycles(&t0);
+			cycles(&c0);
 			for(t = 0; t < nb; t++){
 				insub  = tensorvec((float*)in->data + ((vlong)(base + t) * dim) + r0, F32, r1 - r0);
 				outsub = tensorvec((float*)out->data + ((vlong)(base + t) * dim) + r0, F32, r1 - r0);
 				rmsnorm(&outsub, &insub, &wsub, pool.rmsscale[t]);
 			}
-			cycles(&t1);
-			pool.metrics[tid].cyclesnorm += (t1 - t0);
+			cycleadd(&pool.metrics[tid].cyclesnorm, c0);
 		}
 		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 	}
@@ -238,8 +221,8 @@ void
 normstep(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive, int *localsense)
 {
 	int t, dim = in->cols;
-	uvlong t0, t1;
-	vlong w0 = 0;
+	uvlong c0;
+	vlong w0;
 
 	assert(out != nil && out->data != nil);
 	assert(in != nil && in->data != nil);
@@ -254,18 +237,27 @@ normstep(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive, 
 			Tensor insub  = tensorvec((float*)in->data + ((vlong)t * dim), F32, dim);
 			Tensor outsub = tensorvec((float*)out->data + ((vlong)t * dim), F32, dim);
 			float ss, scale;
-			cycles(&t0);
+			cycles(&c0);
 			ss = vecsumsq(&insub);
 			scale = 1.0f / (float)sqrt((double)ss * invdim + (double)eps);
 			rmsnorm(&outsub, &insub, w, scale);
-			cycles(&t1);
-			pool.metrics[tid].cyclesnorm += (t1 - t0);
+			cycleadd(&pool.metrics[tid].cyclesnorm, c0);
 		}
 		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 	} else {
 		normsplit(out, in, w, ntokens, tid, nactive, localsense);
 	}
 	metricnorm(tid, w, ntokens, &w0);
+}
+
+void
+fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff,
+	int tid, int nactive, int *localsense)
+{
+	normstep(&s->state.xb, &s->state.x, &lw->rmsattweight, pool.ntokens, tid, nactive, localsense);
+	attnstep(s, lw, kcache, vcache, loff, tid, nactive, localsense);
+	normstep(&s->state.xb, &s->state.x, &lw->rmsffnweight, pool.ntokens, tid, nactive, localsense);
+	ffnstep(s, lw, tid, nactive, localsense);
 }
 
 static void
@@ -275,15 +267,15 @@ layerstep(AISession *s, int layer, int tid, int nactive, int *localsense)
 	LayerWeights *lw = &ai->layers[layer];
 	vlong kvdim = (vlong)ai->nkvheads * ai->dhead, loff;
 
-	normstep(&s->state.xb, &s->state.x, &lw->rmsattweight, pool.ntokens, tid, nactive, localsense);
 	if(ai->layer_types[layer] == LAYER_LINEAR_ATTN){
+		normstep(&s->state.xb, &s->state.x, &lw->rmsattweight, pool.ntokens, tid, nactive, localsense);
 		deltanetstep(s, lw, s->state.gdn_idx[layer], tid, nactive, localsense);
-	} else {
-		loff = (vlong)s->state.full_idx[layer] * ai->maxseq * kvdim;
-		attnstep(s, lw, &s->kcache, &s->vcache, loff, tid, nactive, localsense);
+		normstep(&s->state.xb, &s->state.x, &lw->rmsffnweight, pool.ntokens, tid, nactive, localsense);
+		ffnstep(s, lw, tid, nactive, localsense);
+		return;
 	}
-	normstep(&s->state.xb, &s->state.x, &lw->rmsffnweight, pool.ntokens, tid, nactive, localsense);
-	ffnstep(s, lw, tid, nactive, localsense);
+	loff = (vlong)s->state.full_idx[layer] * ai->maxseq * kvdim;
+	fullattnlayerstep(s, lw, &s->kcache, &s->vcache, loff, tid, nactive, localsense);
 }
 
 static void
@@ -333,8 +325,9 @@ warmupgdn(AISession *s, ThreadBounds *b, int nbak, int tid, int nactive)
 	AI *ai = s->ai;
 	AIRunState *st = &s->state;
 	int nvheads = ai->linear_nvheads, dv = ai->linear_d_v, dk = dv, l, t;
+	int nunit, u0, u1;
 	vlong statesz = (vlong)st->gdn_state.rows * st->gdn_state.cols;
-	vlong convsz = (vlong)st->gdn_conv.rows * st->gdn_conv.cols;
+	vlong convsz = (vlong)st->gdn_conv.rows * st->gdn_conv.cols, unitsz;
 
 	if(tid == 0 && nbak > 0){
 		if(s->gdn_state_bak != nil)
@@ -347,28 +340,25 @@ warmupgdn(AISession *s, ThreadBounds *b, int nbak, int tid, int nactive)
 		touchrange((uchar*)s->gdn_conv_bak, (uchar*)(s->gdn_conv_bak + (vlong)nbak * convsz));
 
 	if(dv >= 32 && (dv & 31) == 0){
-		int tot = nvheads * (dv >> 5);
-		int idx0 = (tid * tot) / nactive, idx1 = ((tid + 1) * tot) / nactive;
-		vlong panelsz = (vlong)dk * 32;
-		for(l = 0; l < st->nlinear; l++){
-			vlong off0 = ((vlong)l * tot + idx0) * panelsz;
-			vlong off1 = ((vlong)l * tot + idx1) * panelsz;
-			touchrange((uchar*)((float*)st->gdn_state.data + off0), (uchar*)((float*)st->gdn_state.data + off1));
-			for(t = 0; s->gdn_state_bak != nil && t < nbak; t++)
-				touchrange((uchar*)(s->gdn_state_bak + (vlong)t * statesz + off0),
-					(uchar*)(s->gdn_state_bak + (vlong)t * statesz + off1));
-		}
-		return;
+		nunit = nvheads * (dv >> 5);
+		u0 = (tid * nunit) / nactive;
+		u1 = ((tid + 1) * nunit) / nactive;
+		unitsz = (vlong)dk * 32;
+	} else {
+		nunit = nvheads;
+		u0 = b->gdn_h0;
+		u1 = b->gdn_h1;
+		unitsz = (vlong)dk * dv;
 	}
-	if(b->gdn_h1 > b->gdn_h0){
-		for(l = 0; l < st->nlinear; l++){
-			vlong off0 = ((vlong)l * nvheads + b->gdn_h0) * dk * dv;
-			vlong off1 = ((vlong)l * nvheads + b->gdn_h1) * dk * dv;
-			touchrange((uchar*)((float*)st->gdn_state.data + off0), (uchar*)((float*)st->gdn_state.data + off1));
-			for(t = 0; s->gdn_state_bak != nil && t < nbak; t++)
-				touchrange((uchar*)(s->gdn_state_bak + (vlong)t * statesz + off0),
-					(uchar*)(s->gdn_state_bak + (vlong)t * statesz + off1));
-		}
+	if(u1 <= u0)
+		return;
+	for(l = 0; l < st->nlinear; l++){
+		vlong off0 = ((vlong)l * nunit + u0) * unitsz;
+		vlong off1 = ((vlong)l * nunit + u1) * unitsz;
+		touchrange((uchar*)((float*)st->gdn_state.data + off0), (uchar*)((float*)st->gdn_state.data + off1));
+		for(t = 0; s->gdn_state_bak != nil && t < nbak; t++)
+			touchrange((uchar*)(s->gdn_state_bak + (vlong)t * statesz + off0),
+				(uchar*)(s->gdn_state_bak + (vlong)t * statesz + off1));
 	}
 }
 
@@ -377,26 +367,15 @@ warmupstate(AISession *s, ThreadBounds *b, int tid, int nactive)
 {
 	AI *ai = s->ai;
 	AIRunState *st = &s->state;
-	int ntouch = MTP_MAX_DRAFT + 1;
-	int nbak = (s->mtp_k > 0) ? MTP_MAX_DRAFT : 0;
+	int ntouch = MTP_MAX_DRAFT + 1, nbak = (s->mtp_k > 0) ? MTP_MAX_DRAFT : 0, i;
+	Tensor *ts[] = {
+		&st->x, &st->xb, &st->xb2, &st->q, &st->k, &st->v, &st->qg, &st->hb, &st->hb2,
+		&st->moe_logits, &st->moe_hb, &st->gdn_qkv, &st->gdn_z, &st->gdn_b, &st->gdn_a, &st->gdn_y,
+	};
 
-	touchrows(&st->x, ntouch);
-	touchrows(&st->xb, ntouch);
-	touchrows(&st->xb2, ntouch);
-	touchrows(&st->q, ntouch);
-	touchrows(&st->k, ntouch);
-	touchrows(&st->v, ntouch);
-	touchrows(&st->qg, ntouch);
-	touchrows(&st->hb, ntouch);
-	touchrows(&st->hb2, ntouch);
+	for(i = 0; i < nelem(ts); i++)
+		touchrows(ts[i], ntouch);
 	touchrows(&st->logits, st->logits.rows);
-	touchrows(&st->moe_logits, ntouch);
-	touchrows(&st->moe_hb, ntouch);
-	touchrows(&st->gdn_qkv, ntouch);
-	touchrows(&st->gdn_z, ntouch);
-	touchrows(&st->gdn_b, ntouch);
-	touchrows(&st->gdn_a, ntouch);
-	touchrows(&st->gdn_y, ntouch);
 
 	if(st->attno != nil)
 		touchrange((uchar*)st->attno, (uchar*)st->attno + (vlong)nactive * ntouch * ai->nheads * ai->dhead * sizeof(float));
@@ -446,7 +425,7 @@ aiwarmup(AISession *s)
 	pool.taskmode = TASK_WARMUP;
 	warmturn = 0;
 	poolsetgenerating(1);
-	boundsinit(s, pool.nactive);
+	boundsinitai(s->ai, pool.nactive);
 	targetgen = ++pool.taskgen;
 
 	warmupstep(0);
@@ -487,10 +466,8 @@ transformerstep(int tid, int nactive)
 	dim = ai->dmodel;
 	localsense = pool.bar.releasesense;
 
-	if(gpu.forward != nil && gpu.forward(s, tid, nactive, &localsense)){
-		pool.donegen[tid] = pool.taskgen;
+	if(gpu.forward != nil && gpu.forward(s, tid, nactive, &localsense))
 		return;
-	}
 
 	for(layer = 0; layer < (int)ai->nlayers; layer++)
 		layerstep(s, layer, tid, nactive, &localsense);
@@ -498,7 +475,6 @@ transformerstep(int tid, int nactive)
 	if(pool.verify_mode){
 		normstep(&st->xb, &st->x, &ai->rmsfinalweight, pool.ntokens, tid, nactive, &localsense);
 		clsstep(s, pool.verify_logits, &st->xb, pool.ntokens, tid, nactive, &localsense);
-		pool.donegen[tid] = pool.taskgen;
 		return;
 	}
 
@@ -516,7 +492,6 @@ transformerstep(int tid, int nactive)
 	}
 
 	clsstep(s, (float*)st->logits.data, &xblast, 1, tid, nactive, &localsense);
-	pool.donegen[tid] = pool.taskgen;
 }
 
 static void*
@@ -549,7 +524,7 @@ embedandrun(AISession *s, u32int *tokens, int ntokens, int startpos)
 	pool.ntokens = ntokens;
 	pool.startpos = startpos;
 	pool.nactive = pool.nthreads;
-	boundsinit(s, pool.nactive);
+	boundsinitai(s->ai, pool.nactive);
 
 	e0 = nsec();
 	for(t = 0; t < ntokens; t++)

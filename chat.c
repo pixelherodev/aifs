@@ -114,7 +114,7 @@ int
 aichatuser(AISession *s, char *usertext, int needimend)
 {
 	u32int *tokbuf;
-	int maxbuf, ntok = 0, n, ret;
+	int maxbuf, ntok = 0, ret;
 
 	if(usertext == nil || usertext[0] == '\0')
 		return 0;
@@ -125,13 +125,7 @@ aichatuser(AISession *s, char *usertext, int needimend)
 
 	if(needimend){
 		ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->imend);
-		if(ntok >= 0){
-			n = aitokenize(s, "\n", tokbuf + ntok, maxbuf - ntok);
-			if(n < 0)
-				ntok = -1;
-			else
-				ntok += n;
-		}
+		ntok = appendstr(s, tokbuf, ntok, maxbuf, "\n");
 	}
 
 	ntok = chatpack(s, tokbuf, ntok, maxbuf, "user", usertext);

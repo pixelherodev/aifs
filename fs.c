@@ -68,6 +68,10 @@ struct FileTag {
 	Session *sess;
 };
 
+enum {
+	NSESSFILES = 5,
+};
+
 struct Session {
 	int id;
 	int ref;
@@ -94,11 +98,7 @@ struct Session {
 	WaitReq *waittail;
 
 	File *fdir;
-	File *fctl;
-	File *fprompt;
-	File *fsysprompt;
-	File *fresp;
-	File *fmetrics;
+	File *files[NSESSFILES];
 
 	Session *next;
 	Session *wnext;
@@ -286,26 +286,32 @@ destroyfile(File *f)
 }
 
 static void
-respappend(Session *s, char *str, long len)
+strbufappend(char **buf, long *len, long *cap, char *str, long n, long initcap, int use9p)
 {
 	long newcap;
 	char *nb;
 
-	if(len <= 0)
+	if(n <= 0)
 		return;
-	if(s->resplen + len + 1 > s->respcap){
-		newcap = s->respcap > 0 ? s->respcap : 4096;
-		while(newcap < s->resplen + len + 1)
+	if(*len + n + 1 > *cap){
+		newcap = *cap > 0 ? *cap : initcap;
+		while(newcap < *len + n + 1)
 			newcap *= 2;
-		nb = realloc(s->respbuf, newcap);
+		nb = use9p ? erealloc9p(*buf, newcap) : realloc(*buf, newcap);
 		if(nb == nil)
 			return;
-		s->respbuf = nb;
-		s->respcap = newcap;
+		*buf = nb;
+		*cap = newcap;
 	}
-	memmove(s->respbuf + s->resplen, str, len);
-	s->resplen += len;
-	s->respbuf[s->resplen] = '\0';
+	memmove(*buf + *len, str, n);
+	*len += n;
+	(*buf)[*len] = '\0';
+}
+
+static void
+respappend(Session *s, char *str, long len)
+{
+	strbufappend(&s->respbuf, &s->resplen, &s->respcap, str, len, 4096, 0);
 }
 
 static void
@@ -471,10 +477,23 @@ drainwaiters(Session *s)
 	}
 }
 
+static struct {
+	char *name;
+	ulong perm;
+	int kind;
+} sessfiles[NSESSFILES] = {
+	{ "ctl",       0666, Qctl },
+	{ "prompt",    0666, Qprompt },
+	{ "sysprompt", 0666, Qsysprompt },
+	{ "response",  0444, Qresp },
+	{ "metrics",   0444, Qmetrics },
+};
+
 static void
 closesession(Session *s)
 {
-	File *fdir, *fctl, *fprompt, *fsysprompt, *fresp, *fmetrics;
+	File *fdir, *files[NSESSFILES];
+	int i;
 
 	qlock(&srvstate.lk);
 	if(s->closing){
@@ -487,29 +506,16 @@ closesession(Session *s)
 	drainwaiters(s);
 
 	fdir = s->fdir;
-	fctl = s->fctl;
-	fprompt = s->fprompt;
-	fsysprompt = s->fsysprompt;
-	fresp = s->fresp;
-	fmetrics = s->fmetrics;
 	s->fdir = nil;
-	s->fctl = nil;
-	s->fprompt = nil;
-	s->fsysprompt = nil;
-	s->fresp = nil;
-	s->fmetrics = nil;
+	for(i = 0; i < NSESSFILES; i++){
+		files[i] = s->files[i];
+		s->files[i] = nil;
+	}
 	qunlock(&srvstate.lk);
 
-	if(fctl != nil)
-		removefile(fctl);
-	if(fprompt != nil)
-		removefile(fprompt);
-	if(fsysprompt != nil)
-		removefile(fsysprompt);
-	if(fresp != nil)
-		removefile(fresp);
-	if(fmetrics != nil)
-		removefile(fmetrics);
+	for(i = 0; i < NSESSFILES; i++)
+		if(files[i] != nil)
+			removefile(files[i]);
 	if(fdir != nil)
 		removefile(fdir);
 
@@ -524,6 +530,7 @@ createsession(Srv *srv)
 	Session *s;
 	AISessionConfig cfg;
 	char name[32];
+	int i;
 
 	s = emalloc9p(sizeof(Session));
 	memset(s, 0, sizeof(Session));
@@ -556,16 +563,12 @@ createsession(Srv *srv)
 		closesession(s);
 		return nil;
 	}
-
-	s->fctl = createfile(s->fdir, "ctl", nil, 0666, newtag(Qctl, s));
-	s->fprompt = createfile(s->fdir, "prompt", nil, 0666, newtag(Qprompt, s));
-	s->fsysprompt = createfile(s->fdir, "sysprompt", nil, 0666, newtag(Qsysprompt, s));
-	s->fresp = createfile(s->fdir, "response", nil, 0444, newtag(Qresp, s));
-	s->fmetrics = createfile(s->fdir, "metrics", nil, 0444, newtag(Qmetrics, s));
-
-	if(s->fctl == nil || s->fprompt == nil || s->fsysprompt == nil || s->fresp == nil || s->fmetrics == nil){
-		closesession(s);
-		return nil;
+	for(i = 0; i < NSESSFILES; i++){
+		s->files[i] = createfile(s->fdir, sessfiles[i].name, nil, sessfiles[i].perm, newtag(sessfiles[i].kind, s));
+		if(s->files[i] == nil){
+			closesession(s);
+			return nil;
+		}
 	}
 	return s;
 }
@@ -795,39 +798,37 @@ parsehex64(char *s, u64int *out)
 	return 0;
 }
 
+enum {
+	CTL_LOCK = 1,
+	CTL_IDLE = 2,
+};
+
 typedef struct CtlCmd CtlCmd;
 struct CtlCmd {
 	char *name;
+	int flags;
+	int minargs;
+	char *usage;
 	char* (*fn)(Session*, Cmdbuf*, int*);
 };
 
 static char*
 ctlreset(Session *s, Cmdbuf *cb, int *doclose)
 {
-	char *err = nil;
-
 	USED(cb);
 	USED(doclose);
-	qlock(&srvstate.lk);
-	if(s->closing){
-		err = "session closed";
-	} else if(s->generating || s->pending){
-		err = "session busy";
-	} else {
-		aisessionreset(&s->session);
-		s->first = 1;
-		s->turn = 0;
-		s->turnh1 = 0;
-		s->turnh2 = 0;
-		s->resplen = 0;
-		s->done = 1;
-		free(s->metricsbuf);
-		s->metricsbuf = nil;
-		free(s->lastturnsnap);
-		s->lastturnsnap = nil;
-	}
-	qunlock(&srvstate.lk);
-	return err;
+	aisessionreset(&s->session);
+	s->first = 1;
+	s->turn = 0;
+	s->turnh1 = 0;
+	s->turnh2 = 0;
+	s->resplen = 0;
+	s->done = 1;
+	free(s->metricsbuf);
+	s->metricsbuf = nil;
+	free(s->lastturnsnap);
+	s->lastturnsnap = nil;
+	return nil;
 }
 
 static char*
@@ -835,75 +836,44 @@ ctlstop(Session *s, Cmdbuf *cb, int *doclose)
 {
 	USED(cb);
 	USED(doclose);
-	qlock(&srvstate.lk);
 	s->stop = 1;
-	qunlock(&srvstate.lk);
 	return nil;
 }
 
 static char*
 ctlmaxsteps(Session *s, Cmdbuf *cb, int *doclose)
 {
-	int n;
-
 	USED(doclose);
-	if(cb->nf < 2)
-		return "usage: maxsteps n";
-	n = atoi(cb->f[1]);
-	qlock(&srvstate.lk);
-	s->session.config.maxsteps = n;
-	qunlock(&srvstate.lk);
+	s->session.config.maxsteps = atoi(cb->f[1]);
 	return nil;
 }
 
 static char*
 ctlmtp(Session *s, Cmdbuf *cb, int *doclose)
 {
-	char *err = nil;
-	int n;
+	int n = atoi(cb->f[1]);
 
 	USED(doclose);
-	if(cb->nf < 2)
-		return "usage: mtp k";
-	n = atoi(cb->f[1]);
 	if(n < 0 || n > MTP_MAX_DRAFT)
 		return "mtp out of range";
-	qlock(&srvstate.lk);
-	if(s->closing)
-		err = "session closed";
-	else if(s->generating || s->pending)
-		err = "session busy";
-	else
-		s->session.mtp_k = n;
-	qunlock(&srvstate.lk);
-	return err;
+	s->session.mtp_k = n;
+	return nil;
 }
 
 static char*
 ctlsysprompt(Session *s, Cmdbuf *cb, int *doclose)
 {
 	USED(doclose);
-	if(cb->nf < 2)
-		return "usage: sysprompt text";
-	qlock(&srvstate.lk);
 	free(s->session.config.sysprompt);
 	s->session.config.sysprompt = strdup(cb->f[1]);
-	qunlock(&srvstate.lk);
 	return nil;
 }
 
 static char*
 ctlthink(Session *s, Cmdbuf *cb, int *doclose)
 {
-	int n;
-
 	USED(doclose);
-	if(cb->nf < 2)
-		return "usage: think 0|1";
-	n = atoi(cb->f[1]);
-	qlock(&srvstate.lk);
-	s->session.config.nothink = (n == 0);
-	qunlock(&srvstate.lk);
+	s->session.config.nothink = (atoi(cb->f[1]) == 0);
 	return nil;
 }
 
@@ -914,9 +884,7 @@ ctlprefix(Session *s, Cmdbuf *cb, int *doclose)
 	int busy;
 
 	USED(doclose);
-	if(cb->nf < 2 || strlen(cb->f[1]) != 32
-	|| parsehex64(cb->f[1], &h1) < 0
-	|| parsehex64(cb->f[1] + 16, &h2) < 0)
+	if(strlen(cb->f[1]) != 32 || parsehex64(cb->f[1], &h1) < 0 || parsehex64(cb->f[1] + 16, &h2) < 0)
 		return "usage: prefix 32hexchars";
 	qlock(&srvstate.lk);
 	busy = s->closing || s->generating || s->pending;
@@ -944,36 +912,51 @@ ctlclose(Session *s, Cmdbuf *cb, int *doclose)
 }
 
 static CtlCmd ctlcmds[] = {
-	{ "reset",     ctlreset },
-	{ "stop",      ctlstop },
-	{ "maxsteps",  ctlmaxsteps },
-	{ "mtp",       ctlmtp },
-	{ "sysprompt", ctlsysprompt },
-	{ "think",     ctlthink },
-	{ "prefix",    ctlprefix },
-	{ "close",     ctlclose },
-	{ "destroy",   ctlclose },
+	{ "reset",     CTL_LOCK|CTL_IDLE, 1, nil,                    ctlreset },
+	{ "stop",      CTL_LOCK,          1, nil,                    ctlstop },
+	{ "maxsteps",  CTL_LOCK,          2, "usage: maxsteps n",    ctlmaxsteps },
+	{ "mtp",       CTL_LOCK|CTL_IDLE, 2, "usage: mtp k",         ctlmtp },
+	{ "sysprompt", CTL_LOCK,          2, "usage: sysprompt text", ctlsysprompt },
+	{ "think",     CTL_LOCK,          2, "usage: think 0|1",     ctlthink },
+	{ "prefix",    0,                 2, "usage: prefix 32hexchars", ctlprefix },
+	{ "close",     0,                 1, nil,                    ctlclose },
+	{ "destroy",   0,                 1, nil,                    ctlclose },
 };
 
 static char*
 handlectl(Session *s, char *data, long count)
 {
 	Cmdbuf *cb;
-	char *err;
-	int i, doclose;
+	CtlCmd *c;
+	char *err = "unknown ctl command";
+	int i, doclose = 0;
 
-	err = "unknown ctl command";
-	doclose = 0;
 	cb = parsecmd(data, count);
 	if(cb->nf == 0){
 		free(cb);
 		return nil;
 	}
 	for(i = 0; i < nelem(ctlcmds); i++){
-		if(strcmp(cb->f[0], ctlcmds[i].name) == 0){
-			err = ctlcmds[i].fn(s, cb, &doclose);
+		c = &ctlcmds[i];
+		if(strcmp(cb->f[0], c->name) != 0)
+			continue;
+		if(cb->nf < c->minargs){
+			err = c->usage;
 			break;
 		}
+		if(c->flags & CTL_LOCK){
+			qlock(&srvstate.lk);
+			if((c->flags & CTL_IDLE) && s->closing)
+				err = "session closed";
+			else if((c->flags & CTL_IDLE) && (s->generating || s->pending))
+				err = "session busy";
+			else
+				err = c->fn(s, cb, &doclose);
+			qunlock(&srvstate.lk);
+		} else {
+			err = c->fn(s, cb, &doclose);
+		}
+		break;
 	}
 	free(cb);
 	if(doclose)
@@ -986,8 +969,8 @@ fswrite(Req *r)
 {
 	FileTag *ft;
 	PromptFid *pf;
-	long n, newcap;
-	char *nb, *err;
+	long n;
+	char *err;
 
 	ft = r->fid->file->aux;
 	if(ft == nil){
@@ -1014,17 +997,7 @@ fswrite(Req *r)
 			respond(r, "prompt too large");
 			return;
 		}
-		if(pf->len + n + 1 > pf->cap){
-			newcap = pf->cap > 0 ? pf->cap : 1024;
-			while(newcap < pf->len + n + 1)
-				newcap *= 2;
-			nb = erealloc9p(pf->buf, newcap);
-			pf->buf = nb;
-			pf->cap = newcap;
-		}
-		memmove(pf->buf + pf->len, r->ifcall.data, n);
-		pf->len += n;
-		pf->buf[pf->len] = '\0';
+		strbufappend(&pf->buf, &pf->len, &pf->cap, r->ifcall.data, n, 1024, 1);
 		r->ofcall.count = n;
 		respond(r, nil);
 		break;
@@ -1137,7 +1110,7 @@ fsdestroyfid(Fid *f)
 	free(pf);
 }
 
-static Srv aisrv = {
+static Srv aisrvtmpl = {
 	.start = fsstart,
 	.end = fsend,
 	.open = fsopen,
@@ -1146,6 +1119,7 @@ static Srv aisrv = {
 	.flush = fsflush,
 	.destroyfid = fsdestroyfid,
 };
+static Srv aisrv;
 
 #ifdef PLAN9PORT
 static void
@@ -1178,15 +1152,8 @@ listensrvproc(void *arg)
 			continue;
 		/* Build a fresh Srv; copying aisrv directly duplicates its live rlock/wlock. */
 		ns = emalloc9p(sizeof(Srv));
-		memset(ns, 0, sizeof(Srv));
+		*ns = aisrvtmpl;
 		ns->tree = aisrv.tree;
-		ns->start = fsstart;
-		ns->end = fsend;
-		ns->open = fsopen;
-		ns->read = fsread;
-		ns->write = fswrite;
-		ns->flush = fsflush;
-		ns->destroyfid = fsdestroyfid;
 		ns->infd = dfd;
 		ns->outfd = dfd;
 		proccreate(srvproc, ns, 64*1024);
@@ -1398,6 +1365,7 @@ threadmain(int argc, char **argv)
 	if(srvstate.gentokens == nil)
 		sysfatal("OOM allocating token buffer");
 
+	aisrv = aisrvtmpl;
 	aisrv.tree = alloctree(nil, nil, DMDIR|0777, destroyfile);
 	closefile(createfile(aisrv.tree->root, "ctl", nil, 0444, newtag(Qrootctl, nil)));
 	closefile(createfile(aisrv.tree->root, "metrics", nil, 0444, newtag(Qrootmetrics, nil)));

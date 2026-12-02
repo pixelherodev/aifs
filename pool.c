@@ -77,11 +77,12 @@ boundsinitai(AI *ai, int nactive)
 	int tid, g, t0, t1, nt, qh0, qh1, nqg, gtid;
 
 	memset(pool.bounds, 0, sizeof(pool.bounds));
+	for(tid = 0; tid < nactive; tid++)
+		initcommonbounds(ai, tid, nactive, &pool.bounds[tid]);
 
 	if(ai->nkvheads <= 0 || nactive < ai->nkvheads){
 		for(tid = 0; tid < nactive; tid++){
 			b = &pool.bounds[tid];
-			initcommonbounds(ai, tid, nactive, b);
 			headbounds(ai->nheads, tid, nactive, &b->h0, &b->h1);
 			headbounds(ai->nkvheads, tid, nactive, &b->kvh0, &b->kvh1);
 		}
@@ -102,8 +103,6 @@ boundsinitai(AI *ai, int nactive)
 
 		for(tid = t0; tid < t1; tid++){
 			b = &pool.bounds[tid];
-			initcommonbounds(ai, tid, nactive, b);
-
 			gtid = tid - t0;
 			if(nqg < nt){
 				if(gtid < nqg){
@@ -124,17 +123,11 @@ boundsinitai(AI *ai, int nactive)
 }
 
 void
-boundsinit(AISession *s, int nactive)
-{
-	boundsinitai(s->ai, nactive);
-}
-
-void
 barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlong *metric)
 {
 	int i;
 	u32int s;
-	uvlong t0, t1;
+	uvlong t;
 
 	if(nactive <= 1){
 		if(reduction != nil)
@@ -142,7 +135,7 @@ barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlo
 		return;
 	}
 
-	cycles(&t0);
+	cycles(&t);
 	*localsense = !*localsense;
 	s = (u32int)*localsense;
 
@@ -158,9 +151,8 @@ barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlo
 		pool.bar.arrive[tid].val = s;
 		mwait(&pool.bar.releasesense, s);
 	}
-	cycles(&t1);
-	if(metric)
-		*metric += (t1-t0);
+	if(metric != nil)
+		cycleadd(metric, t);
 }
 
 static int
@@ -215,8 +207,6 @@ poolinit(int nthreads)
 		nthreads = 32;
 
 	pool.nthreads = nthreads;
-	pool.taskgen = 0;
-	pool.isgenerating = 0;
 
 	for(i = 1; i < nthreads; i++)
 		proccreate(workerproc, (void*)(uintptr)i, 1024 * 1024);

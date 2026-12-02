@@ -69,8 +69,11 @@ f32tobf16vec(u16int *dst, float *src, int n)
 }
 
 static void
-headnormbias(Tensor *ht, Tensor *bmat, Tensor *normmat, int h, int headsize, float eps)
+headnormbiasrope(Tensor *ht, Tensor *bmat, Tensor *normmat, int h, int headsize, int ropedim,
+	float eps, float *cosp, float *sinp)
 {
+	Tensor rot;
+
 	if(bmat->data != nil){
 		Tensor bt = tensorslicevec(bmat, h * headsize, headsize);
 		vecadd(ht, &bt);
@@ -82,13 +85,32 @@ headnormbias(Tensor *ht, Tensor *bmat, Tensor *normmat, int h, int headsize, flo
 		float scale = 1.0f / (float)sqrt((double)(ss / headsize) + eps);
 		rmsnorm(ht, ht, &nt, scale);
 	}
+	rot = tensorvec(ht->data, F32, ropedim);
+	kernels.rope(&rot, cosp, sinp);
+}
+
+static void
+projshard(Tensor *w, Tensor *dst, int r0, int r1, vlong stride, Tensor *in, vlong dim,
+	int actkind, void **acts, int tid, uvlong *metric)
+{
+	Tensor wslice;
+	uvlong c0;
+
+	if(r1 <= r0)
+		return;
+	cycles(&c0);
+	wslice = tensorshard(w, tid, r0, r1);
+	matmuldispatch(&wslice, dst, r0, stride, in, dim, actkind, acts);
+	if(metric != nil)
+		cycleadd(metric, c0);
 }
 
 static void
 vcachewrite(AttnCtx *c, int r0, int r1)
 {
 	AI *ai = c->s->ai;
-	int r, h, off, len, t, pos;
+	int r, h, off, len, pos, end = pool.startpos + pool.ntokens;
+	float *vp;
 
 	for(r = r0; r < r1; r += len){
 		h = r / c->headsize;
@@ -96,34 +118,12 @@ vcachewrite(AttnCtx *c, int r0, int r1)
 		len = c->headsize - off;
 		if(r + len > r1)
 			len = r1 - r;
-		for(t = 0; t < pool.ntokens; t++){
-			pos = pool.startpos + t;
+		vp = (float*)c->st->v.data + r;
+		for(pos = pool.startpos; pos < end; pos++, vp += c->kvdim)
 			f32tobf16vec(
 				(u16int*)c->vcache->data + c->loff + ((vlong)h * ai->maxseq + pos) * c->headsize + off,
-				(float*)c->st->v.data + (vlong)t * c->kvdim + r,
-				len);
-		}
+				vp, len);
 	}
-}
-
-static void
-attnprojq(AttnCtx *c, int actkind, void **acts)
-{
-	AI *ai = c->s->ai;
-	ThreadBounds *b = c->b;
-	Tensor wq;
-	uvlong t0, t1;
-
-	if(b->q1 <= b->q0)
-		return;
-	cycles(&t0);
-	wq = tensorshard(&c->lw->wq, c->tid, b->q0, b->q1);
-	if(ai->attn_output_gate)
-		matmuldispatch(&wq, &c->st->qg, b->q0, 2 * c->qdim, &c->st->xb, ai->dmodel, actkind, acts);
-	else
-		matmuldispatch(&wq, &c->st->q, b->q0, c->qdim, &c->st->xb, ai->dmodel, actkind, acts);
-	cycles(&t1);
-	pool.metrics[c->tid].cyclesq += (t1 - t0);
 }
 
 static void
@@ -131,33 +131,25 @@ attnprojkv(AttnCtx *c, int actkind, void **acts)
 {
 	vlong dim = c->s->ai->dmodel;
 	ThreadBounds *b = c->b;
-	Tensor wk, wv, v, bv;
-	uvlong t0, t1;
+	Tensor v, bv;
+	uvlong c0;
 	int t;
 
 	if(b->kv1 <= b->kv0)
 		return;
-	cycles(&t0);
-	wk = tensorshard(&c->lw->wk, c->tid, b->kv0, b->kv1);
-	matmuldispatch(&wk, &c->st->k, b->kv0, c->kvdim, &c->st->xb, dim, actkind, acts);
-	cycles(&t1);
-	pool.metrics[c->tid].cyclesk += (t1 - t0);
-
-	wv = tensorshard(&c->lw->wv, c->tid, b->kv0, b->kv1);
-	cycles(&t0);
-	matmuldispatch(&wv, &c->st->v, b->kv0, c->kvdim, &c->st->xb, dim, actkind, acts);
-	cycles(&t1);
-	pool.metrics[c->tid].cyclesv += (t1 - t0);
+	projshard(&c->lw->wk, &c->st->k, b->kv0, b->kv1, c->kvdim, &c->st->xb, dim, actkind, acts,
+		c->tid, &pool.metrics[c->tid].cyclesk);
+	projshard(&c->lw->wv, &c->st->v, b->kv0, b->kv1, c->kvdim, &c->st->xb, dim, actkind, acts,
+		c->tid, &pool.metrics[c->tid].cyclesv);
 
 	if(c->lw->bv.data != nil){
-		cycles(&t0);
+		cycles(&c0);
 		bv = tensorslicevec(&c->lw->bv, b->kv0, b->kv1 - b->kv0);
 		for(t = 0; t < pool.ntokens; t++){
 			v = tensorsliceoffset(&c->st->v, (vlong)t * c->kvdim + b->kv0, b->kv1 - b->kv0);
 			vecadd(&v, &bv);
 		}
-		cycles(&t1);
-		pool.metrics[c->tid].cyclesropenorm += (t1 - t0);
+		cycleadd(&pool.metrics[c->tid].cyclesropenorm, c0);
 	}
 	vcachewrite(c, b->kv0, b->kv1);
 }
@@ -165,13 +157,17 @@ attnprojkv(AttnCtx *c, int actkind, void **acts)
 static void
 attnproj(AttnCtx *c)
 {
+	AI *ai = c->s->ai;
+	ThreadBounds *b = c->b;
 	uchar localq8[128 * sizeof(V3XAct) + 64];
 	void *acts[MOE_CHUNK];
 	int actkind;
 
-	actkind = prepact(c->lw->wq.kind, (float*)c->st->xb.data, c->s->ai->dmodel, localq8, c->st->xbq8, acts,
+	actkind = prepact(c->lw->wq.kind, (float*)c->st->xb.data, ai->dmodel, localq8, c->st->xbq8, acts,
 		c->tid, c->nactive, c->sense, &pool.metrics[c->tid].syncnormred);
-	attnprojq(c, actkind, acts);
+	projshard(&c->lw->wq, ai->attn_output_gate ? &c->st->qg : &c->st->q, b->q0, b->q1,
+		ai->attn_output_gate ? 2 * c->qdim : c->qdim, &c->st->xb, ai->dmodel, actkind, acts,
+		c->tid, &pool.metrics[c->tid].cyclesq);
 	attnprojkv(c, actkind, acts);
 	barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncproj);
 }
@@ -181,11 +177,11 @@ attnnormrope(AttnCtx *c)
 {
 	AI *ai = c->s->ai;
 	int h, t, pos, half = (int)ai->ropedim / 2;
-	Tensor qh, kh, qrot, krot;
+	Tensor qh, kh;
 	float *cosp, *sinp;
-	uvlong t0, t1;
+	uvlong c0;
 
-	cycles(&t0);
+	cycles(&c0);
 	for(t = 0; t < pool.ntokens; t++){
 		pos = pool.startpos + t;
 		cosp = ai->ropecos + ((vlong)pos * half);
@@ -195,22 +191,17 @@ attnnormrope(AttnCtx *c)
 			qh = tensorsliceoffset(&c->st->q, t * c->qdim + (vlong)h * c->headsize, c->headsize);
 			if(ai->attn_output_gate)
 				memmove(qh.data, (float*)c->st->qg.data + t * 2 * c->qdim + (vlong)h * 2 * c->headsize, c->headsize * sizeof(float));
-			headnormbias(&qh, &c->lw->bq, &c->lw->q_norm, h, c->headsize, ai->rmsnormε);
-			qrot = tensorvec(qh.data, F32, ai->ropedim);
-			kernels.rope(&qrot, cosp, sinp);
+			headnormbiasrope(&qh, &c->lw->bq, &c->lw->q_norm, h, c->headsize, (int)ai->ropedim, ai->rmsnormε, cosp, sinp);
 		}
 		for(h = c->b->kvh0; h < c->b->kvh1; h++){
 			kh = tensorsliceoffset(&c->st->k, (vlong)t * c->kvdim + (vlong)h * c->headsize, c->headsize);
-			headnormbias(&kh, &c->lw->bk, &c->lw->k_norm, h, c->headsize, ai->rmsnormε);
-			krot = tensorvec(kh.data, F32, ai->ropedim);
-			kernels.rope(&krot, cosp, sinp);
+			headnormbiasrope(&kh, &c->lw->bk, &c->lw->k_norm, h, c->headsize, (int)ai->ropedim, ai->rmsnormε, cosp, sinp);
 			f32tobf16vec(
 				(u16int*)c->kcache->data + c->loff + ((vlong)h * ai->maxseq + pos) * c->headsize,
 				(float*)kh.data, c->headsize);
 		}
 	}
-	cycles(&t1);
-	pool.metrics[c->tid].cyclesropenorm += (t1 - t0);
+	cycleadd(&pool.metrics[c->tid].cyclesropenorm, c0);
 	barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncropenorm);
 }
 
@@ -293,11 +284,12 @@ attntile(AttnCtx *c, int boff, int bntok, int kvlen, int chunk, int nchunks, int
 	cycles(&t3);
 	pool.metrics[c->tid].cyclesattndot += (t3 - t2);
 
-	for(qi = 0; qi < nq; qi++){
-		bt = qi / c->gqa;
-		h = kvh * c->gqa + (qi % c->gqa);
-		attnscoresoftmax(scores + (vlong)qi * npos, utml + 2 * (bt * c->nheads + h),
-			os[qi], (pool.startpos + boff + bt) - p0 + 1, npos, c->headsize, direct);
+	for(bt = 0, qi = 0; bt < bntok; bt++){
+		for(g = 0; g < c->gqa; g++, qi++){
+			h = kvh * c->gqa + g;
+			attnscoresoftmax(scores + (vlong)qi * npos, utml + 2 * (bt * c->nheads + h),
+				os[qi], (pool.startpos + boff + bt) - p0 + 1, npos, c->headsize, direct);
+		}
 	}
 	cycles(&t2);
 	pool.metrics[c->tid].cyclesattnsm += (t2 - t3);
@@ -386,7 +378,7 @@ attncore(AttnCtx *c)
 	float *tml = c->st->attnml + (vlong)c->tid * c->slotstride * 2;
 	float scores[MAXATTNQ * KVCHUNK];
 	int maxbntok = MTP_MAX_DRAFT + 1, boff, bntok;
-	uvlong t0, t1;
+	uvlong t;
 
 	if(maxbntok * c->gqa > MAXATTNQ)
 		maxbntok = MAXATTNQ / c->gqa;
@@ -413,17 +405,15 @@ attncore(AttnCtx *c)
 		ntasks = c->nkvheads * nchunks;
 		task0 = (c->tid * ntasks) / c->nactive;
 		task1 = ((c->tid + 1) * ntasks) / c->nactive;
-		cycles(&t0);
+		cycles(&t);
 		for(task = task0; task < task1; task++)
 			attntile(c, boff, bntok, kvlen, chunk, nchunks, task, scores, to, tml);
-		cycles(&t1);
-		pool.metrics[c->tid].cyclesattn += (t1 - t0);
+		cycleadd(&pool.metrics[c->tid].cyclesattn, t);
 		attnsyncbarrier(c);
 
-		cycles(&t0);
+		cycles(&t);
 		attnreduce(c, boff, bntok, nchunks);
-		cycles(&t1);
-		pool.metrics[c->tid].cyclesattn += (t1 - t0);
+		cycleadd(&pool.metrics[c->tid].cyclesattn, t);
 		attnsyncbarrier(c);
 	}
 }
@@ -553,18 +543,6 @@ gdngatednorm(float *yh, float *zh, float *gnorm, vlong dv, float eps)
 }
 
 static void
-gdnprojshard(Tensor *w, Tensor *dst, int r0, int r1, int stride, Tensor *in, vlong dim,
-	int actkind, void **acts, int tid)
-{
-	Tensor wslice;
-
-	if(r1 <= r0)
-		return;
-	wslice = tensorshard(w, tid, r0, r1);
-	matmuldispatch(&wslice, dst, r0, stride, in, dim, actkind, acts);
-}
-
-static void
 gdnprojab(GdnCtx *c)
 {
 	vlong dim = c->s->ai->dmodel;
@@ -587,16 +565,15 @@ gdnproj(GdnCtx *c)
 	uchar localq8[128 * sizeof(V3XAct) + 64];
 	void *acts[MOE_CHUNK];
 	int actkind;
-	uvlong t0, t1;
+	uvlong t;
 
-	cycles(&t0);
+	cycles(&t);
 	actkind = prepact(c->lw->in_proj_qkv.kind, (float*)c->st->xb.data, dim, localq8, c->st->xbq8, acts,
 		c->tid, c->nactive, c->sense, &pool.metrics[c->tid].syncgdnproj);
-	gdnprojshard(&c->lw->in_proj_qkv, &c->st->gdn_qkv, b->gdn_qkv0, b->gdn_qkv1, c->convdim, &c->st->xb, dim, actkind, acts, c->tid);
-	gdnprojshard(&c->lw->in_proj_z, &c->st->gdn_z, b->gdn_z0, b->gdn_z1, c->valdim, &c->st->xb, dim, actkind, acts, c->tid);
+	projshard(&c->lw->in_proj_qkv, &c->st->gdn_qkv, b->gdn_qkv0, b->gdn_qkv1, c->convdim, &c->st->xb, dim, actkind, acts, c->tid, nil);
+	projshard(&c->lw->in_proj_z, &c->st->gdn_z, b->gdn_z0, b->gdn_z1, c->valdim, &c->st->xb, dim, actkind, acts, c->tid, nil);
 	gdnprojab(c);
-	cycles(&t1);
-	pool.metrics[c->tid].cyclesgdnproj += (t1 - t0);
+	cycleadd(&pool.metrics[c->tid].cyclesgdnproj, t);
 	barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncgdnproj);
 }
 
@@ -606,9 +583,9 @@ gdnconvstep(GdnCtx *c)
 	int K = c->s->ai->linear_kernel, t, kk;
 	ThreadBounds *b = c->b;
 	float *cs, *cw, *qkv;
-	uvlong t0, t1;
+	uvlong c0;
 
-	cycles(&t0);
+	cycles(&c0);
 	if(b->gdn_conv_r1 > b->gdn_conv_r0){
 		cs = (float*)c->st->gdn_conv.data + (vlong)c->lidx * c->convdim * (K - 1);
 		cw = (float*)c->lw->conv1d_w.data;
@@ -624,9 +601,24 @@ gdnconvstep(GdnCtx *c)
 			}
 		}
 	}
-	cycles(&t1);
-	pool.metrics[c->tid].cyclesgdnconv += (t1 - t0);
+	cycleadd(&pool.metrics[c->tid].cyclesgdnconv, c0);
 	barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncgdnconv);
+}
+
+static void
+gdnstatebackup(GdnCtx *c, int t, vlong off, float *S, vlong elems, int nt)
+{
+	vlong stot;
+	float *dst;
+
+	if(!pool.verify_mode || t >= pool.ntokens - 1 || c->s->gdn_state_bak == nil)
+		return;
+	stot = (vlong)c->st->gdn_state.rows * c->st->gdn_state.cols;
+	dst = c->s->gdn_state_bak + (vlong)t * stot + off;
+	if(nt)
+		copynt(dst, S, (int)(elems * sizeof(float)));
+	else
+		memmove(dst, S, (ulong)(elems * sizeof(float)));
 }
 
 static void
@@ -660,10 +652,7 @@ gdnrecpaneled(GdnCtx *c)
 			gdnqknormdecay(qh, khv, qkv + kh * c->dv, qkv + c->keydim + kh * c->dv, c->dv, c->qscale,
 				bp[h], ap[h], dtbias[h], alog[h], &beta, &decay);
 			gdnchunk(S, qh, khv, qkv + 2 * c->keydim + h * c->dv, yp + h * c->dv, c->dv, c->dv, j0, decay, beta);
-			if(pool.verify_mode && t < pool.ntokens - 1 && c->s->gdn_state_bak != nil){
-				vlong stot = (vlong)c->st->gdn_state.rows * c->st->gdn_state.cols;
-				copynt(c->s->gdn_state_bak + (vlong)t * stot + paneloff, S, (int)(panelsz * sizeof(float)));
-			}
+			gdnstatebackup(c, t, paneloff, S, panelsz, 1);
 		}
 	}
 }
@@ -715,7 +704,8 @@ gdnrecplain(GdnCtx *c)
 	int h, kh, t;
 
 	for(h = c->b->gdn_h0; h < c->b->gdn_h1; h++){
-		float *S = (float*)c->st->gdn_state.data + ((vlong)c->lidx * c->nvheads + h) * c->dv * c->dv;
+		vlong soff = ((vlong)c->lidx * c->nvheads + h) * c->dv * c->dv;
+		float *S = (float*)c->st->gdn_state.data + soff;
 		kh = h / c->r;
 		for(t = 0; t < pool.ntokens; t++){
 			float *qkv = (float*)c->st->gdn_qkv.data + (vlong)t * c->convdim;
@@ -729,11 +719,7 @@ gdnrecplain(GdnCtx *c)
 				bp[h], ap[h], dtbias[h], alog[h], &beta, &decay);
 			gdnhead(S, qh, khv, qkv + 2 * c->keydim + h * c->dv, z + h * c->dv, gnorm, yp + h * c->dv,
 				c->dv, c->dv, decay, beta, c->s->ai->rmsnormε);
-			if(pool.verify_mode && t < pool.ntokens - 1 && c->s->gdn_state_bak != nil){
-				vlong stot = (vlong)c->st->gdn_state.rows * c->st->gdn_state.cols;
-				float *dst = c->s->gdn_state_bak + (vlong)t * stot + ((vlong)c->lidx * c->nvheads + h) * c->dv * c->dv;
-				memmove(dst, S, (ulong)(c->dv * c->dv * sizeof(float)));
-			}
+			gdnstatebackup(c, t, soff, S, (vlong)c->dv * c->dv, 0);
 		}
 	}
 }
@@ -741,26 +727,23 @@ gdnrecplain(GdnCtx *c)
 static void
 gdnrecstep(GdnCtx *c)
 {
-	uvlong t0, t1;
+	uvlong t;
 
 	assert(c->dv <= 256);
-	cycles(&t0);
+	cycles(&t);
 	if(c->dv >= 32 && (c->dv & 31) == 0){
 		gdnrecpaneled(c);
-		cycles(&t1);
-		pool.metrics[c->tid].cyclesgdnrec += (t1 - t0);
+		cycleadd(&pool.metrics[c->tid].cyclesgdnrec, t);
 		barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncgdnrec);
 
-		cycles(&t0);
+		cycles(&t);
 		gdnnormquant(c);
-		cycles(&t1);
-		pool.metrics[c->tid].cyclesgdnrec += (t1 - t0);
+		cycleadd(&pool.metrics[c->tid].cyclesgdnrec, t);
 		barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncgdnrec);
 		return;
 	}
 	gdnrecplain(c);
-	cycles(&t1);
-	pool.metrics[c->tid].cyclesgdnrec += (t1 - t0);
+	cycleadd(&pool.metrics[c->tid].cyclesgdnrec, t);
 	barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncgdnrec);
 }
 

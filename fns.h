@@ -10,8 +10,6 @@ int aiscratchinit(AIRunState *st, Chunk **chunks, AI *ai);
 int aisessioninitshared(AISession *s, AI *ai, AISessionConfig *cfg, AIRunState *scratch, Chunk *chunks);
 void aisessionfreeshared(AISession *s);
 int aisnapinitmodel(AI *ai, AIRunState *st, AISessionSnapshot *snap);
-
-int aisnapinit(AISession *s, AISessionSnapshot *snap);
 void aisnapsave(AISession *s, AISessionSnapshot *snap);
 void aisnaprestore(AISession *s, AISessionSnapshot *snap);
 void aisnapfree(AISessionSnapshot *snap);
@@ -33,6 +31,7 @@ vlong tensorbytes(int kind, int rows, int cols);
 Tensor tensorvec(void *data, int kind, int n);
 Tensor tensorslicerows(Tensor *t, int r0, int r1);
 Tensor tensorshard(Tensor *t, int tid, int r0, int r1);
+void tensorsetd(Tensor *t);
 Tensor tensorslicevec(Tensor *t, int off, int len);
 Tensor tensoralloc(int kind, int rows, int cols);
 Tensor tensorsafetensorread(int fd, u64int offstart, u64int offend, u32int dtype, u32int ndim, u32int *shape);
@@ -54,15 +53,12 @@ void gdnconv(float *qkv, float *cs, float *cw, vlong convdim, vlong r0, vlong r1
 void gdnhead(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps);
 void gdnchunk(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
 void copynt(void *dst, void *src, int nbytes);
-void attndotbf16gqa(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale);
-void attnaccbf16gqa(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead);
 
 /* Thread Pool & Parallel Execution */
 void poolinit(int nthreads);
 void poolsetgenerating(int active);
 void barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlong *metric);
 void boundsinitai(AI *ai, int nactive);
-void boundsinit(AISession *s, int nactive);
 void ailoadstep(int tid);
 void transformerstep(int tid, int nactive);
 
@@ -80,6 +76,7 @@ void deltanetstep(AISession *s, LayerWeights *lw, int lidx, int tid, int nactive
 int draftvocabrange(AI *ai, int draftvocab, int bypass, u32int *pend, u32int *sstart);
 int indraftgap(AI *ai, int draftvocab, u32int tok);
 void normstep(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive, int *localsense);
+void fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int tid, int nactive, int *localsense);
 void clsstep(AISession *s, float *logits, Tensor *xb, int ntokens, int tid, int nactive, int *localsense);
 void embedandrun(AISession *s, u32int *tokens, int ntokens, int startpos);
 void mtpstep(int tid, int nactive);
@@ -105,6 +102,7 @@ void prefixsave(AISession *s, char *sysprompt);
 /* Timing, Bandwidth & MTP Metrics */
 vlong tbytes(Tensor *t);
 vlong wallstart(int tid);
+void cycleadd(uvlong *metric, uvlong t);
 void metricnorm(int tid, Tensor *w, int ntokens, vlong *w0);
 void metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int aux);
 void metricsreset(void);
@@ -159,6 +157,7 @@ extern float v3q4sub4f[4];
 extern float v3z7sub8f[8];
 extern float v3d25hcx[16];
 extern float v3d25hcy[16];
+extern float v3d25hcnorm2[16];
 void corewire(int core);
 void pause(void);
 void cpuid(ulong ax, ulong cx, Res *r);

@@ -338,59 +338,81 @@ pplcomparestep(float *logits, float *ref, int nvocab, double logzq, long *top1hi
 	return kl;
 }
 
+static int
+pplopenout(int nsteps, int nvocab)
+{
+	u32int hdr[3] = { 0x4C4F4731U, (u32int)nsteps, (u32int)nvocab };
+	int fd;
+
+	if(logitsout == nil)
+		return -1;
+	fd = create(logitsout, OWRITE, 0666);
+	if(fd < 0)
+		sysfatal("cannot create logits out %s: %r", logitsout);
+	if(writenbytes(fd, hdr, sizeof(hdr)) < 0)
+		sysfatal("write header failed on %s: %r", logitsout);
+	return fd;
+}
+
+static int
+pplopencmp(int *nsteps, int nvocab, vlong lbytes, float **refout, double **klsout)
+{
+	u32int hdr[3];
+	int fd;
+
+	if(logitscmp == nil)
+		return -1;
+	fd = open(logitscmp, OREAD);
+	if(fd < 0)
+		sysfatal("cannot open reference logits %s: %r", logitscmp);
+	if(readn(fd, hdr, sizeof(hdr)) != sizeof(hdr))
+		sysfatal("short header read on %s: %r", logitscmp);
+	if(hdr[0] != 0x4C4F4731U || (int)hdr[2] != nvocab)
+		sysfatal("logits header mismatch on %s (magic=%#ux nvocab=%ud vs %d)", logitscmp, hdr[0], hdr[2], nvocab);
+	if((int)hdr[1] < *nsteps){
+		fprint(2, "ppl: reference has %ud steps, clamping eval from %d\n", hdr[1], *nsteps);
+		*nsteps = (int)hdr[1];
+	}
+	*refout = malloc((ulong)lbytes);
+	*klsout = malloc((ulong)(*nsteps) * sizeof(double));
+	if(*refout == nil || *klsout == nil)
+		sysfatal("OOM allocating logits compare buffers");
+	return fd;
+}
+
+static void
+pplprintcmp(double *kls, int nsteps, double totkl, double maxkl, int maxkltok, long top1hit, long top20hit)
+{
+	int p99idx = (int)(0.99 * (double)(nsteps - 1)), trimn = nsteps - (nsteps / 100), ti;
+	double trimsum = 0.0;
+
+	qsort(kls, nsteps, sizeof(double), dblcmp);
+	if(trimn < 1)
+		trimn = 1;
+	for(ti = 0; ti < trimn; ti++)
+		trimsum += kls[ti];
+	print("KL(P||Q): mean=%.6f  trim=%.6f  p99=%.6f  max=%.6f (@%d)  Top1=%.1f%% (%ld/%d)  Top20=%.1f%% (%ld/%d)\n",
+		totkl / (double)nsteps, trimsum / (double)trimn, kls[p99idx], maxkl, maxkltok,
+		100.0 * (double)top1hit / (double)nsteps, top1hit, nsteps,
+		100.0 * (double)top20hit / (20.0 * (double)nsteps), top20hit, 20 * nsteps);
+}
+
 static void
 runppl(AI *model, AISession *session)
 {
-	int outfd, cmpfd, ntok, nsteps, t, nvocab, maxkltok;
-	vlong t0, t1, lbytes;
-	u32int *toks, hdr[3];
-	float *logits, *ref;
-	double *kls, totnll, totkl, maxkl, p99kl;
-	long top1hit, top20hit;
+	int outfd, cmpfd, ntok, nsteps, t, nvocab = (int)model->nvocab, maxkltok = 0;
+	vlong t0, t1, lbytes = (vlong)nvocab * (vlong)sizeof(float);
+	u32int *toks;
+	float *logits, *ref = nil;
+	double *kls = nil, totnll = 0.0, totkl = 0.0, maxkl = 0.0;
+	long top1hit = 0, top20hit = 0;
 
 	toks = pplloadtokens(session, model, &ntok);
 	nsteps = ntok - 1;
-	nvocab = (int)model->nvocab;
-	lbytes = (vlong)nvocab * (vlong)sizeof(float);
-
-	outfd = -1;
-	if(logitsout != nil){
-		outfd = create(logitsout, OWRITE, 0666);
-		if(outfd < 0)
-			sysfatal("cannot create logits out %s: %r", logitsout);
-		hdr[0] = 0x4C4F4731U;
-		hdr[1] = (u32int)nsteps;
-		hdr[2] = (u32int)nvocab;
-		if(writenbytes(outfd, hdr, sizeof(hdr)) < 0)
-			sysfatal("write header failed on %s: %r", logitsout);
-	}
-
-	cmpfd = -1;
-	ref = nil;
-	kls = nil;
-	if(logitscmp != nil){
-		cmpfd = open(logitscmp, OREAD);
-		if(cmpfd < 0)
-			sysfatal("cannot open reference logits %s: %r", logitscmp);
-		if(readn(cmpfd, hdr, sizeof(hdr)) != sizeof(hdr))
-			sysfatal("short header read on %s: %r", logitscmp);
-		if(hdr[0] != 0x4C4F4731U || (int)hdr[2] != nvocab)
-			sysfatal("logits header mismatch on %s (magic=%#ux nvocab=%ud vs %d)", logitscmp, hdr[0], hdr[2], nvocab);
-		if((int)hdr[1] < nsteps){
-			fprint(2, "ppl: reference has %ud steps, clamping eval from %d\n", hdr[1], nsteps);
-			nsteps = (int)hdr[1];
-		}
-		ref = malloc((ulong)lbytes);
-		kls = malloc((ulong)nsteps * sizeof(double));
-		if(ref == nil || kls == nil)
-			sysfatal("OOM allocating logits compare buffers");
-	}
+	outfd = pplopenout(nsteps, nvocab);
+	cmpfd = pplopencmp(&nsteps, nvocab, lbytes, &ref, &kls);
 
 	aisessionreset(session);
-	totnll = totkl = maxkl = 0.0;
-	maxkltok = 0;
-	top1hit = top20hit = 0;
-
 	fprint(2, "ppl: evaluating %d steps (%d tokens, vocab=%d)...\n", nsteps, nsteps + 1, nvocab);
 	t0 = nsec();
 	poolsetgenerating(1);
@@ -437,19 +459,7 @@ runppl(AI *model, AISession *session)
 		(double)nsteps / ((double)(t1 - t0) / 1e9));
 
 	if(cmpfd >= 0){
-		int p99idx, trimn, ti;
-		double trimsum = 0.0;
-		qsort(kls, nsteps, sizeof(double), dblcmp);
-		p99idx = (int)(0.99 * (double)(nsteps - 1));
-		p99kl = kls[p99idx];
-		trimn = nsteps - (nsteps / 100);
-		if(trimn < 1) trimn = 1;
-		for(ti = 0; ti < trimn; ti++)
-			trimsum += kls[ti];
-		print("KL(P||Q): mean=%.6f  trim=%.6f  p99=%.6f  max=%.6f (@%d)  Top1=%.1f%% (%ld/%d)  Top20=%.1f%% (%ld/%d)\n",
-			totkl / (double)nsteps, trimsum / (double)trimn, p99kl, maxkl, maxkltok,
-			100.0 * (double)top1hit / (double)nsteps, top1hit, nsteps,
-			100.0 * (double)top20hit / (20.0 * (double)nsteps), top20hit, 20 * nsteps);
+		pplprintcmp(kls, nsteps, totkl, maxkl, maxkltok, top1hit, top20hit);
 		close(cmpfd);
 		free(ref);
 		free(kls);
