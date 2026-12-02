@@ -23,12 +23,26 @@ struct GpuModelCfg {
 	int mtpnorm;
 	int nlayers;
 	int mtpnlayers;
+	int hccount;
+	int hclowrank;
+	int gdnsigmoid;
+	int hcmixnorm;
+	int hcmixdown;
+	int hcmixup;
 };
 
 struct GpuLayerCfg {
 	int islinear;
 	int rmsatt;
 	int rmsffn;
+	int attnhcnorm;
+	int attnhcdown;
+	int attnhcup;
+	int attnhcinj;
+	int mlphcnorm;
+	int mlphcdown;
+	int mlphcup;
+	int mlphcinj;
 	int shw1;
 	int shw3;
 	int shw2;

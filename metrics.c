@@ -26,6 +26,12 @@ cycleadd(uvlong *metric, uvlong t)
 	*metric += t1 - t;
 }
 
+static vlong
+hcbytes(HyperConn *hc)
+{
+	return tbytes(&hc->hcnorm) + tbytes(&hc->wdown) + tbytes(&hc->wup) + tbytes(&hc->winject);
+}
+
 void
 metricnorm(int tid, Tensor *w, int ntokens, vlong *w0)
 {
@@ -155,6 +161,7 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 		break;
 	case M_GPUGDN: {
 		vlong auxb = tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight) +
+			hcbytes(&lw->attnhc) + hcbytes(&lw->mlphc) +
 			tbytes(&lw->in_proj_a) + tbytes(&lw->in_proj_b) + tbytes(&lw->conv1d_w) +
 			tbytes(&lw->dt_bias) + tbytes(&lw->A_log) + tbytes(&lw->lin_norm);
 		vlong cstate = (vlong)(ai->linear_kernel - 1) * ai->linear_conv_dim * sizeof(float);
@@ -167,7 +174,8 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 		break;
 	}
 	case M_GPUATTN: {
-		vlong auxb = tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight) + ropenormbytes(ai, lw);
+		vlong auxb = tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight) +
+			hcbytes(&lw->attnhc) + hcbytes(&lw->mlphc) + ropenormbytes(ai, lw);
 		vlong kvb = 0;
 		pool.wall.gpuattn += dt;
 		pool.wall.bytesgpuattn += (vlong)nch8 * (tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) + tbytes(&lw->wo)) + (vlong)cnt * auxb;
@@ -182,8 +190,9 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 	case M_GPUCLS:
 	case M_GPUMTPCLS: {
 		Tensor *nw = (phase == M_GPUMTPCLS) ? &ai->mtp_norm : &ai->rmsfinalweight;
+		vlong hb = (phase == M_GPUMTPCLS) ? 0 : hcbytes(&ai->hcmix);
 		pool.wall.gpucls += dt;
-		pool.wall.bytesgpucls += (vlong)nch8 * tensorbytes(ai->wcls.kind, aux, ai->wcls.cols) + (vlong)cnt * tbytes(nw);
+		pool.wall.bytesgpucls += (vlong)nch8 * tensorbytes(ai->wcls.kind, aux, ai->wcls.cols) + (vlong)cnt * (tbytes(nw) + hb);
 		break;
 	}
 	case M_GPUMTPFC:
@@ -306,7 +315,7 @@ metricsweightbytes(AI *model, vlong ngen, vlong *matmulout, vlong *otherout, vlo
 
 	for(l = 0; l < model->nlayers; l++){
 		lw = &model->layers[l];
-		otherest += tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight);
+		otherest += tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight) + hcbytes(&lw->attnhc) + hcbytes(&lw->mlphc);
 		if(model->layer_types[l] == LAYER_LINEAR_ATTN){
 			mmest += tbytes(&lw->in_proj_qkv) + tbytes(&lw->in_proj_z) + tbytes(&lw->in_proj_b) +
 				tbytes(&lw->in_proj_a) + tbytes(&lw->out_proj);
@@ -324,7 +333,7 @@ metricsweightbytes(AI *model, vlong ngen, vlong *matmulout, vlong *otherout, vlo
 			mmest += tbytes(&lw->w1) + tbytes(&lw->w3) + tbytes(&lw->w2);
 		}
 	}
-	otherest += tbytes(&model->rmsfinalweight);
+	otherest += tbytes(&model->rmsfinalweight) + hcbytes(&model->hcmix);
 	if(model->tokenembeddingtable.data != nil)
 		otherest += tensorbytes(model->tokenembeddingtable.kind, 1, model->dmodel);
 	mmest += tbytes(&model->wcls);

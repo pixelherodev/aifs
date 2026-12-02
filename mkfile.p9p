@@ -79,6 +79,14 @@ safetensors.o: safetensors.c cfgtable.h json_p9p.h .p9p/dat.h .p9p/fns.h port_p9
 	$SED safetensors.c > .p9p/safetensors.c
 	$CC $P9PFLAGS -o $target .p9p/safetensors.c
 
+configgen.o: configgen.c
+	mkdir -p .p9p
+	cp configgen.c .p9p/configgen.c
+	$CC $CFLAGS -o $target .p9p/configgen.c
+
+p9.configgen: configgen.o
+	$LD -o $target $prereq
+
 p9.safetensors: safetensors.o util.o tensor.o avx.o
 	$LD -o $target $prereq -lm
 

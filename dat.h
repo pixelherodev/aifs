@@ -5,6 +5,7 @@ typedef struct AISession AISession;
 typedef struct AISessionConfig AISessionConfig;
 typedef struct AISessionSnapshot AISessionSnapshot;
 typedef struct Tensor Tensor;
+typedef struct HyperConn HyperConn;
 typedef struct Chunk Chunk;
 typedef struct Res Res;
 typedef struct ArrivalSlot ArrivalSlot;
@@ -28,6 +29,7 @@ enum {
 	AQWEN2 = 1,
 	AQWEN3,
 	AQWEN35,
+	AQWEN4,
 };
 
 enum {
@@ -60,9 +62,17 @@ struct Tensor {
 };
 #pragma pack off
 
+struct HyperConn {
+	Tensor hcnorm;
+	Tensor wdown;
+	Tensor wup;
+	Tensor winject;
+};
+
 struct LayerWeights {
 	int type;
 	Tensor rmsattweight;
+	HyperConn attnhc;
 	Tensor wq, wk, wv, wo;
 	Tensor q_norm, k_norm;
 	Tensor bq, bk, bv;
@@ -72,6 +82,7 @@ struct LayerWeights {
 	Tensor out_proj;
 
 	Tensor rmsffnweight;
+	HyperConn mlphc;
 	Tensor w1, w3, w2;
 	int is_moe;
 	Tensor gate;
@@ -101,6 +112,14 @@ struct AI {
 	u32int specstart;
 	u32int clssplit;
 
+	u32int hccount, hclowrank;
+	u32int idxnheads, idxkvheads, idxheaddim, idxcompress, idxbudget;
+	u32int pleembeddim, pleconvk, plengram, pleheads, plenshards, pletotalrows, plerowdim;
+	uchar layerple[128];
+	u64int plemult[8];
+	u64int pleoffsets[32];
+	u64int plevocabs[32];
+
 	char *strpool;
 	u32int *tokoff;
 	u32int *csroff;
@@ -109,6 +128,7 @@ struct AI {
 
 	Tensor tokenembeddingtable;
 	Tensor rmsfinalweight;
+	HyperConn hcmix;
 	Tensor wcls;
 	Tensor wclslo;
 	Tensor wclshi;
@@ -147,9 +167,14 @@ struct AIRunState {
 	float *moe_w;
 	u16int *moe_utok;
 	uchar *moe_uslot;
-	int moe_uexp[256];
-	int moe_ucnt[256];
+	int *moe_uexp;
+	int *moe_ucnt;
 	int moe_nu;
+	Tensor hcx;
+	Tensor hcnormed;
+	Tensor hcmid;
+	Tensor hcgate;
+	Tensor hcinj;
 	uchar *xbq8;
 	uchar *w2q8;
 	uchar *xblut;
@@ -386,6 +411,8 @@ struct ThreadBounds {
 	int gdn_conv_r0, gdn_conv_r1;
 	int gdn_h0, gdn_h1;
 	int gate0, gate1;
+	int hcdown0, hcdown1;
+	int hcup0, hcup1;
 	int clsa0, clsa1;
 	int clsb0, clsb1;
 };

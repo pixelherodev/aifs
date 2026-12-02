@@ -263,6 +263,22 @@ scratchinitcore(AIRunState *st, AI *ai, int maxbatch, vlong qdim, vlong maxdim)
 	if(ai->linear_val_dim > maxcols) maxcols = ai->linear_val_dim;
 	if(ai->shared_dff > maxcols) maxcols = ai->shared_dff;
 	if(ai->moe_dff > maxcols) maxcols = ai->moe_dff;
+	if(ai->hccount > 0){
+		vlong hcdim = (vlong)ai->hccount * ai->dmodel;
+		if(hcdim > maxcols)
+			maxcols = hcdim;
+		st->hcx      = tensoralloc(F32, maxbatch, hcdim);
+		st->hcnormed = tensoralloc(F32, maxbatch, hcdim);
+		st->hcmid    = tensoralloc(F32, maxbatch, ai->hclowrank);
+		st->hcgate   = tensoralloc(F32, maxbatch, hcdim);
+		st->hcinj    = tensoralloc(F32, maxbatch, ai->hccount);
+		if(st->hcx.data == (void*)-1 || st->hcnormed.data == (void*)-1 ||
+		   st->hcmid.data == (void*)-1 || st->hcgate.data == (void*)-1 ||
+		   st->hcinj.data == (void*)-1){
+			werrstr("sbrk64 failed allocating HC RunState buffers");
+			return -1;
+		}
+	}
 	bstr = (((maxcols + 127) / 128) + 1) * (vlong)sizeof(V3XAct);
 	st->xbq8 = sbrk64((vlong)MOE_CHUNK * bstr);
 	if(st->xbq8 == (void*)-1){
@@ -300,14 +316,17 @@ scratchinitmoe(AIRunState *st, AI *ai)
 	st->moe_hb     = tensoralloc(F32, MOE_CHUNK * ai->nexperts_used, ai->moe_dff);
 	st->moe_idx    = calloc(MOE_CHUNK * ai->nexperts_used, sizeof(int));
 	st->moe_w      = calloc(MOE_CHUNK * ai->nexperts_used, sizeof(float));
-	st->moe_utok   = calloc(256 * MOE_CHUNK, sizeof(u16int));
-	st->moe_uslot  = calloc(256 * MOE_CHUNK, sizeof(uchar));
+	st->moe_utok   = calloc((vlong)ai->nexperts * MOE_CHUNK, sizeof(u16int));
+	st->moe_uslot  = calloc((vlong)ai->nexperts * MOE_CHUNK, sizeof(uchar));
+	st->moe_uexp   = calloc(ai->nexperts, sizeof(int));
+	st->moe_ucnt   = calloc(ai->nexperts, sizeof(int));
 	st->w2q8       = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * bstr);
 	st->xblut      = sbrk64((vlong)MOE_CHUNK * sizeof(V3ActLut));
 	st->w2lut      = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * (w2luts < 16384 ? w2luts : 16384));
 	if(st->moe_logits.data == (void*)-1 || st->moe_hb.data == (void*)-1 ||
 	   st->moe_idx == nil || st->moe_w == nil ||
 	   st->moe_utok == nil || st->moe_uslot == nil ||
+	   st->moe_uexp == nil || st->moe_ucnt == nil ||
 	   st->w2q8 == (void*)-1 || st->xblut == (void*)-1 || st->w2lut == (void*)-1){
 		werrstr("failed allocating MoE RunState buffers");
 		return -1;

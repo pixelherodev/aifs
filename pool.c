@@ -59,6 +59,10 @@ initcommonbounds(AI *ai, int tid, int nactive, ThreadBounds *b)
 		galign = ((ai->nexperts & 7) == 0) ? 8 : 1;
 		slicebounds(ai->nexperts, tid, nactive, galign, &b->gate0, &b->gate1);
 	}
+	if(ai->hccount > 0){
+		slicebounds(ai->hclowrank, tid, nactive, 16, &b->hcdown0, &b->hcdown1);
+		slicebounds((int)(ai->hccount * ai->dmodel), tid, nactive, 16, &b->hcup0, &b->hcup1);
+	}
 	if(ai->clssplit > 0 && ai->clssplit < ai->nvocab){
 		slicebounds(ai->clssplit, tid, nactive, 16, &b->clsa0, &b->clsa1);
 		slicebounds(ai->nvocab - ai->clssplit, tid, nactive, 16, &b->clsb0, &b->clsb1);

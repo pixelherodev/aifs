@@ -261,11 +261,150 @@ fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache
 }
 
 static void
+grinit(AISession *s, int ntokens, int tid, int nactive, int *localsense)
+{
+	AI *ai = s->ai;
+	AIRunState *st = &s->state;
+	vlong dim = ai->dmodel, hcdim = (vlong)ai->hccount * dim;
+	float *src = (float*)st->x.data, *dst = (float*)st->hcx.data;
+	int t, c;
+
+	for(t = tid; t < ntokens; t += nactive){
+		for(c = 0; c < (int)ai->hccount; c++)
+			memmove(dst + (vlong)t * hcdim + (vlong)c * dim, src + (vlong)t * dim, (ulong)dim * sizeof(float));
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+}
+
+static void
+grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nactive, int *localsense)
+{
+	AI *ai = s->ai;
+	AIRunState *st = &s->state;
+	ThreadBounds *b = &pool.bounds[tid];
+	vlong dim = ai->dmodel, hcdim = (vlong)ai->hccount * dim;
+	float invdim = 1.0f / (float)dim, invhc = 1.0f / (float)ai->hccount, eps = ai->rmsnormε;
+	uchar localq8[128 * sizeof(V3XAct) + 64];
+	void *acts[MOE_CHUNK];
+	int actkind, tot = ntokens * (int)ai->hccount, u, t, c, r, i;
+	Tensor wslice;
+
+	for(u = tid; u < tot; u += nactive){
+		vlong off;
+		Tensor insub, outsub, wsub;
+		float ss, scale;
+
+		t = u / (int)ai->hccount;
+		c = u % (int)ai->hccount;
+		off = (vlong)t * hcdim + (vlong)c * dim;
+		insub = tensorvec(hcxin + off, F32, (int)dim);
+		outsub = tensorvec((float*)st->hcnormed.data + off, F32, (int)dim);
+		wsub = tensorslicevec(&hc->hcnorm, (int)((vlong)c * dim), (int)dim);
+		ss = vecsumsq(&insub);
+		scale = 1.0f / (float)sqrt((double)ss * invdim + (double)eps);
+		rmsnorm(&outsub, &insub, &wsub, scale);
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+
+	actkind = prepact(hc->wdown.kind, (float*)st->hcnormed.data, hcdim, localq8, st->xbq8, acts,
+		tid, nactive, localsense, &pool.metrics[tid].syncnorm);
+	if(b->hcdown1 > b->hcdown0){
+		wslice = tensorshard(&hc->wdown, tid, b->hcdown0, b->hcdown1);
+		matmuldispatch(&wslice, &st->hcmid, b->hcdown0, ai->hclowrank, &st->hcnormed, hcdim, actkind, acts);
+		for(t = 0; t < ntokens; t++){
+			float *mp = (float*)st->hcmid.data + (vlong)t * ai->hclowrank;
+			for(r = b->hcdown0; r < b->hcdown1; r++){
+				float v = mp[r] * invhc;
+				mp[r] = v * fastsigmoidf(v);
+			}
+		}
+	}
+	if(hc->winject.data != nil){
+		for(u = tid; u < tot; u += nactive){
+			float *xp, *wp;
+			double acc = 0.0;
+			vlong k;
+
+			t = u / (int)ai->hccount;
+			c = u % (int)ai->hccount;
+			xp = (float*)st->hcnormed.data + (vlong)t * hcdim;
+			wp = (float*)hc->winject.data + (vlong)c * hcdim;
+			for(k = 0; k < hcdim; k++)
+				acc += (double)wp[k] * (double)xp[k];
+			((float*)st->hcinj.data)[u] = 2.0f * fastsigmoidf((float)acc * invhc);
+		}
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+
+	actkind = prepact(hc->wup.kind, (float*)st->hcmid.data, ai->hclowrank, localq8, st->xbq8, acts,
+		tid, nactive, localsense, &pool.metrics[tid].syncnorm);
+	if(b->hcup1 > b->hcup0){
+		wslice = tensorshard(&hc->wup, tid, b->hcup0, b->hcup1);
+		matmuldispatch(&wslice, &st->hcgate, b->hcup0, hcdim, &st->hcmid, ai->hclowrank, actkind, acts);
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+
+	if(b->r1 > b->r0){
+		for(t = 0; t < ntokens; t++){
+			float *xp = (float*)st->xb.data + (vlong)t * dim;
+			float *gp = (float*)st->hcgate.data + (vlong)t * hcdim;
+			float *np = (float*)st->hcnormed.data + (vlong)t * hcdim;
+			for(i = b->r0; i < b->r1; i++){
+				float sum = 0.0f;
+				for(c = 0; c < (int)ai->hccount; c++){
+					vlong idx = (vlong)c * dim + i;
+					sum += fastsigmoidf(gp[idx]) * np[idx];
+				}
+				xp[i] = sum * invhc;
+			}
+		}
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+}
+
+static void
+grwrite(AISession *s, int ntokens, int tid, int nactive, int *localsense)
+{
+	AI *ai = s->ai;
+	AIRunState *st = &s->state;
+	ThreadBounds *b = &pool.bounds[tid];
+	vlong dim = ai->dmodel, hcdim = (vlong)ai->hccount * dim;
+	float *hcx = (float*)st->hcx.data;
+	float *xb2 = (float*)st->xb2.data;
+	float *inj = (float*)st->hcinj.data;
+	int t, c, n = b->r1 - b->r0;
+
+	if(n > 0){
+		for(t = 0; t < ntokens; t++){
+			float *src = xb2 + (vlong)t * dim + b->r0;
+			for(c = 0; c < (int)ai->hccount; c++)
+				vecaddscaled(hcx + (vlong)t * hcdim + (vlong)c * dim + b->r0, src, n, inj[t * (int)ai->hccount + c]);
+		}
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+}
+
+static void
 layerstep(AISession *s, int layer, int tid, int nactive, int *localsense)
 {
 	AI *ai = s->ai;
 	LayerWeights *lw = &ai->layers[layer];
 	vlong kvdim = (vlong)ai->nkvheads * ai->dhead, loff;
+
+	if(ai->arch == AQWEN4){
+		grread(s, &lw->attnhc, (float*)s->state.hcx.data, pool.ntokens, tid, nactive, localsense);
+		if(ai->layer_types[layer] == LAYER_LINEAR_ATTN){
+			deltanetstep(s, lw, s->state.gdn_idx[layer], tid, nactive, localsense);
+		} else {
+			loff = (vlong)s->state.full_idx[layer] * ai->maxseq * kvdim;
+			attnstep(s, lw, &s->kcache, &s->vcache, loff, tid, nactive, localsense);
+		}
+		grwrite(s, pool.ntokens, tid, nactive, localsense);
+		grread(s, &lw->mlphc, (float*)s->state.hcx.data, pool.ntokens, tid, nactive, localsense);
+		ffnstep(s, lw, tid, nactive, localsense);
+		grwrite(s, pool.ntokens, tid, nactive, localsense);
+		return;
+	}
 
 	if(ai->layer_types[layer] == LAYER_LINEAR_ATTN){
 		normstep(&s->state.xb, &s->state.x, &lw->rmsattweight, pool.ntokens, tid, nactive, localsense);
@@ -371,6 +510,7 @@ warmupstate(AISession *s, ThreadBounds *b, int tid, int nactive)
 	Tensor *ts[] = {
 		&st->x, &st->xb, &st->xb2, &st->q, &st->k, &st->v, &st->qg, &st->hb, &st->hb2,
 		&st->moe_logits, &st->moe_hb, &st->gdn_qkv, &st->gdn_z, &st->gdn_b, &st->gdn_a, &st->gdn_y,
+		&st->hcx, &st->hcnormed, &st->hcmid, &st->hcgate, &st->hcinj,
 	};
 
 	for(i = 0; i < nelem(ts); i++)
@@ -388,6 +528,7 @@ warmupstate(AISession *s, ThreadBounds *b, int tid, int nactive)
 		if(ai->linear_val_dim > maxcols) maxcols = ai->linear_val_dim;
 		if(ai->shared_dff > maxcols) maxcols = ai->shared_dff;
 		if(ai->moe_dff > maxcols) maxcols = ai->moe_dff;
+		if((vlong)ai->hccount * ai->dmodel > maxcols) maxcols = (vlong)ai->hccount * ai->dmodel;
 		touchrange(st->xbq8, st->xbq8 + (vlong)ntouch * (((maxcols + 127) / 128 + 1) * (vlong)sizeof(V3XAct)));
 	}
 	if(s->verify_logits != nil && nbak > 0)
@@ -469,8 +610,21 @@ transformerstep(int tid, int nactive)
 	if(gpu.forward != nil && gpu.forward(s, tid, nactive, &localsense))
 		return;
 
+	if(ai->arch == AQWEN4)
+		grinit(s, pool.ntokens, tid, nactive, &localsense);
 	for(layer = 0; layer < (int)ai->nlayers; layer++)
 		layerstep(s, layer, tid, nactive, &localsense);
+
+	if(ai->arch == AQWEN4){
+		grread(s, &ai->hcmix, (float*)st->hcx.data, pool.ntokens, tid, nactive, &localsense);
+		if(pool.verify_mode){
+			clsstep(s, pool.verify_logits, &st->xb, pool.ntokens, tid, nactive, &localsense);
+			return;
+		}
+		xblast = tensorvec((float*)st->xb.data + ((vlong)(pool.ntokens - 1) * dim), F32, dim);
+		clsstep(s, (float*)st->logits.data, &xblast, 1, tid, nactive, &localsense);
+		return;
+	}
 
 	if(pool.verify_mode){
 		normstep(&st->xb, &st->x, &ai->rmsfinalweight, pool.ntokens, tid, nactive, &localsense);

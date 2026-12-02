@@ -434,14 +434,16 @@ outprojres(AISession *s, Tensor *w, Tensor *in, vlong instride, int actkind, voi
 		cycles(&t0);
 		matmuldispatch(&wslice, &st->xb2, b->r0, dim, in, instride, actkind, acts);
 		cycles(&t1);
-		for(t = 0; t < pool.ntokens; t++){
-			xb2 = tensorsliceoffset(&st->xb2, (vlong)t * dim + b->r0, b->r1 - b->r0);
-			x   = tensorsliceoffset(&st->x, (vlong)t * dim + b->r0, b->r1 - b->r0);
-			vecadd(&x, &xb2);
-		}
-		cycles(&t2);
 		*projcycles += (t1 - t0);
-		pool.metrics[tid].cyclesres += (t2 - t1);
+		if(s->ai->arch != AQWEN4){
+			for(t = 0; t < pool.ntokens; t++){
+				xb2 = tensorsliceoffset(&st->xb2, (vlong)t * dim + b->r0, b->r1 - b->r0);
+				x   = tensorsliceoffset(&st->x, (vlong)t * dim + b->r0, b->r1 - b->r0);
+				vecadd(&x, &xb2);
+			}
+			cycles(&t2);
+			pool.metrics[tid].cyclesres += (t2 - t1);
+		}
 	}
 	barriersync(tid, nactive, sense, nil, &pool.metrics[tid].syncnormred);
 }
@@ -526,16 +528,22 @@ gdnqknormdecay(float *qh, float *khv, float *qraw, float *kraw, vlong dk, float 
 }
 
 static void
-gdngatednorm(float *yh, float *zh, float *gnorm, vlong dv, float eps)
+gdngatednorm(float *yh, float *zh, float *gnorm, vlong dv, float eps, int usesigmoid)
 {
 	float oss, oscale, swbuf[512];
 	Tensor yt = tensorvec(yh, F32, (int)dv);
 	Tensor nt = tensorvec(gnorm, F32, (int)dv);
 	Tensor swin;
+	vlong i;
 
 	oss = vecsumsq(&yt);
 	oscale = 1.0f / (float)sqrt((double)(oss / (float)dv + eps));
 	rmsnorm(&yt, &yt, &nt, oscale);
+	if(usesigmoid){
+		for(i = 0; i < dv; i++)
+			yh[i] *= fastsigmoidf(zh[i]);
+		return;
+	}
 	memmove(swbuf, zh, (ulong)dv * sizeof(float));
 	memmove(swbuf + dv, yh, (ulong)dv * sizeof(float));
 	swin = tensorvec(swbuf, F32, (int)(2 * dv));
@@ -662,6 +670,7 @@ gdnnormquantfused(GdnCtx *c)
 {
 	float *gnorm = (float*)c->lw->lin_norm.data;
 	int nsb = c->nvheads >> 2, totu = pool.ntokens * nsb, u, t, sb, hh, h;
+	int usesigmoid = (c->s->ai->arch == AQWEN4);
 
 	for(u = c->tid; u < totu; u += c->nactive){
 		float *z, *yp;
@@ -671,7 +680,7 @@ gdnnormquantfused(GdnCtx *c)
 		yp = (float*)c->st->gdn_y.data + (vlong)t * c->valdim;
 		for(hh = 0; hh < 4; hh++){
 			h = sb * 4 + hh;
-			gdngatednorm(yp + h * c->dv, z + h * c->dv, gnorm, c->dv, c->s->ai->rmsnormε);
+			gdngatednorm(yp + h * c->dv, z + h * c->dv, gnorm, c->dv, c->s->ai->rmsnormε, usesigmoid);
 		}
 		quantizev3act(c->st->gdn_yq8 + ((vlong)t * nsb * 4 + sb * 4) * sizeof(V3XAct), yp + (vlong)sb * 512, 512);
 	}
@@ -681,6 +690,7 @@ static void
 gdnnormquant(GdnCtx *c)
 {
 	float *gnorm = (float*)c->lw->lin_norm.data;
+	int usesigmoid = (c->s->ai->arch == AQWEN4);
 	int h, t;
 
 	if(c->fuseyq8){
@@ -691,7 +701,7 @@ gdnnormquant(GdnCtx *c)
 		for(t = 0; t < pool.ntokens; t++){
 			float *z = (float*)c->st->gdn_z.data + (vlong)t * c->valdim;
 			float *yp = (float*)c->st->gdn_y.data + (vlong)t * c->valdim;
-			gdngatednorm(yp + h * c->dv, z + h * c->dv, gnorm, c->dv, c->s->ai->rmsnormε);
+			gdngatednorm(yp + h * c->dv, z + h * c->dv, gnorm, c->dv, c->s->ai->rmsnormε, usesigmoid);
 		}
 	}
 }
@@ -702,6 +712,8 @@ gdnrecplain(GdnCtx *c)
 	float qh[256], khv[256];
 	float *dtbias = (float*)c->lw->dt_bias.data, *alog = (float*)c->lw->A_log.data, *gnorm = (float*)c->lw->lin_norm.data;
 	int h, kh, t;
+
+	assert(c->s->ai->arch != AQWEN4);
 
 	for(h = c->b->gdn_h0; h < c->b->gdn_h1; h++){
 		vlong soff = ((vlong)c->lidx * c->nvheads + h) * c->dv * c->dv;

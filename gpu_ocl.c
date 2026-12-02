@@ -79,6 +79,13 @@ static size_t attnflashmaxwg = 512;
 static cl_kernel k_vec_add_moe_shared;
 static cl_kernel k_logits_max;
 static cl_kernel k_logits_p1;
+static cl_kernel k_hc_expand;
+static cl_kernel k_hc_group_rmsnorm_quant;
+static cl_kernel k_hc_silu_scale_quant;
+static cl_kernel k_hc_inject_weights;
+static cl_kernel k_hc_mix_reduce_quant;
+static cl_kernel k_hc_inject_add;
+static cl_kernel k_hc_vec_add_moe_shared;
 
 static cl_mem buf_q4lut;
 static cl_mem buf_q4pair;
@@ -110,6 +117,7 @@ static DevBuf scratchx, scratcho1, scratcho2, scratcho3;
 static DevBuf scratchhb1, scratchhb3, scratchhbq8, scratchshout;
 static DevBuf devx, devxb, devmoe, devshgate, devq, devga, devgb, devgy, devyq8;
 static DevBuf devattnml, devattnacc;
+static DevBuf devhcnorm, devhcq8, devhcmid, devhcgate, devhcinj;
 static DevBuf gdnstatebak, gdnconvbak;
 
 static unsigned char *host_xbuf;
@@ -301,8 +309,15 @@ initkernels(void)
 		{ &kattnflash,             "attnflash" },
 		{ &kattncorereduce,        "attncorereduce" },
 		{ &k_vec_add_moe_shared,   "vec_add_moe_shared" },
-		{ &k_logits_max,           "logits_reduce_max" },
-		{ &k_logits_p1,            "logits_reduce_p1" },
+		{ &k_logits_max,             "logits_reduce_max" },
+		{ &k_logits_p1,              "logits_reduce_p1" },
+		{ &k_hc_expand,              "hc_expand" },
+		{ &k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant" },
+		{ &k_hc_silu_scale_quant,    "hc_silu_scale_quant" },
+		{ &k_hc_inject_weights,      "hc_inject_weights" },
+		{ &k_hc_mix_reduce_quant,    "hc_mix_reduce_quant" },
+		{ &k_hc_inject_add,          "hc_inject_add" },
+		{ &k_hc_vec_add_moe_shared,  "hc_vec_add_moe_shared" },
 	};
 	size_t ki;
 	cl_int err;
@@ -998,6 +1013,65 @@ enqrmsnorm(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idw, int dim, float ep
 }
 
 static void
+enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int idup, int idinj, int ntok, int writef32, int writeq8)
+{
+	GpuModelCfg *m = &gpumodel;
+	int hcc = m->hccount;
+	int hcdim = hcc * m->dmodel;
+	float invhc = 1.0f / (float)hcc;
+	int nsbhc = (hcdim + 127) >> 7;
+	int nsbmid = (m->hclowrank + 127) >> 7;
+	int nsbd = (m->dmodel + 127) >> 7;
+	cl_mem wnorm = gpubuf(idnorm);
+
+	assert(hcc > 0 && m->hclowrank > 0 && (m->dmodel & 127) == 0);
+	devbufensure(&devhcnorm, (size_t)ntok * (size_t)hcdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devhcq8, (size_t)ntok * (size_t)nsbhc * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&devhcmid, (size_t)ntok * (size_t)m->hclowrank * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devhcgate, (size_t)ntok * (size_t)hcdim * sizeof(float), CL_MEM_READ_WRITE);
+	if(idinj > 0)
+		devbufensure(&devhcinj, (size_t)ntok * (size_t)hcc * sizeof(float), CL_MEM_READ_WRITE);
+
+	{
+		size_t gsz[2] = { 256, (size_t)ntok * (size_t)hcc };
+		size_t lsz[2] = { 256, 1 };
+		ClArg a[] = { AMEM(devhcnorm.mem), AMEM(devhcq8.mem), AMEM(inbuf), AMEM(wnorm), AINT(m->dmodel), AINT(hcc), AFLT(m->eps) };
+		cllaunch(k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 2, gsz, lsz, a, 7, NULL);
+	}
+	enqueuegemm(devhcmid.mem, m->hclowrank, &gputensors[iddown - 1], devhcq8.mem, ntok, 0, m->hclowrank);
+	if(idinj > 0){
+		cl_mem winj = gpubuf(idinj);
+		size_t gsz[2] = { (size_t)hcc * 256, (size_t)ntok };
+		size_t lsz[2] = { 256, 1 };
+		ClArg a[] = { AMEM(devhcinj.mem), AMEM(devhcnorm.mem), AMEM(winj), AINT(hcdim), AINT(hcc), AFLT(invhc) };
+		cllaunch(k_hc_inject_weights, "hc_inject_weights", 2, gsz, lsz, a, 6, NULL);
+	}
+	{
+		size_t gsz[2] = { (size_t)nsbmid * 32, (size_t)ntok };
+		size_t lsz[2] = { 32, 1 };
+		ClArg a[] = { AMEM(devhcq8.mem), AMEM(devhcmid.mem), AINT(m->hclowrank), AFLT(invhc) };
+		cllaunch(k_hc_silu_scale_quant, "hc_silu_scale_quant", 2, gsz, lsz, a, 4, NULL);
+	}
+	enqueuegemm(devhcgate.mem, hcdim, &gputensors[idup - 1], devhcq8.mem, ntok, 0, hcdim);
+	{
+		size_t gsz[2] = { (size_t)nsbd * 32, (size_t)ntok };
+		size_t lsz[2] = { 32, 1 };
+		ClArg a[] = { AMEM(outf32), AMEM(outq8), AMEM(devhcgate.mem), AMEM(devhcnorm.mem), AINT(m->dmodel), AINT(hcc), AFLT(invhc), AINT(writef32), AINT(writeq8) };
+		cllaunch(k_hc_mix_reduce_quant, "hc_mix_reduce_quant", 2, gsz, lsz, a, 9, NULL);
+	}
+}
+
+static void
+enqhcadd(cl_mem xbuf, cl_mem ybuf, cl_mem injbuf, int dim, int hccount, int ntok)
+{
+	size_t gsz[2] = { ((size_t)dim + 255) & ~255UL, (size_t)ntok };
+	size_t lsz[2] = { 256, 1 };
+	ClArg a[] = { AMEM(xbuf), AMEM(ybuf), AMEM(injbuf), AINT(dim), AINT(hccount), AINT(ntok) };
+
+	cllaunch(k_hc_inject_add, "hc_inject_add", 2, gsz, lsz, a, 6, NULL);
+}
+
+static void
 enqquantv3(cl_mem dstq8, cl_mem srcf32, int cols, int ntok)
 {
 	int nsb = (cols + 127) >> 7;
@@ -1174,7 +1248,10 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 	devbufensure(&devxb, xbbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, q8tot, CL_MEM_READ_WRITE);
 
-	enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsffn, m->dmodel, m->eps, ntok, 1, 1);
+	if(m->hccount > 0)
+		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->mlphcnorm, lc->mlphcdown, lc->mlphcup, lc->mlphcinj, ntok, 1, 1);
+	else
+		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsffn, m->dmodel, m->eps, ntok, 1, 1);
 
 	err = clEnqueueReadBuffer(gpuq, devxb.mem, CL_FALSE, 0, xbbytes, xbout, 0, NULL, NULL);
 	if(err != CL_SUCCESS) cldie("finishffnprep read xb", err);
@@ -1210,10 +1287,27 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 void
 gpuxupload(float *x, int dmodel, int ntok)
 {
+	GpuModelCfg *m = &gpumodel;
 	size_t bytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 	cl_int err;
 
 	pthread_mutex_lock(&gpulock);
+	if(m->hccount > 0){
+		size_t gsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
+		size_t lsz[2] = { 256, 1 };
+		ClArg a[] = { AMEM(devx.mem), AMEM(devxb.mem), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
+
+		devbufensure(&devxb, bytes, CL_MEM_READ_WRITE);
+		devbufensure(&devx, bytes * (size_t)m->hccount, CL_MEM_READ_WRITE);
+		err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
+		if(err != CL_SUCCESS){
+			pthread_mutex_unlock(&gpulock);
+			cldie("gpuxupload", err);
+		}
+		cllaunch(k_hc_expand, "hc_expand", 2, gsz, lsz, a, 5, NULL);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
 	devbufensure(&devx, bytes, CL_MEM_READ_WRITE);
 	err = clEnqueueWriteBuffer(gpuq, devx.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
 	pthread_mutex_unlock(&gpulock);
@@ -1242,7 +1336,10 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 	devbufensure(&devyq8, (size_t)ntok * (size_t)nsbv * V3XACTSZ, CL_MEM_READ_WRITE);
 	devbufensure(&scratcho3, (size_t)ntok * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 
-	enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, ntok, 1, 1);
+	if(m->hccount > 0)
+		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->attnhcnorm, lc->attnhcdown, lc->attnhcup, lc->attnhcinj, ntok, 1, 1);
+	else
+		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, ntok, 1, 1);
 
 	enqueuegemm_qkv(scratcho1.mem, m->convdim, &gputensors[lc->qkv - 1],
 		scratcho2.mem, m->valdim, &gputensors[lc->z - 1],
@@ -1285,12 +1382,17 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 		{
 			size_t ngsz[2] = { (size_t)m->nvheads * 32, (size_t)ntok };
 			size_t nlsz[2] = { 32, 1 };
-			ClArg na[] = { AMEM(devyq8.mem), AMEM(devgy.mem), AMEM(scratcho2.mem), AMEM(lnbuf), AINT(m->valdim), AINT(m->nvheads), AFLT(m->eps) };
-			cllaunch(k_gdn_gated_norm_quant, "gdn_gated_norm_quant", 2, ngsz, nlsz, na, 7, NULL);
+			ClArg na[] = { AMEM(devyq8.mem), AMEM(devgy.mem), AMEM(scratcho2.mem), AMEM(lnbuf), AINT(m->valdim), AINT(m->nvheads), AFLT(m->eps), AINT(m->gdnsigmoid) };
+			cllaunch(k_gdn_gated_norm_quant, "gdn_gated_norm_quant", 2, ngsz, nlsz, na, 8, NULL);
 		}
 	}
 
-	enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
+	if(m->hccount > 0){
+		enqueuegemm_ex(scratcho3.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, ntok, 0, m->dmodel, 0);
+		enqhcadd(devx.mem, scratcho3.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
+	} else {
+		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
+	}
 
 	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride);
 }
@@ -1324,7 +1426,10 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 	devbufensure(&devgy, (size_t)ntok * (size_t)qdim * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devyq8, (size_t)ntok * (size_t)nsbq * V3XACTSZ, CL_MEM_READ_WRITE);
 
-	enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, ntok, 0, 1);
+	if(m->hccount > 0)
+		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->attnhcnorm, lc->attnhcdown, lc->attnhcup, lc->attnhcinj, ntok, 0, 1);
+	else
+		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, ntok, 0, 1);
 
 	enqueuegemm_qkv(scratcho1.mem, qindim, &gputensors[lc->wq - 1],
 		scratcho2.mem, kvdim, &gputensors[lc->wk - 1],
@@ -1349,7 +1454,12 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 	attncorerun(kc, vc, fidx, gs->maxseq, startpos, ntok, NULL);
 
 	enqquantv3(devyq8.mem, devgy.mem, qdim, ntok);
-	enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
+	if(m->hccount > 0){
+		enqueuegemm_ex(devxb.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, ntok, 0, m->dmodel, 0);
+		enqhcadd(devx.mem, devxb.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
+	} else {
+		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
+	}
 
 	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride);
 }
@@ -1357,6 +1467,7 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 void
 gpumoecommit(float *moedelta, float *shgate, int hasshared, int dmodel, int ntok)
 {
+	GpuModelCfg *m = &gpumodel;
 	size_t mbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 	size_t gbytes = (size_t)ntok * sizeof(float);
 	size_t gsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
@@ -1374,7 +1485,10 @@ gpumoecommit(float *moedelta, float *shgate, int hasshared, int dmodel, int ntok
 		err = clEnqueueWriteBuffer(gpuq, devshgate.mem, CL_FALSE, 0, gbytes, shgate, 0, NULL, NULL);
 		if(err != CL_SUCCESS) cldie("gpumoecommit write shgate", err);
 	}
-	{
+	if(m->hccount > 0){
+		ClArg a[] = { AMEM(devx.mem), AMEM(devmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
+		cllaunch(k_hc_vec_add_moe_shared, "hc_vec_add_moe_shared", 2, gsz, lsz, a, 9, NULL);
+	} else {
 		ClArg a[] = { AMEM(devx.mem), AMEM(devmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok) };
 		cllaunch(k_vec_add_moe_shared, "vec_add_moe_shared", 2, gsz, lsz, a, 7, NULL);
 	}
@@ -1446,7 +1560,10 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 	devbufensure(&devxb, xbbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)ntok * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
 
-	enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, rmsid, m->dmodel, m->eps, ntok, xbout != NULL, wantcls);
+	if(m->hccount > 0 && !ismtp)
+		enqhcread(devxb.mem, scratchx.mem, devx.mem, m->hcmixnorm, m->hcmixdown, m->hcmixup, 0, ntok, xbout != NULL, wantcls);
+	else
+		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, rmsid, m->dmodel, m->eps, ntok, xbout != NULL, wantcls);
 	if(xbout != NULL)
 		clread(devxb.mem, CL_FALSE, 0, xbbytes, xbout, "gpufinalnormcls read xb");
 	if(!wantcls){

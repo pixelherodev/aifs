@@ -477,7 +477,7 @@ moechunk(MoeCtx *c, int prepinput, int zerodst, int routeraux, int waux, uchar *
 	metricstep(c->tid, M_MOEW13, c->s, c->lw, &w0, waux);
 	if(zerodst && c->b->r1 > c->b->r0){
 		for(t = 0; t < c->cnt; t++)
-			memset(c->dst + ((vlong)t * c->dim) + c->b->r0, 0, (ulong)(c->b->r1 - c->b->r0) * sizeof(float));
+			memset(c->dst + ((vlong)(c->boff + t) * c->dim) + c->b->r0, 0, (ulong)(c->b->r1 - c->b->r0) * sizeof(float));
 	}
 	moew2(c);
 	metricstep(c->tid, M_MOEW2, c->s, c->lw, &w0, waux);
@@ -508,10 +508,11 @@ moeffnstep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense
 	MoeCtx c;
 	uchar localq8[128 * sizeof(V3XAct) + 64];
 	V3ActLut locallut;
-	int boff, cnt;
+	int boff, cnt, ishc = (s->ai->arch == AQWEN4);
+	float *dst = ishc ? (float*)s->state.xb2.data : (float*)s->state.x.data;
 
 	assert(lw->gate.data != nil && lw->ew1 != nil && lw->ew3 != nil && lw->ew2 != nil);
-	moectxinit(&c, s, lw, (float*)s->state.x.data, 1, tid, nactive, localsense);
+	moectxinit(&c, s, lw, dst, 1, tid, nactive, localsense);
 
 	for(boff = 0; boff < pool.ntokens; boff += MOE_CHUNK){
 		cnt = pool.ntokens - boff;
@@ -519,7 +520,7 @@ moeffnstep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense
 			cnt = MOE_CHUNK;
 		c.boff = boff;
 		c.cnt = cnt;
-		moechunk(&c, 1, 0, 0, 1, localq8, &locallut);
+		moechunk(&c, 1, ishc, 0, 1, localq8, &locallut);
 	}
 }
 

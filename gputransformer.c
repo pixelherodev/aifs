@@ -28,10 +28,19 @@ uploadaux(Tensor *t)
 }
 
 static void
+uploadhcaux(HyperConn *hc)
+{
+	uploadaux(&hc->hcnorm);
+	uploadaux(&hc->winject);
+}
+
+static void
 uploadlayeraux(LayerWeights *lw)
 {
 	uploadaux(&lw->rmsattweight);
 	uploadaux(&lw->rmsffnweight);
+	uploadhcaux(&lw->attnhc);
+	uploadhcaux(&lw->mlphc);
 	if(lw->type == LAYER_LINEAR_ATTN){
 		uploadaux(&lw->in_proj_a);
 		uploadaux(&lw->in_proj_b);
@@ -57,6 +66,14 @@ reglayer(int ismtp, int layer, LayerWeights *lw)
 	lc.islinear = (lw->type == LAYER_LINEAR_ATTN);
 	lc.rmsatt = lw->rmsattweight.gpuid;
 	lc.rmsffn = lw->rmsffnweight.gpuid;
+	lc.attnhcnorm = lw->attnhc.hcnorm.gpuid;
+	lc.attnhcdown = lw->attnhc.wdown.gpuid;
+	lc.attnhcup   = lw->attnhc.wup.gpuid;
+	lc.attnhcinj  = lw->attnhc.winject.gpuid;
+	lc.mlphcnorm  = lw->mlphc.hcnorm.gpuid;
+	lc.mlphcdown  = lw->mlphc.wdown.gpuid;
+	lc.mlphcup    = lw->mlphc.wup.gpuid;
+	lc.mlphcinj   = lw->mlphc.winject.gpuid;
 	lc.shw1 = lw->sharedw1.gpuid;
 	lc.shw3 = lw->sharedw3.gpuid;
 	lc.shw2 = lw->shared_w2.gpuid;
@@ -112,6 +129,12 @@ gpumodelreg(AI *ai)
 	mc.mtpnorm = ai->mtp_norm.gpuid;
 	mc.nlayers = (int)ai->nlayers;
 	mc.mtpnlayers = (int)ai->mtp_nlayers;
+	mc.hccount = (int)ai->hccount;
+	mc.hclowrank = (int)ai->hclowrank;
+	mc.gdnsigmoid = (ai->arch == AQWEN4);
+	mc.hcmixnorm = ai->hcmix.hcnorm.gpuid;
+	mc.hcmixdown = ai->hcmix.wdown.gpuid;
+	mc.hcmixup = ai->hcmix.wup.gpuid;
 	gpumodelinit(&mc);
 
 	for(l = 0; l < ai->nlayers; l++)
@@ -131,6 +154,7 @@ gpuloadaux(AI *ai)
 	for(l = 0; l < ai->nlayers; l++)
 		uploadlayeraux(&ai->layers[l]);
 	uploadaux(&ai->rmsfinalweight);
+	uploadhcaux(&ai->hcmix);
 	for(l = 0; l < ai->mtp_nlayers; l++)
 		uploadlayeraux(&ai->mtp_layers[l]);
 	if(ai->mtp_nlayers > 0)
@@ -142,10 +166,27 @@ gpuloadaux(AI *ai)
 }
 
 static int
-gpulayerready(LayerWeights *lw)
+gpuhcready(HyperConn *hc, int needinj)
 {
-	if(!lw->is_moe || lw->rmsattweight.gpuid <= 0 || lw->rmsffnweight.gpuid <= 0)
+	if(hc->hcnorm.gpuid <= 0 || hc->wdown.gpuid <= 0 || hc->wup.gpuid <= 0)
 		return 0;
+	if(needinj && hc->winject.gpuid <= 0)
+		return 0;
+	return 1;
+}
+
+static int
+gpulayerready(AI *ai, LayerWeights *lw)
+{
+	if(!lw->is_moe)
+		return 0;
+	if(ai->arch == AQWEN4){
+		if(!gpuhcready(&lw->attnhc, 1) || !gpuhcready(&lw->mlphc, 1))
+			return 0;
+	} else {
+		if(lw->rmsattweight.gpuid <= 0 || lw->rmsffnweight.gpuid <= 0)
+			return 0;
+	}
 	if(lw->type == LAYER_LINEAR_ATTN){
 		return (lw->in_proj_qkv.gpuid > 0 && lw->in_proj_z.gpuid > 0 &&
 			lw->in_proj_a.gpuid > 0 && lw->in_proj_b.gpuid > 0 &&
@@ -157,12 +198,12 @@ gpulayerready(LayerWeights *lw)
 }
 
 static int
-gpulayersready(LayerWeights *layers, u32int n)
+gpulayersready(AI *ai, LayerWeights *layers, u32int n)
 {
 	u32int l;
 
 	for(l = 0; l < n; l++)
-		if(!gpulayerready(&layers[l]))
+		if(!gpulayerready(ai, &layers[l]))
 			return 0;
 	return 1;
 }
@@ -171,9 +212,10 @@ static int
 gpuspineready(AISession *s)
 {
 	AI *ai = s->ai;
+	int finalok = (ai->arch == AQWEN4) ? gpuhcready(&ai->hcmix, 0) : (ai->rmsfinalweight.gpuid > 0);
 
-	return s->gpusessid > 0 && ai->gpuropecos > 0 && ai->rmsfinalweight.gpuid > 0 &&
-		ai->wcls.gpuid > 0 && gpulayersready(ai->layers, ai->nlayers);
+	return s->gpusessid > 0 && ai->gpuropecos > 0 && finalok &&
+		ai->wcls.gpuid > 0 && gpulayersready(ai, ai->layers, ai->nlayers);
 }
 
 static int
@@ -182,7 +224,7 @@ gpumtpready(AISession *s)
 	AI *ai = s->ai;
 
 	return s->gpusessid > 0 && ai->gpuropecos > 0 && ai->mtp_nlayers > 0 &&
-		ai->mtp_norm.gpuid > 0 && gpulayersready(ai->mtp_layers, ai->mtp_nlayers);
+		ai->mtp_norm.gpuid > 0 && gpulayersready(ai, ai->mtp_layers, ai->mtp_nlayers);
 }
 
 static void

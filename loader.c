@@ -24,6 +24,8 @@ enum {
 	SHARD_GDNQKV,
 	SHARD_GDNZ,
 	SHARD_GATE,
+	SHARD_HCDOWN,
+	SHARD_HCUP,
 	SHARD_CLSA,
 	SHARD_CLSB,
 	SHARD_GPU = 0x100,
@@ -115,6 +117,8 @@ shardrange(int mode, int tid, int *r0out, int *r1out)
 	case SHARD_GDNQKV: *r0out = b->gdn_qkv0;  *r1out = b->gdn_qkv1;  break;
 	case SHARD_GDNZ:   *r0out = b->gdn_z0;    *r1out = b->gdn_z1;    break;
 	case SHARD_GATE:   *r0out = b->gate0;     *r1out = b->gate1;     break;
+	case SHARD_HCDOWN: *r0out = b->hcdown0;   *r1out = b->hcdown1;   break;
+	case SHARD_HCUP:   *r0out = b->hcup0;     *r1out = b->hcup1;     break;
 	case SHARD_CLSA:   *r0out = b->clsa0;     *r1out = b->clsa1;     break;
 	case SHARD_CLSB:   *r0out = b->clsb0;     *r1out = b->clsb1;     break;
 	default:
@@ -433,6 +437,51 @@ streamreadsharded(Tensor *out, int mode, vlong nbytes)
 }
 
 static int
+streamskiptensor(void)
+{
+	uchar *hdr;
+	int kind, rows, cols;
+	vlong nbytes;
+
+	if(streamalign64() < 0 || streamensure(64) < 0)
+		return -1;
+	hdr = loadctx.rbuf + loadctx.rpos;
+	kind = GBIT32(hdr);
+	rows = GBIT32(hdr + 4);
+	cols = GBIT32(hdr + 8);
+	loadctx.rpos += 64;
+	loadctx.foff += 64;
+
+	nbytes = tensorbytes(kind, rows, cols);
+	if(loadctx.foff + nbytes > loadctx.fsz){
+		loadseterr("skipped tensor (%d x %d, kind %d) exceeds file size at %lld", rows, cols, kind, loadctx.foff);
+		return -1;
+	}
+	if(loadctx.rlen - loadctx.rpos >= nbytes){
+		loadctx.rpos += nbytes;
+		loadctx.foff += nbytes;
+		return 0;
+	}
+	if(flushjobs() < 0)
+		return -1;
+	loadctx.rpos = 0;
+	loadctx.rlen = 0;
+	loadctx.foff += nbytes;
+	return 0;
+}
+
+static int
+skiptensors(int n)
+{
+	int i;
+
+	for(i = 0; i < n; i++)
+		if(streamskiptensor() < 0)
+			return -1;
+	return 0;
+}
+
+static int
 streamreadtensor(Tensor *out, int mode)
 {
 	uchar *hdr;
@@ -505,11 +554,32 @@ readspecs(TensorSpec *sp, int n)
 }
 
 static int
-layerread(AI *ai, int type, int is_moe, int hasbias, int hasqknorm, LayerWeights *lw)
+hcread(HyperConn *hc, int hasinject)
+{
+	TensorSpec sp[] = {
+		{ &hc->hcnorm,  SHARD_NONE },
+		{ &hc->wdown,   SHARD_HCDOWN | SHARD_GPU },
+		{ &hc->wup,     SHARD_HCUP | SHARD_GPU },
+		{ &hc->winject, SHARD_NONE },
+	};
+	return readspecs(sp, hasinject ? 4 : 3);
+}
+
+static int
+layerread(AI *ai, int layer, int ismtp, int type, int is_moe, int hasbias, int hasqknorm, LayerWeights *lw)
 {
 	lw->type = type;
-	if(streamreadtensor(&lw->rmsattweight, SHARD_NONE) < 0)
-		return -1;
+	if(!ismtp && ai->arch == AQWEN4 && ai->layerple[layer]){
+		if(skiptensors(6) < 0)
+			return -1;
+	}
+	if(ai->arch == AQWEN4){
+		if(hcread(&lw->attnhc, 1) < 0)
+			return -1;
+	} else {
+		if(streamreadtensor(&lw->rmsattweight, SHARD_NONE) < 0)
+			return -1;
+	}
 
 	if(lw->type == LAYER_LINEAR_ATTN){
 		TensorSpec lin[] = {
@@ -539,12 +609,21 @@ layerread(AI *ai, int type, int is_moe, int hasbias, int hasqknorm, LayerWeights
 			return -1;
 		if(hasqknorm && readspecs(qkn, nelem(qkn)) < 0)
 			return -1;
+		if(ai->arch == AQWEN4 && ai->idxnheads > 0){
+			if(skiptensors(3) < 0)
+				return -1;
+		}
 		if(hasbias && readspecs(bias, nelem(bias)) < 0)
 			return -1;
 	}
 
-	if(streamreadtensor(&lw->rmsffnweight, SHARD_NONE) < 0)
-		return -1;
+	if(ai->arch == AQWEN4){
+		if(hcread(&lw->mlphc, 1) < 0)
+			return -1;
+	} else {
+		if(streamreadtensor(&lw->rmsffnweight, SHARD_NONE) < 0)
+			return -1;
+	}
 	lw->is_moe = is_moe;
 	if(lw->is_moe){
 		int e;
@@ -621,17 +700,32 @@ addone(Tensor *t)
 }
 
 static void
+fixuphc(HyperConn *hc)
+{
+	addone(&hc->hcnorm);
+	ensuref32(&hc->winject);
+}
+
+static void
 fixupqwen35(AI *ai)
 {
 	int l;
 
-	if(ai->arch != AQWEN35)
+	if(ai->arch != AQWEN35 && ai->arch != AQWEN4)
 		return;
-	addone(&ai->rmsfinalweight);
+	if(ai->arch == AQWEN4)
+		fixuphc(&ai->hcmix);
+	else
+		addone(&ai->rmsfinalweight);
 	for(l = 0; l < (int)ai->nlayers; l++){
 		LayerWeights *lw = &ai->layers[l];
-		addone(&lw->rmsattweight);
-		addone(&lw->rmsffnweight);
+		if(ai->arch == AQWEN4){
+			fixuphc(&lw->attnhc);
+			fixuphc(&lw->mlphc);
+		} else {
+			addone(&lw->rmsattweight);
+			addone(&lw->rmsffnweight);
+		}
 		addone(&lw->q_norm);
 		addone(&lw->k_norm);
 		ensuref32(&lw->conv1d_w);
@@ -668,6 +762,14 @@ fixupqwen35(AI *ai)
 			addone(&lw->k_norm);
 		}
 	}
+}
+
+static u64int
+r64(uchar **pp)
+{
+	u64int lo = r32(pp);
+	u64int hi = r32(pp);
+	return lo | (hi << 32);
 }
 
 static int
@@ -752,6 +854,34 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 	ai->shared_dff          = r32(&ptr);
 	ai->mtp_nlayers         = r32(&ptr);
 	ai->mtp_dedicated_embed = r32(&ptr);
+	if(ai->arch == AQWEN4){
+		ai->hccount      = r32(&ptr);
+		ai->hclowrank    = r32(&ptr);
+		ai->idxnheads    = r32(&ptr);
+		ai->idxkvheads   = r32(&ptr);
+		ai->idxheaddim   = r32(&ptr);
+		ai->idxcompress  = r32(&ptr);
+		ai->idxbudget    = r32(&ptr);
+		ai->pleembeddim  = r32(&ptr);
+		ai->pleconvk     = r32(&ptr);
+		ai->plengram     = r32(&ptr);
+		ai->pleheads     = r32(&ptr);
+		ai->plenshards   = r32(&ptr);
+		ai->pletotalrows = r32(&ptr);
+		ai->plerowdim    = r32(&ptr);
+		for(l = 0; l < 128; l++)
+			ai->layerple[l] = *(ptr++);
+		for(l = 0; l < nelem(ai->plemult); l++)
+			ai->plemult[l] = r64(&ptr);
+		for(l = 0; l < nelem(ai->pleoffsets); l++)
+			ai->pleoffsets[l] = r64(&ptr);
+		for(l = 0; l < nelem(ai->plevocabs); l++)
+			ai->plevocabs[l] = r64(&ptr);
+		if(ai->hccount == 0 || ai->hclowrank == 0){
+			werrstr("invalid qwen4_exp hyper-connection config (hccount=%ud hclowrank=%ud)", ai->hccount, ai->hclowrank);
+			return -1;
+		}
+	}
 	return 0;
 }
 
@@ -894,7 +1024,7 @@ loadlayers(AI *ai, LayerWeights **out, int nlayers, int ismtp, int hasbias, int 
 	for(l = 0; l < nlayers; l++){
 		int type = ismtp ? LAYER_FULL_ATTN : ai->layer_types[l];
 		int is_moe = ismtp ? (ai->nexperts > 0) : ai->layer_moe[l];
-		if(layerread(ai, type, is_moe, hasbias, hasqknorm, &lw[l]) < 0)
+		if(layerread(ai, l, ismtp, type, is_moe, hasbias, hasqknorm, &lw[l]) < 0)
 			return -1;
 	}
 	return 0;
@@ -917,11 +1047,20 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 	if(loadlayers(ai, &ai->layers, (int)ai->nlayers, 0, hasbias, hasqknorm) < 0)
 		return -1;
 
-	if(streamreadtensor(&ai->rmsfinalweight, SHARD_NONE) < 0)
-		return -1;
+	if(ai->arch == AQWEN4){
+		if(hcread(&ai->hcmix, 0) < 0)
+			return -1;
+	} else {
+		if(streamreadtensor(&ai->rmsfinalweight, SHARD_NONE) < 0)
+			return -1;
+	}
 	if(!ai->tiedembed && streamreadtensor(&ai->wclslo, SHARD_CLSA | SHARD_GPU) < 0)
 		return -1;
 	ai->wcls = ai->wclslo;
+
+	/* AQWEN4 MTP tensors sit at EOF; defer MTP to keep bring-up memory ~1.34 GiB lower. */
+	if(ai->arch == AQWEN4)
+		ai->mtp_nlayers = 0;
 
 	if(ai->mtp_nlayers > 0){
 		TensorSpec mtphdr[] = {
