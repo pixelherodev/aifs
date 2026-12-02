@@ -1,0 +1,33 @@
+#!/bin/rc
+# Clones a huggingface repo into /lib/ai/safetensors/$repo
+
+if(~ $#* 0){
+	echo 'usage: modelget <org/repo>' >[1=2]
+	exit usage
+}
+
+repo=$1
+dest=/lib/ai/safetensors/$repo
+
+mkdir -p $dest
+cd $dest
+
+treeurl='https://huggingface.co/api/models/'^$repo^'/tree/main'
+baseurl='https://huggingface.co/'^$repo^'/resolve/main'
+
+echo 'fetching file index for' $repo '...'
+files=`{hget $treeurl | sed 's/"path":"/\nFILE:/g' | grep '^FILE:' | sed 's/".*//; s/^FILE://' | grep '\.(json|safetensors|model)$'}
+
+if(~ $#files 0){
+	echo 'no matching model files found' >[1=2]
+	exit nofiles
+}
+
+for(f in $files){
+	echo 'fetching' $f '...'
+	while(! hget -o $f $baseurl^'/'^$f){
+		echo -n Backing off...
+		sleep 3
+		echo retrying.
+	}
+}
