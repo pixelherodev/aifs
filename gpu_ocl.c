@@ -1,6 +1,7 @@
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl.h>
 #include <assert.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,8 @@ enum {
 	MTP_MAX_DRAFT_GPU = 8,
 	V3XACTSZ = 272,
 	MAXATTNSPLITS = 64,
+	ATTNFLASHSLICE = 48,
+	ATTNFLASHWORKCAP = 4194304,
 };
 
 typedef struct GpuSession GpuSession;
@@ -70,7 +73,9 @@ static cl_kernel k_gdn_rec_panel;
 static cl_kernel k_gdn_gated_norm_quant;
 static cl_kernel k_attn_norm_rope_kv;
 static cl_kernel kattncoresplit;
+static cl_kernel kattnflash;
 static cl_kernel kattncorereduce;
+static size_t attnflashmaxwg = 512;
 static cl_kernel k_vec_add_moe_shared;
 static cl_kernel k_logits_max;
 static cl_kernel k_logits_p1;
@@ -113,10 +118,13 @@ static size_t host_xbuf_cap;
 static GpuTensor gputensors[MAXGPUTENSORS];
 static int ngputensors;
 static long long gpuvrambytes;
+static long long gpuvramtotal;
 static GpuSession gpusessions[MAXGPUSESSIONS];
 static GpuModelCfg gpumodel;
 static GpuLayerCfg *gpulayers;
 static GpuLayerCfg *gpumtplayers;
+/* Serializes gpuq, gpusessions[], and scratch buffers across 9P srvprocs and threadmain. */
+static pthread_mutex_t gpulock = PTHREAD_MUTEX_INITIALIZER;
 
 #include "gpu_kernels.h"
 
@@ -125,6 +133,22 @@ cldie(const char *msg, cl_int err)
 {
 	fprintf(stderr, "gpu_ocl: %s (cl_int=%d)\n", msg, (int)err);
 	exit(1);
+}
+
+static void
+gpuflush(const char *what)
+{
+	cl_int err = clFlush(gpuq);
+	if(err != CL_SUCCESS)
+		cldie(what, err);
+}
+
+static void
+gpufinish(const char *what)
+{
+	cl_int err = clFinish(gpuq);
+	if(err != CL_SUCCESS)
+		cldie(what, err);
 }
 
 static cl_mem
@@ -214,6 +238,7 @@ pickdevice(void)
 	name[0] = '\0';
 	clGetDeviceInfo(gpudev, CL_DEVICE_NAME, sizeof(name), name, NULL);
 	clGetDeviceInfo(gpudev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(vram), &vram, NULL);
+	gpuvramtotal = (long long)vram;
 	fprintf(stderr, "gpu_ocl: using %s (%.2f GiB VRAM)\n", name, (double)vram / (1024.0 * 1024.0 * 1024.0));
 	return 0;
 }
@@ -273,6 +298,7 @@ initkernels(void)
 		{ &k_gdn_gated_norm_quant, "gdn_gated_norm_quant" },
 		{ &k_attn_norm_rope_kv,    "attn_norm_rope_kv" },
 		{ &kattncoresplit,         "attncoresplit" },
+		{ &kattnflash,             "attnflash" },
 		{ &kattncorereduce,        "attncorereduce" },
 		{ &k_vec_add_moe_shared,   "vec_add_moe_shared" },
 		{ &k_logits_max,           "logits_reduce_max" },
@@ -286,6 +312,8 @@ initkernels(void)
 		if(err != CL_SUCCESS)
 			cldie(ktab[ki].name, err);
 	}
+	if(clGetKernelWorkGroupInfo(kattnflash, gpudev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(attnflashmaxwg), &attnflashmaxwg, NULL) != CL_SUCCESS || attnflashmaxwg < 256)
+		attnflashmaxwg = 256;
 }
 
 static void
@@ -471,8 +499,10 @@ gpuuploadfd(int kind, int rows, int cols, int gsize, int ngroups, int fd, long l
 void
 gpustats(long long *vrambytes, int *ntensors)
 {
+	pthread_mutex_lock(&gpulock);
 	*vrambytes = gpuvrambytes;
 	*ntensors = ngputensors;
+	pthread_mutex_unlock(&gpulock);
 }
 
 static void
@@ -610,7 +640,7 @@ ensurepinnedo(size_t need)
 		return;
 	if(pinned_optr != NULL){
 		clEnqueueUnmapMemObject(gpuq, pinned_obuf, pinned_optr, 0, NULL, NULL);
-		clFinish(gpuq);
+		gpufinish("ensurepinnedo clFinish");
 		clReleaseMemObject(pinned_obuf);
 		pinned_optr = NULL;
 		pinned_obuf = NULL;
@@ -654,10 +684,12 @@ gpugemv1(float *out, long long outstride, int gpuid, void *xq8, int xq8stride, i
 	GpuTensor *gt = &gputensors[gpuid - 1];
 	size_t obytes = (size_t)ntok * (size_t)gt->rows * sizeof(float);
 
+	pthread_mutex_lock(&gpulock);
 	devbufensure(&scratcho1, obytes, CL_MEM_WRITE_ONLY);
 	uploadx(xq8, xq8stride, gt->cols, ntok);
 	enqueuegemm(scratcho1.mem, gt->rows, gt, scratchx.mem, ntok, 0, gt->rows);
 	readout(out, outstride, scratcho1.mem, gt->rows, ntok, CL_TRUE);
+	pthread_mutex_unlock(&gpulock);
 }
 
 static void
@@ -691,9 +723,11 @@ gpucls(float *logits, int nvocab, int gpuid, void *xq8, int xq8stride, int ntok,
 {
 	GpuTensor *gt = &gputensors[gpuid - 1];
 
+	pthread_mutex_lock(&gpulock);
 	uploadx(xq8, xq8stride, gt->cols, ntok);
 	clsgemmsplit(gt, ntok, r0a, r1a, r0b, r1b, CL_MEM_WRITE_ONLY);
 	clsreadsplit(logits, nvocab, ntok, r0a, r1a, r0b, r1b);
+	pthread_mutex_unlock(&gpulock);
 }
 
 int
@@ -735,19 +769,23 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak)
 {
 	GpuModelCfg *m = &gpumodel;
 	GpuSession *gs = NULL;
-	int i, sid = 0;
+	int i, sid = 0, nused = 0;
 
 	if(!gpuenabled)
 		return 0;
+	pthread_mutex_lock(&gpulock);
 	for(i = 0; i < MAXGPUSESSIONS; i++){
-		if(!gpusessions[i].used){
+		if(!gpusessions[i].used && gs == NULL){
 			gs = &gpusessions[i];
 			sid = i + 1;
-			break;
 		}
+		if(gpusessions[i].used)
+			nused++;
 	}
-	if(gs == NULL)
+	if(gs == NULL){
+		pthread_mutex_unlock(&gpulock);
 		cldie("gpusessioninit: too many sessions", -1);
+	}
 
 	memset(gs, 0, sizeof(*gs));
 	gs->used = 1;
@@ -780,7 +818,13 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak)
 			gpuvrambytes += (long long)((gdnstatebak.cap + gdnconvbak.cap) - oldcap);
 		}
 	}
-	clFinish(gpuq);
+	if(gpuvramtotal > 0 && gpuvrambytes > (gpuvramtotal * 85) / 100)
+		fprintf(stderr, "gpu_ocl: warning: %.2f / %.2f GiB VRAM allocated across %d session(s); eviction may cause GPU timeouts\n",
+			(double)gpuvrambytes / (1024.0 * 1024.0 * 1024.0),
+			(double)gpuvramtotal / (1024.0 * 1024.0 * 1024.0), nused + 1);
+	/* In-order queue guarantees zero_dev_buf completes before any kernel on this session; avoid stalling srvproc on clFinish. */
+	gpuflush("gpusessioninit clFlush");
+	pthread_mutex_unlock(&gpulock);
 	return sid;
 }
 
@@ -791,10 +835,12 @@ gpusessionreset(int sessid)
 
 	if(!gpuenabled || sessid <= 0)
 		return;
+	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
 	zero_dev_buf(gs->gdn_state, gs->statesz);
 	zero_dev_buf(gs->gdn_conv, gs->convsz);
-	clFinish(gpuq);
+	gpuflush("gpusessionreset clFlush");
+	pthread_mutex_unlock(&gpulock);
 }
 
 void
@@ -807,9 +853,12 @@ gpusessionfree(int sessid)
 	if(!gpuenabled || sessid <= 0)
 		return;
 	assert(sessid <= MAXGPUSESSIONS);
+	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
-	if(!gs->used)
+	if(!gs->used){
+		pthread_mutex_unlock(&gpulock);
 		return;
+	}
 	bufs[0] = gs->kcache; bufs[1] = gs->vcache;
 	bufs[2] = gs->mtp_kcache; bufs[3] = gs->mtp_vcache;
 	bufs[4] = gs->gdn_state; bufs[5] = gs->gdn_conv;
@@ -818,6 +867,7 @@ gpusessionfree(int sessid)
 			clReleaseMemObject(bufs[i]);
 	gpuvrambytes -= gs->vrambytes;
 	memset(gs, 0, sizeof(*gs));
+	pthread_mutex_unlock(&gpulock);
 }
 
 static void
@@ -827,6 +877,7 @@ gpusnapxfer(int sessid, float *gdnstate, long long statesz, float *gdnconv, long
 
 	if(!gpuenabled || sessid <= 0)
 		return;
+	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
 	if(gdnstate != NULL && gs->gdn_state != NULL && statesz > 0){
 		if(tohost) clread(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnapsave gdn_state");
@@ -836,6 +887,7 @@ gpusnapxfer(int sessid, float *gdnstate, long long statesz, float *gdnconv, long
 		if(tohost) clread(gs->gdn_conv, CL_TRUE, 0, (size_t)convsz, gdnconv, "gpusnapsave gdn_conv");
 		else clwrite(gs->gdn_conv, CL_TRUE, 0, (size_t)convsz, gdnconv, "gpusnaprestore gdn_conv");
 	}
+	pthread_mutex_unlock(&gpulock);
 }
 
 void
@@ -860,6 +912,7 @@ gpugdnrollback(int sessid, int slot)
 		return;
 	assert(sessid <= MAXGPUSESSIONS);
 	assert(slot >= 0 && slot < MTP_MAX_DRAFT_GPU);
+	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
 	if(gs->has_bak && gdnstatebak.mem != NULL && gs->statesz > 0){
 		err = clEnqueueCopyBuffer(gpuq, gdnstatebak.mem, gs->gdn_state, (size_t)slot * gs->statesz, 0, gs->statesz, 0, NULL, NULL);
@@ -869,6 +922,7 @@ gpugdnrollback(int sessid, int slot)
 		err = clEnqueueCopyBuffer(gpuq, gdnconvbak.mem, gs->gdn_conv, (size_t)slot * gs->convsz, 0, gs->convsz, 0, NULL, NULL);
 		if(err != CL_SUCCESS) cldie("gpugdnrollback gdn_conv", err);
 	}
+	pthread_mutex_unlock(&gpulock);
 }
 
 static void
@@ -905,11 +959,13 @@ gpusnapkvxfer(int sessid, uint16_t *kvpacked, uint16_t *mtpkvpacked, int npos, i
 	if(!gpuenabled || sessid <= 0 || npos <= 0)
 		return;
 	assert(sessid <= MAXGPUSESSIONS);
+	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
 	kvslicecopy(gs->kcache, gs->vcache, kvpacked, gs->nfull, m->nkvheads, gs->maxseq, m->dhead, npos, tohost);
 	if(mtp_npos > 0)
 		kvslicecopy(gs->mtp_kcache, gs->mtp_vcache, mtpkvpacked, m->mtpnlayers, m->nkvheads, gs->maxseq, m->dhead, mtp_npos, tohost);
-	clFinish(gpuq);
+	gpufinish("gpusnapkvxfer clFinish");
+	pthread_mutex_unlock(&gpulock);
 }
 
 void
@@ -987,9 +1043,7 @@ static void
 attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, cl_event *evout)
 {
 	GpuModelCfg *m = &gpumodel;
-	int gqa, nwgq, qperkv, nkvgroups, nsplits;
-	size_t nparts;
-	cl_mem pml, pacc;
+	int gqa, nwgq, qperkv, nkvgroups, useflash, slice, tokoff;
 
 	assert(m->dhead == 64 || m->dhead == 128 || m->dhead == 256);
 	assert(m->nkvheads > 0 && (m->nheads % m->nkvheads) == 0);
@@ -997,36 +1051,84 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 	nwgq = (gqa <= 8) ? gqa : 8;
 	qperkv = (gqa + nwgq - 1) / nwgq;
 	nkvgroups = m->nkvheads * qperkv;
-	nsplits = attnspcount(startpos + ntok, nkvgroups, ntok);
+	useflash = (ntok >= 4 && (size_t)(32 * nwgq) <= attnflashmaxwg);
 
-	if(nsplits > 1){
-		nparts = (size_t)ntok * (size_t)m->nheads * (size_t)nsplits;
-		pml = devbufensure(&devattnml, nparts * 2 * sizeof(float), CL_MEM_READ_WRITE);
-		pacc = devbufensure(&devattnacc, nparts * (size_t)m->dhead * sizeof(float), CL_MEM_READ_WRITE);
-	} else {
-		pml = buf_dummy;
-		pacc = buf_dummy;
-	}
+	/*
+	 * Slice large flashattention prefills into ~10-20 ms dispatches with clFlush between slices
+	 * so Intel Xe preemption (preempt_timeout_us = 640 ms) never stalls on a single long walker.
+	 */
+	slice = (useflash && ntok > ATTNFLASHSLICE && (long long)ntok * (long long)(startpos + ntok) > ATTNFLASHWORKCAP)
+		? ATTNFLASHSLICE : ntok;
+	if(slice < ntok)
+		gpuflush("attncorerun pre");
 
-	{
-		size_t gsz[3] = { (size_t)nsplits * 32, (size_t)nkvgroups * (size_t)nwgq, (size_t)ntok };
-		size_t lsz[3] = { 32, (size_t)nwgq, 1 };
-		ClArg a[] = {
-			AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
-			AMEM(kc), AMEM(vc), AINT(fidx), AINT(m->nheads), AINT(m->nkvheads), AINT(m->dhead),
-			AINT(maxseq), AINT(m->attngate), AINT(startpos), AINT(nsplits), AINT(qperkv),
-		};
-		cllaunch(kattncoresplit, "attncoresplit", 3, gsz, lsz, a, 16, (nsplits == 1) ? evout : NULL);
-	}
+	for(tokoff = 0; tokoff < ntok; tokoff += slice){
+		int cur = (tokoff + slice <= ntok) ? slice : (ntok - tokoff);
+		int cursp = startpos + tokoff;
+		int nsplits, ntsg, btok, ntoktiles;
+		cl_event *curev = (tokoff + cur == ntok) ? evout : NULL;
+		size_t nparts;
+		cl_mem pml, pacc;
 
-	if(nsplits > 1){
-		size_t gsz[3] = { (size_t)m->dhead, (size_t)m->nheads, (size_t)ntok };
-		size_t lsz[3] = { (size_t)m->dhead, 1, 1 };
-		ClArg a[] = {
-			AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(scratcho1.mem),
-			AINT(m->nheads), AINT(m->dhead), AINT(m->attngate), AINT(nsplits),
-		};
-		cllaunch(kattncorereduce, "attncorereduce", 3, gsz, lsz, a, 8, evout);
+		if(useflash){
+			int maxtsg = (int)(attnflashmaxwg / (size_t)(32 * nwgq));
+			int ntpairs = (cur + 1) >> 1;
+			if(maxtsg > 4)
+				maxtsg = 4;
+			if(maxtsg < 1)
+				maxtsg = 1;
+			ntsg = (ntpairs < maxtsg) ? ntpairs : maxtsg;
+			if(ntsg < 1)
+				ntsg = 1;
+			btok = ntsg * 2;
+			ntoktiles = (cur + btok - 1) / btok;
+			nsplits = attnspcount(cursp + cur, nkvgroups, ntoktiles);
+		} else {
+			ntsg = 1;
+			ntoktiles = cur;
+			nsplits = attnspcount(cursp + cur, nkvgroups, cur);
+		}
+
+		if(nsplits > 1){
+			nparts = (size_t)cur * (size_t)m->nheads * (size_t)nsplits;
+			pml = devbufensure(&devattnml, nparts * 2 * sizeof(float), CL_MEM_READ_WRITE);
+			pacc = devbufensure(&devattnacc, nparts * (size_t)m->dhead * sizeof(float), CL_MEM_READ_WRITE);
+		} else {
+			pml = buf_dummy;
+			pacc = buf_dummy;
+		}
+
+		if(useflash){
+			size_t gsz[3] = { (size_t)nsplits * 32, (size_t)nkvgroups * (size_t)nwgq, (size_t)ntoktiles * (size_t)ntsg };
+			size_t lsz[3] = { 32, (size_t)nwgq, (size_t)ntsg };
+			ClArg a[] = {
+				AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
+				AMEM(kc), AMEM(vc), AINT(fidx), AINT(m->nheads), AINT(m->nkvheads), AINT(m->dhead),
+				AINT(maxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits), AINT(qperkv), AINT(cur), AINT(tokoff),
+			};
+			cllaunch(kattnflash, "attnflash", 3, gsz, lsz, a, 18, (nsplits == 1) ? curev : NULL);
+		} else {
+			size_t gsz[3] = { (size_t)nsplits * 32, (size_t)nkvgroups * (size_t)nwgq, (size_t)cur };
+			size_t lsz[3] = { 32, (size_t)nwgq, 1 };
+			ClArg a[] = {
+				AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
+				AMEM(kc), AMEM(vc), AINT(fidx), AINT(m->nheads), AINT(m->nkvheads), AINT(m->dhead),
+				AINT(maxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits), AINT(qperkv),
+			};
+			cllaunch(kattncoresplit, "attncoresplit", 3, gsz, lsz, a, 16, (nsplits == 1) ? curev : NULL);
+		}
+
+		if(nsplits > 1){
+			size_t gsz[3] = { (size_t)m->dhead, (size_t)m->nheads, (size_t)cur };
+			size_t lsz[3] = { (size_t)m->dhead, 1, 1 };
+			ClArg a[] = {
+				AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(scratcho1.mem),
+				AINT(m->nheads), AINT(m->dhead), AINT(m->attngate), AINT(nsplits), AINT(tokoff),
+			};
+			cllaunch(kattncorereduce, "attncorereduce", 3, gsz, lsz, a, 9, curev);
+		}
+		if(slice < ntok)
+			gpuflush("attncorerun slice");
 	}
 }
 
@@ -1085,14 +1187,18 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		if(err != CL_SUCCESS) cldie("finishffnprep read xbq8 bounce", err);
 	}
 	/* Flush readback batch before enqueuing shared_expert so evread completes immediately. */
-	clFlush(gpuq);
+	gpuflush("finishffnprep read flush");
 
 	if(lc->shw1 > 0 && lc->shw3 > 0 && lc->shw2 > 0){
 		enqsharedasync(lc, scratchx.mem, ntok);
-		clFlush(gpuq);
+		gpuflush("finishffnprep shared flush");
 	}
-	clWaitForEvents(1, &evread);
+	/* Release gpulock before waiting so 9P session init/free does not stall behind layer execution. */
+	pthread_mutex_unlock(&gpulock);
+	err = clWaitForEvents(1, &evread);
 	clReleaseEvent(evread);
+	if(err != CL_SUCCESS)
+		cldie("finishffnprep clWaitForEvents", err);
 
 	if(ntok > 1 && (size_t)xbq8stride != q8row){
 		int t;
@@ -1107,19 +1213,24 @@ gpuxupload(float *x, int dmodel, int ntok)
 	size_t bytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 	cl_int err;
 
+	pthread_mutex_lock(&gpulock);
 	devbufensure(&devx, bytes, CL_MEM_READ_WRITE);
 	err = clEnqueueWriteBuffer(gpuq, devx.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
+	pthread_mutex_unlock(&gpulock);
 	if(err != CL_SUCCESS) cldie("gpuxupload", err);
 }
 
 void
 gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride)
 {
-	GpuSession *gs = &gpusessions[sessid - 1];
+	GpuSession *gs;
 	GpuModelCfg *m = &gpumodel;
 	GpuLayerCfg *lc = &gpulayers[layer];
 	int nsbd = (m->dmodel + 127) >> 7;
 	int nsbv = (m->valdim + 127) >> 7;
+
+	pthread_mutex_lock(&gpulock);
+	gs = &gpusessions[sessid - 1];
 
 	devbufensure(&devxb, (size_t)ntok * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)ntok * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
@@ -1187,11 +1298,10 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 void
 gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok, float *xbout, void *xbq8out, int xbq8stride)
 {
-	GpuSession *gs = &gpusessions[sessid - 1];
+	GpuSession *gs;
 	GpuModelCfg *m = &gpumodel;
 	GpuLayerCfg *lc = ismtp ? &gpumtplayers[layer] : &gpulayers[layer];
-	cl_mem kc = ismtp ? gs->mtp_kcache : gs->kcache;
-	cl_mem vc = ismtp ? gs->mtp_vcache : gs->vcache;
+	cl_mem kc, vc;
 	int qdim = m->nheads * m->dhead;
 	int qindim = m->attngate ? 2 * qdim : qdim;
 	int kvdim = m->nkvheads * m->dhead;
@@ -1199,6 +1309,11 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 	int nsbq = (qdim + 127) >> 7;
 	int flags = (lc->qnorm > 0 ? 1 : 0) | (lc->knorm > 0 ? 2 : 0) |
 		(lc->bq > 0 ? 4 : 0) | (lc->bk > 0 ? 8 : 0) | (lc->bv > 0 ? 16 : 0);
+
+	pthread_mutex_lock(&gpulock);
+	gs = &gpusessions[sessid - 1];
+	kc = ismtp ? gs->mtp_kcache : gs->kcache;
+	vc = ismtp ? gs->mtp_vcache : gs->vcache;
 
 	devbufensure(&devxb, (size_t)ntok * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)ntok * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
@@ -1246,9 +1361,11 @@ gpumoecommit(float *moedelta, float *shgate, int hasshared, int dmodel, int ntok
 	size_t gbytes = (size_t)ntok * sizeof(float);
 	size_t gsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
 	size_t lsz[2] = { 256, 1 };
-	cl_mem shbuf = hasshared ? scratchshout.mem : buf_dummy;
+	cl_mem shbuf;
 	cl_int err;
 
+	pthread_mutex_lock(&gpulock);
+	shbuf = hasshared ? scratchshout.mem : buf_dummy;
 	devbufensure(&devmoe, mbytes, CL_MEM_READ_ONLY);
 	devbufensure(&devshgate, gbytes, CL_MEM_READ_ONLY);
 	err = clEnqueueWriteBuffer(gpuq, devmoe.mem, CL_FALSE, 0, mbytes, moedelta, 0, NULL, NULL);
@@ -1261,6 +1378,7 @@ gpumoecommit(float *moedelta, float *shgate, int hasshared, int dmodel, int ntok
 		ClArg a[] = { AMEM(devx.mem), AMEM(devmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok) };
 		cllaunch(k_vec_add_moe_shared, "vec_add_moe_shared", 2, gsz, lsz, a, 7, NULL);
 	}
+	pthread_mutex_unlock(&gpulock);
 }
 
 static void
@@ -1324,6 +1442,7 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 	int na, nb;
 	cl_mem_flags oflags;
 
+	pthread_mutex_lock(&gpulock);
 	devbufensure(&devxb, xbbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)ntok * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
 
@@ -1331,7 +1450,8 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 	if(xbout != NULL)
 		clread(devxb.mem, CL_FALSE, 0, xbbytes, xbout, "gpufinalnormcls read xb");
 	if(!wantcls){
-		clFinish(gpuq);
+		gpufinish("gpufinalnormcls clFinish");
+		pthread_mutex_unlock(&gpulock);
 		return;
 	}
 
@@ -1342,7 +1462,9 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 	clsgemmsplit(gt, ntok, 0, r1a, r0b, r1b, oflags);
 	if(argmax){
 		clsargmaxreduce(na, nb, r0b, ntok, wantp1, argmaxout, p1out);
+		pthread_mutex_unlock(&gpulock);
 		return;
 	}
 	clsreadsplit(logitsout, m->nvocab, ntok, 0, r1a, r0b, r1b);
+	pthread_mutex_unlock(&gpulock);
 }
