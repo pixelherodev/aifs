@@ -36,7 +36,6 @@ ENGINE_OFILES=\
 	tensor.$O\
 	util.$O\
 	util_amd64.$O\
-	sse2.$O \
 	avx.$O \
 	avx512.$O \
 

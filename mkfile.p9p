@@ -41,9 +41,9 @@ ENGINE=\
 	mkdir -p .p9p
 	$SED fns.h > $target
 
-avx.o: avx.s avx.h sse2.s p9asm2gas.py
+avx.o: avx.s avx.h p9asm2gas.py
 	mkdir -p .p9p
-	python3 p9asm2gas.py avx.s sse2.s .p9p/avx_gas.s
+	python3 p9asm2gas.py avx.s /dev/null .p9p/avx_gas.s
 	as .p9p/avx_gas.s -o $target
 
 avx512.o: avx512.s avx512.h p9asm2gas.py
