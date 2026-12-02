@@ -464,20 +464,77 @@ class AifsSessionPool:
                 return i
         return -1
 
+    @staticmethod
+    def _session_size(entry: dict) -> tuple:
+        turns = entry["turns"]
+        return (len(turns), sum(len(t) for _, t in turns))
+
     def _evict_idle_locked(self, p9: P9Client, keep: int):
         idle = [
-            (0 if entry.get("ephemeral") else 1, entry["last_used"], sid)
+            (
+                0 if entry.get("ephemeral") else 1,
+                *self._session_size(entry),
+                entry["last_used"],
+                sid,
+            )
             for sid, entry in self.sessions.items()
-            if not entry["in_flight"]
+            if not entry["in_flight"] and not entry.get("pinned")
         ]
+        pinned_idle = sum(
+            1 for entry in self.sessions.values()
+            if not entry["in_flight"] and entry.get("pinned")
+        )
         idle.sort()
-        while len(idle) > keep:
-            _, _, old_sid = idle.pop(0)
+        while len(idle) + pinned_idle > keep and idle:
+            _, _, _, _, old_sid = idle.pop(0)
             self.sessions.pop(old_sid, None)
             try:
                 p9.write_all(f"{old_sid}/ctl", b"close")
             except Exception:
                 pass
+
+    def list_sessions(self) -> list:
+        with self.lock:
+            out = []
+            for sid, entry in self.sessions.items():
+                nturns, nchars = self._session_size(entry)
+                out.append({
+                    "sid": sid,
+                    "turns": nturns,
+                    "chars": nchars,
+                    "in_flight": entry["in_flight"],
+                    "ephemeral": entry.get("ephemeral", False),
+                    "pinned": entry.get("pinned", False),
+                    "last_used": entry["last_used"],
+                })
+            return out
+
+    def set_pinned(self, sid: str, pinned: bool) -> list:
+        with self.lock:
+            if sid:
+                entry = self.sessions.get(sid)
+                if entry is None:
+                    return []
+                entry["pinned"] = pinned
+                return [sid]
+            if not pinned:
+                changed = []
+                for s, entry in self.sessions.items():
+                    if entry.get("pinned"):
+                        entry["pinned"] = False
+                        changed.append(s)
+                return changed
+            candidates = [
+                (*self._session_size(entry), entry["last_used"], s)
+                for s, entry in self.sessions.items()
+                if not entry.get("ephemeral")
+            ]
+            if not candidates:
+                return []
+            candidates.sort()
+            best_sid = candidates[-1][3]
+            self.sessions[best_sid]["pinned"] = True
+            return [best_sid]
 
     def acquire_and_send(self, sys_text: str, think: bool, turns: list, ephemeral: bool = False) -> tuple:
         """
@@ -489,22 +546,25 @@ class AifsSessionPool:
             p9 = self._new_client()
             reuse_sid = None
             misses = []
-            for sid, entry in self.sessions.items():
-                if entry["in_flight"]:
-                    misses.append(f"{sid}:in_flight")
-                elif entry["sys"] != sys_text:
-                    misses.append(f"{sid}:sys({len(entry['sys'])}!={len(sys_text)})")
-                elif entry["think"] != think:
-                    misses.append(f"{sid}:think({entry['think']}!={think})")
-                elif len(turns) != len(entry["turns"]) + 1:
-                    misses.append(f"{sid}:len({len(entry['turns'])}+1!={len(turns)})")
-                else:
-                    diff = self._first_turn_diff(entry["turns"], turns)
-                    if diff >= 0:
-                        misses.append(f"{sid}:turn[{diff}]")
+            if not ephemeral:
+                for sid, entry in self.sessions.items():
+                    if entry.get("ephemeral"):
+                        misses.append(f"{sid}:ephemeral")
+                    elif entry["in_flight"]:
+                        misses.append(f"{sid}:in_flight")
+                    elif entry["sys"] != sys_text:
+                        misses.append(f"{sid}:sys({len(entry['sys'])}!={len(sys_text)})")
+                    elif entry["think"] != think:
+                        misses.append(f"{sid}:think({entry['think']}!={think})")
+                    elif len(turns) != len(entry["turns"]) + 1:
+                        misses.append(f"{sid}:len({len(entry['turns'])}+1!={len(turns)})")
                     else:
-                        reuse_sid = sid
-                        break
+                        diff = self._first_turn_diff(entry["turns"], turns)
+                        if diff >= 0:
+                            misses.append(f"{sid}:turn[{diff}]")
+                        else:
+                            reuse_sid = sid
+                            break
 
             if reuse_sid is not None:
                 sid = reuse_sid
@@ -519,7 +579,8 @@ class AifsSessionPool:
                     )
                     sys.stderr.flush()
             else:
-                self._evict_idle_locked(p9, max(0, self.MAX_IDLE_SESSIONS - 1))
+                if not ephemeral:
+                    self._evict_idle_locked(p9, max(0, self.MAX_IDLE_SESSIONS - 1))
 
                 sid = p9.read_all("clone").decode("utf-8").strip()
                 p9.write_all(f"{sid}/ctl", f"think {1 if think else 0}".encode("utf-8"))
@@ -529,7 +590,6 @@ class AifsSessionPool:
                 matched_cp = None
                 if len(turns) == 1:
                     prompt_text = turns[0][1]
-                    base_turns = []
                 else:
                     rest_start = 0
                     for cp_sys, cp_think, cp_turns, cp_prefix in reversed(self.turn_checkpoints):
@@ -562,14 +622,16 @@ class AifsSessionPool:
                             + "\n</conversation_history>\n\n"
                             + turns[-1][1]
                         )
-                    base_turns = list(turns[:rest_start])
+                # All turns[:-1] are now present in the session (either via checkpoint
+                # or serialized into <conversation_history>); do not truncate to rest_start.
+                base_turns = list(turns[:-1])
 
                 if DEBUG_LOG:
                     miss_str = ",".join(misses) if misses else "none"
                     if matched_cp is not None:
                         sys.stderr.write(
                             f"[{logts()}] [bridge-debug] pool=checkpoint sid={sid} "
-                            f"rest={len(base_turns)}/{len(turns)} prefix={matched_cp} "
+                            f"rest={rest_start}/{len(turns)} prefix={matched_cp} "
                             f"ephemeral={ephemeral} misses=[{miss_str}]\n"
                         )
                     else:
@@ -584,6 +646,7 @@ class AifsSessionPool:
                     "sys": sys_text,
                     "think": think,
                     "ephemeral": ephemeral,
+                    "pinned": False,
                     "turns": base_turns,
                     "in_flight": True,
                     "last_used": self._seq,
@@ -595,29 +658,45 @@ class AifsSessionPool:
             return p9, sid
 
     def record_model_turn(self, sid: str, text: str):
+        close_ephemeral = False
         with self.lock:
             entry = self.sessions.get(sid)
             if entry is not None:
-                entry["turns"].append(("model", text))
-                self._seq += 1
-                entry["in_flight"] = False
-                entry["last_used"] = self._seq
-                try:
-                    p9 = self._new_client()
+                if entry.get("ephemeral"):
+                    self.sessions.pop(sid, None)
+                    close_ephemeral = True
+                else:
+                    entry["turns"].append(("model", text))
+                    self._seq += 1
+                    entry["in_flight"] = False
+                    entry["last_used"] = self._seq
                     try:
-                        ctl_text = p9.read_all(f"{sid}/ctl").decode("utf-8", errors="replace")
-                    finally:
-                        p9.close()
-                    for line in ctl_text.splitlines():
-                        if line.startswith("prefix "):
-                            pfx = line.split(" ", 1)[1].strip()
-                            if len(pfx) == 32 and pfx != "00000000000000000000000000000000":
-                                self.turn_checkpoints.append(
-                                    (entry["sys"], entry["think"], list(entry["turns"]), pfx)
-                                )
-                            break
-                except Exception:
-                    pass
+                        p9 = self._new_client()
+                        try:
+                            ctl_text = p9.read_all(f"{sid}/ctl").decode("utf-8", errors="replace")
+                        finally:
+                            p9.close()
+                        for line in ctl_text.splitlines():
+                            if line.startswith("prefix "):
+                                pfx = line.split(" ", 1)[1].strip()
+                                if len(pfx) == 32 and pfx != "00000000000000000000000000000000":
+                                    self.turn_checkpoints.append(
+                                        (entry["sys"], entry["think"], list(entry["turns"]), pfx)
+                                    )
+                                    if len(self.turn_checkpoints) > 128:
+                                        self.turn_checkpoints = self.turn_checkpoints[-128:]
+                                break
+                    except Exception:
+                        pass
+        if close_ephemeral:
+            try:
+                p9 = self._new_client()
+                try:
+                    p9.write_all(f"{sid}/ctl", b"close")
+                finally:
+                    p9.close()
+            except Exception:
+                pass
 
     def release_on_error(self, sid: str):
         with self.lock:
@@ -889,14 +968,29 @@ class GeminiHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path.rstrip("/") == "/v1beta/models":
+        path = parsed.path.rstrip("/")
+        if path == "/v1beta/models":
             self._send_json(200, {"models": [{"name": f"models/{MODEL_NAME}", "displayName": MODEL_NAME}]})
+            return
+        if path == "/_bridge/sessions":
+            self._send_json(200, {"sessions": POOL.list_sessions()})
             return
         self._send_json(404, {"error": {"code": 404, "message": "not found"}})
 
     def do_POST(self):
         t0 = time.monotonic()
         parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        if path == "/_bridge/pin" or path.startswith("/_bridge/pin/"):
+            sid = path[len("/_bridge/pin/"):] if path.startswith("/_bridge/pin/") else ""
+            pinned = POOL.set_pinned(sid, True)
+            self._send_json(200 if pinned else 404, {"pinned": pinned, "sessions": POOL.list_sessions()})
+            return
+        if path == "/_bridge/unpin" or path.startswith("/_bridge/unpin/"):
+            sid = path[len("/_bridge/unpin/"):] if path.startswith("/_bridge/unpin/") else ""
+            unpinned = POOL.set_pinned(sid, False)
+            self._send_json(200, {"unpinned": unpinned, "sessions": POOL.list_sessions()})
+            return
         n = int(self.headers.get("Content-Length", 0))
         req = json.loads(self.rfile.read(n).decode("utf-8"))
 
