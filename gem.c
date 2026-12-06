@@ -1827,12 +1827,13 @@ poolrelease(char *sid)
 }
 
 static void
-poolrecord(char *sid, char *modeltext, int *posout)
+poolrecord(char *sid, char *modeltext, int *posout, int *cachedout)
 {
 	int closeeph = 0;
 	char pfx[33];
 	int haspfx = 0;
 	int pos = 0;
+	int cached = 0;
 
 	pfx[0] = '\0';
 	{
@@ -1847,6 +1848,8 @@ poolrecord(char *sid, char *modeltext, int *posout)
 				while(*p != '\0'){
 					if(strncmp(p, "pos ", 4) == 0)
 						pos = atoi(p + 4);
+					else if(strncmp(p, "cached ", 7) == 0)
+						cached = atoi(p + 7);
 					else if(strncmp(p, "prefix ", 7) == 0){
 						char *q = p + 7;
 						int k = 0;
@@ -1867,6 +1870,8 @@ poolrecord(char *sid, char *modeltext, int *posout)
 	}
 	if(posout != nil)
 		*posout = pos;
+	if(cachedout != nil)
+		*cachedout = cached;
 
 	qlock(&pool.lk);
 	{
@@ -2319,7 +2324,7 @@ handlegenerate(int fd, HttpReq *req)
 	SchemaSet ss;
 	Turn *turns = nil;
 	int nturns = 0, tcap = 0, isstream, isfl, iseph, thinkon, incthoughts;
-	int pos = 0;
+	int pos = 0, cachedtok = 0;
 	char *tlevel, *effort, *rawsys, *systxt, *sysvol;
 	char sid[32], ts[32], rpath[64];
 	P9Conn *p9;
@@ -2441,7 +2446,7 @@ handlegenerate(int fd, HttpReq *req)
 	if(ec.clientgone){
 		poolrelease(sid);
 	} else {
-		poolrecord(sid, ec.modeltxt.p, &pos);
+		poolrecord(sid, ec.modeltxt.p, &pos, &cachedtok);
 		dumpexchange(req->path, sid, systxt, turns, nturns, ec.thought.p, ec.modeltxt.p);
 	}
 
@@ -2458,16 +2463,16 @@ handlegenerate(int fd, HttpReq *req)
 		if(isstream){
 			buffmt(&endb,
 				"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\",\"index\":0}],"
-				"\"usageMetadata\":{\"promptTokenCount\":%d,\"candidatesTokenCount\":%d,\"totalTokenCount\":%d}}\n\n",
-				prompttok, candtok, pos);
+				"\"usageMetadata\":{\"promptTokenCount\":%d,\"candidatesTokenCount\":%d,\"totalTokenCount\":%d,\"cachedContentTokenCount\":%d}}\n\n",
+				prompttok, candtok, pos, cachedtok);
 			writefull(fd, endb.p, endb.len);
 		} else {
 			bufputs(&endb, "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[");
 			bufappend(&endb, ec.collected.p, ec.collected.len);
 			buffmt(&endb,
 				"]},\"finishReason\":\"STOP\",\"index\":0}],"
-				"\"usageMetadata\":{\"promptTokenCount\":%d,\"candidatesTokenCount\":%d,\"totalTokenCount\":%d}}",
-				prompttok, candtok, pos);
+				"\"usageMetadata\":{\"promptTokenCount\":%d,\"candidatesTokenCount\":%d,\"totalTokenCount\":%d,\"cachedContentTokenCount\":%d}}",
+				prompttok, candtok, pos, cachedtok);
 			httpsendjson(fd, 200, "OK", endb.p);
 		}
 		buffree(&endb);

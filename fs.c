@@ -82,6 +82,7 @@ struct Session {
 	int turn;
 	u64int turnh1;
 	u64int turnh2;
+	vlong pos0;
 	int pending;
 	int generating;
 	int stop;
@@ -789,9 +790,9 @@ fsread(Req *r)
 		qlock(&srvstate.lk);
 		st = s->closing ? "closing" : (s->generating ? "generating" : (s->pending ? "pending" : "idle"));
 		snprint(buf, sizeof(buf),
-			"id %d\nmodel %s\nstate %s\npos %ud/%ud\nmaxsteps %d\nmtp %d\nturn %d\nprefix %016llux%016llux\n",
+			"id %d\nmodel %s\nstate %s\npos %ud/%ud\nmaxsteps %d\nmtp %d\nturn %d\ncached %lld\nprefix %016llux%016llux\n",
 			s->id, config.model, st, s->session.pos, srvstate.model.maxseq,
-			s->session.config.maxsteps, s->session.mtp_k, s->turn, s->turnh1, s->turnh2);
+			s->session.config.maxsteps, s->session.mtp_k, s->turn, s->pos0, s->turnh1, s->turnh2);
 		qunlock(&srvstate.lk);
 		readstr(r, buf);
 		respond(r, nil);
@@ -869,6 +870,7 @@ ctlreset(Session *s, Cmdbuf *cb, int *doclose)
 	s->turn = 0;
 	s->turnh1 = 0;
 	s->turnh2 = 0;
+	s->pos0 = 0;
 	s->resplen = 0;
 	s->done = 1;
 	free(s->metricsbuf);
@@ -1319,6 +1321,7 @@ runturn(Session *s, char *pbuf)
 
 	tprefill = nsec();
 	nprefill = (vlong)s->session.pos - pos0;
+	s->pos0 = pos0;
 	metricsreset();
 	metricsresetmtp(&s->session);
 
