@@ -1177,6 +1177,12 @@ fsdestroyfid(Fid *f)
 	free(pf);
 }
 
+static void
+fsremove(Req *r)
+{
+	respond(r, "permission denied");
+}
+
 static Srv aisrvtmpl = {
 	.start = fsstart,
 	.end = fsend,
@@ -1184,6 +1190,7 @@ static Srv aisrvtmpl = {
 	.read = fsread,
 	.write = fswrite,
 	.flush = fsflush,
+	.remove = fsremove,
 	.destroyfid = fsdestroyfid,
 };
 static Srv aisrv;
@@ -1436,7 +1443,7 @@ threadmain(int argc, char **argv)
 		sysfatal("OOM allocating token buffer");
 
 	aisrv = aisrvtmpl;
-	aisrv.tree = alloctree(nil, nil, DMDIR|0777, destroyfile);
+	aisrv.tree = alloctree(nil, nil, DMDIR|0555, destroyfile);
 	closefile(createfile(aisrv.tree->root, "ctl", nil, 0444, newtag(Qrootctl, nil)));
 	closefile(createfile(aisrv.tree->root, "metrics", nil, 0444, newtag(Qrootmetrics, nil)));
 	closefile(createfile(aisrv.tree->root, "clone", nil, 0666, newtag(Qclone, nil)));
