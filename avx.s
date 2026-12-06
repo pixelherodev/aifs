@@ -939,14 +939,34 @@ copynt_done:
 	VZEROUPPER
 	RET
 
-TEXT attndotbf16gqa_avx2(SB), 0, $3136
+DATA kv4pos_y(SB)/4, $0x3e0379fd
+DATA kv4pos_y+4(SB)/4, $0x3ec6ae44
+DATA kv4pos_y+8(SB)/4, $0x3f28215e
+DATA kv4pos_y+12(SB)/4, $0x3f713d39
+DATA kv4pos_y+16(SB)/4, $0x3fa0cc2f
+DATA kv4pos_y+20(SB)/4, $0x3fcf1c25
+DATA kv4pos_y+24(SB)/4, $0x40046ac7
+DATA kv4pos_y+28(SB)/4, $0x402ee2bf
+GLOBL kv4pos_y(SB), $32
+
+DATA kv4m15_y(SB)/4, $0x0000000f
+DATA kv4m15_y+4(SB)/4, $0x0000000f
+DATA kv4m15_y+8(SB)/4, $0x0000000f
+DATA kv4m15_y+12(SB)/4, $0x0000000f
+DATA kv4m15_y+16(SB)/4, $0x0000000f
+DATA kv4m15_y+20(SB)/4, $0x0000000f
+DATA kv4m15_y+24(SB)/4, $0x0000000f
+DATA kv4m15_y+28(SB)/4, $0x0000000f
+GLOBL kv4m15_y(SB), $32
+
+TEXT attndotkv8gqa_avx2(SB), 0, $3136
 	MOVQ	BP, 0(SP)
 	MOVQ	kbase+16(FP), AX
 	MOVQ	AX, 8(SP)
 	MOVL	dhead+40(FP), AX
 	MOVQ	AX, BX
-	SHLQ	$1, BX
-	MOVQ	BX, 16(SP)		/* kstride = dhead * 2 bytes */
+	ADDQ	$4, BX
+	MOVQ	BX, 16(SP)		/* kstride = dhead + 4 bytes */
 	LEAQ	(BX)(BX*2), DX
 	MOVQ	DX, 48(SP)		/* kstride3 = 3 * kstride */
 	MOVL	AX, DX
@@ -971,29 +991,38 @@ adg_p3:
 	CMPL	32(SP), $3
 	JL	adg_p1_entry
 
-	/* Interleave K[p+0], K[p+1], K[p+2] BF16 -> F32 into 64(SP) (96B/8 dims) */
+	/* Interleave scaled K[p+0], K[p+1], K[p+2] Q8 -> F32 into 64(SP) (96B/8 dims) */
 	MOVQ	8(SP), R9
 	MOVQ	16(SP), BX
 	LEAQ	(R9)(BX*1), R10
 	LEAQ	(R9)(BX*2), R11
+	VBROADCASTSS_YM0(13, R_R9)
+	VBROADCASTSS_YM0(14, R_R10)
+	VBROADCASTSS_YM0(15, R_R11)
+	ADDQ	$4, R9
+	ADDQ	$4, R10
+	ADDQ	$4, R11
 	LEAQ	64(SP), DI
 	MOVL	40(SP), CX
 adg_cvt3:
 	PREFETCHNTA_R32(R_R9, 1536)
 	PREFETCHNTA_R32(R_R10, 1536)
 	PREFETCHNTA_R32(R_R11, 1536)
-	VPMOVZXWD_YM0(0, R_R9)
-	VPSLLD_Y(0, 0, 0x10)
-	VPMOVZXWD_YM0(1, R_R10)
-	VPSLLD_Y(1, 1, 0x10)
-	VPMOVZXWD_YM0(2, R_R11)
-	VPSLLD_Y(2, 2, 0x10)
+	VPMOVSXBD_YM0(0, R_R9)
+	VCVTDQ2PS_Y(0, 0)
+	VMULPS_Y(0, 0, 13)
+	VPMOVSXBD_YM0(1, R_R10)
+	VCVTDQ2PS_Y(1, 1)
+	VMULPS_Y(1, 1, 14)
+	VPMOVSXBD_YM0(2, R_R11)
+	VCVTDQ2PS_Y(2, 2)
+	VMULPS_Y(2, 2, 15)
 	VMOVUPS_YST0(R_DI, 0)
 	VMOVUPS_YST8(R_DI, 32, 1)
 	VMOVUPS_YST8(R_DI, 64, 2)
-	ADDQ	$16, R9
-	ADDQ	$16, R10
-	ADDQ	$16, R11
+	ADDQ	$8, R9
+	ADDQ	$8, R10
+	ADDQ	$8, R11
 	ADDQ	$96, DI
 	DECL	CX
 	JNZ	adg_cvt3
@@ -1080,10 +1109,12 @@ adg_d3:
 adg_p1_entry:
 	CMPL	32(SP), $0
 	JLE	adg_done
-	MOVSS	scale+48(FP), X11
-	VBROADCASTSS_XX(11, 11)
 
 adg_p:
+	MOVQ	8(SP), R9
+	MOVSS	0(R9), X11
+	MULSS	scale+48(FP), X11
+	VBROADCASTSS_XX(11, 11)
 	MOVQ	qs+8(FP), SI
 	MOVQ	0(SP), DI
 	MOVL	nq+24(FP), R14
@@ -1095,6 +1126,7 @@ adg_q4:
 	MOVQ	16(SI), R12
 	MOVQ	24(SI), R13
 	MOVQ	8(SP), R9
+	ADDQ	$4, R9
 	MOVL	40(SP), CX
 	VXORPS_Y(12, 12, 12)
 	VXORPS_Y(13, 13, 13)
@@ -1102,13 +1134,13 @@ adg_q4:
 	VXORPS_Y(15, 15, 15)
 
 adg_d:
-	VPMOVZXWD_YM0(0, R_R9)
-	VPSLLD_Y(0, 0, 0x10)
+	VPMOVSXBD_YM0(0, R_R9)
+	VCVTDQ2PS_Y(0, 0)
 	VFMADD231PS_YM0(12, 0, R_R10)
 	VFMADD231PS_YM0(13, 0, R_R11)
 	VFMADD231PS_YS0(14, 0, R_R12)
 	VFMADD231PS_YM8(15, 0, R_R13, 0)
-	ADDQ	$16, R9
+	ADDQ	$8, R9
 	ADDQ	$32, R10
 	ADDQ	$32, R11
 	ADDQ	$32, R12
@@ -1154,14 +1186,15 @@ adg_done:
 	VZEROUPPER
 	RET
 
-TEXT attnaccbf16gqa_avx2(SB), 0, $16448
+TEXT attnacckv4gqa_avx2(SB), 0, $16448
 	MOVQ	BP, 0(SP)
 	MOVL	dhead+40(FP), AX
 	TESTL	AX, AX
 	JLE	aag_done
 	MOVQ	AX, BX
-	SHLQ	$1, BX
-	MOVQ	BX, 8(SP)		/* vstride = dhead * 2 bytes */
+	SHRQ	$1, BX
+	ADDQ	$4, BX
+	MOVQ	BX, 8(SP)		/* vstride = (dhead >> 1) + 4 bytes */
 	SHLQ	$2, AX
 	MOVQ	AX, 40(SP)		/* dhead * 4 bytes */
 	MOVL	npos+32(FP), AX
@@ -1177,24 +1210,73 @@ TEXT attnaccbf16gqa_avx2(SB), 0, $16448
 	MOVQ	$0, 32(SP)		/* voff_bytes */
 
 aag_d:
-	/* Convert V[0..npos-1][d..d+15] BF16 -> F32 once into 64(SP) (<=16 KB L1D) */
+	/* Dequantize V[0..npos-1][d..d+15] Q4 Lloyd-Max -> F32 once into 64(SP) (<=16 KB L1D) */
+	LEAQ	kv4pos_y(SB), AX
+	VMOVUPS_YLD0(6, R_AX)
+	LEAQ	kv4m15_y(SB), AX
+	VMOVUPS_YLD0(7, R_AX)
 	MOVQ	vbase+8(FP), R9
-	ADDQ	32(SP), R9
+	LEAQ	4(R9), R8
+	ADDQ	32(SP), R8
 	MOVQ	8(SP), BX
 	LEAQ	64(SP), DI
 	MOVL	npos+32(FP), CX
-aag_cvt:
+	MOVQ	24(SP), AX
+	TESTQ	$64, AX
+	JNZ	aag_cvt_hi
+
+aag_cvt_lo:
 	PREFETCHT0_R32(R_R9, 2048)
-	VPMOVZXWD_YM0(4, R_R9)
-	VPSLLD_Y(4, 4, 0x10)
-	VPMOVZXWD_YM8(5, R_R9, 16)
-	VPSLLD_Y(5, 5, 0x10)
+	VBROADCASTSS_YM0(3, R_R9)
+	VPMOVZXBD_YM0(4, R_R8)
+	VPMOVZXBD_YM8(5, R_R8, 8)
+	VPAND_Y(4, 4, 7)
+	VPAND_Y(5, 5, 7)
+	VPERMPS_Y(0, 4, 6)
+	VPERMPS_Y(1, 5, 6)
+	VPSRLD_Y(4, 4, 0x3)
+	VPSLLD_Y(4, 4, 0x1f)
+	VXORPS_Y(4, 0, 4)
+	VMULPS_Y(4, 4, 3)
+	VPSRLD_Y(5, 5, 0x3)
+	VPSLLD_Y(5, 5, 0x1f)
+	VXORPS_Y(5, 1, 5)
+	VMULPS_Y(5, 5, 3)
 	VMOVUPS_YST0(R_DI, 4)
 	VMOVUPS_YST8(R_DI, 32, 5)
 	ADDQ	BX, R9
+	ADDQ	BX, R8
 	ADDQ	$64, DI
 	DECL	CX
-	JNZ	aag_cvt
+	JNZ	aag_cvt_lo
+	JMP	aag_cvt_done
+
+aag_cvt_hi:
+	PREFETCHT0_R32(R_R9, 2048)
+	VBROADCASTSS_YM0(3, R_R9)
+	VPMOVZXBD_YM0(4, R_R8)
+	VPMOVZXBD_YM8(5, R_R8, 8)
+	VPSRLD_Y(4, 4, 0x4)
+	VPSRLD_Y(5, 5, 0x4)
+	VPERMPS_Y(0, 4, 6)
+	VPERMPS_Y(1, 5, 6)
+	VPSRLD_Y(4, 4, 0x3)
+	VPSLLD_Y(4, 4, 0x1f)
+	VXORPS_Y(4, 0, 4)
+	VMULPS_Y(4, 4, 3)
+	VPSRLD_Y(5, 5, 0x3)
+	VPSLLD_Y(5, 5, 0x1f)
+	VXORPS_Y(5, 1, 5)
+	VMULPS_Y(5, 5, 3)
+	VMOVUPS_YST0(R_DI, 4)
+	VMOVUPS_YST8(R_DI, 32, 5)
+	ADDQ	BX, R9
+	ADDQ	BX, R8
+	ADDQ	$64, DI
+	DECL	CX
+	JNZ	aag_cvt_hi
+
+aag_cvt_done:
 
 	MOVQ	0(SP), SI
 	MOVQ	probs+16(FP), R14
@@ -1276,8 +1358,12 @@ aag_store:
 	DECL	R15
 	JNZ	aag_q4
 
+	MOVQ	24(SP), AX
+	TESTQ	$64, AX
+	JZ	aag_novinc
+	ADDQ	$16, 32(SP)
+aag_novinc:
 	ADDQ	$64, 24(SP)
-	ADDQ	$32, 32(SP)
 	MOVQ	24(SP), AX
 	CMPQ	AX, 40(SP)
 	JL	aag_d

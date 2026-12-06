@@ -714,6 +714,9 @@ class AifsSessionPool:
 
 # --- Streaming Response Tag Splitter ---
 
+THINK_SENTINEL = "\xEE\x80\x80"  # U+E000 TAG CHARACTER - engine emits before real think-end token
+
+
 class QwenStreamParser:
     """
     Incrementally splits raw model output into:
@@ -757,16 +760,17 @@ class QwenStreamParser:
                         self.saw_any = True
                         continue
                 self.saw_any = True
-                end = self.buf.find("</think>")
+                marker = "</think>"
+                end = self.buf.find(marker)
                 if end >= 0:
                     if end > 0:
                         out.append(("thought", self.buf[:end]))
-                    self.buf = self.buf[end + 8 :]
+                    self.buf = self.buf[end + len(marker):]
                     self._eat_post_think_nl = 2
                     self.state = "TEXT"
                     continue
-                # Hold back possible partial "</think>"
-                safe = len(self.buf) - 8
+                # Hold back possible partial marker
+                safe = len(self.buf) - len(marker)
                 if safe > 0:
                     out.append(("thought", self.buf[:safe]))
                     self.buf = self.buf[safe:]
@@ -1025,16 +1029,6 @@ class GeminiHandler(http.server.BaseHTTPRequestHandler):
                 f"sys_len={len(sys_text)} turns={len(turns)} last_user={last_u!r}\n"
             )
             sys.stderr.flush()
-
-        if is_ephemeral and not is_flash_lite:
-            self._send_json(
-                200,
-                {
-                    "candidates": [{"finishReason": "STOP", "index": 0}],
-                    "usageMetadata": {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0},
-                },
-            )
-            return
 
         try:
             p9, sid = POOL.acquire_and_send(sys_text, think_on, turns, ephemeral=is_ephemeral)

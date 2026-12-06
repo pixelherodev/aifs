@@ -200,6 +200,74 @@ aisample(AISession *s)
 	return samplelogits(s, (float*)s->state.logits.data);
 }
 
+static void
+mtpfusion4(AISession *s, int tid, int nactive, int *localsense)
+{
+	AI *ai = s->ai;
+	AIRunState *st = &s->state;
+	ThreadBounds *b = &pool.bounds[tid];
+	vlong dim = ai->dmodel, hcdim = (vlong)ai->hccount * dim, w0 = 0;
+	void *xacts[MTP_CHUNK], *hacts[MTP_CHUNK * 8];
+	float *outs[MTP_CHUNK * 8];
+	Tensor wslice;
+	int actkind, stride, nhrows = pool.ntokens * (int)ai->hccount;
+	int t, c, n = b->r1 - b->r0;
+
+	if(gpu.mtpfc != nil && gpu.mtpfc(s, tid, nactive, localsense))
+		return;
+
+	w0 = wallstart(tid);
+	actkind = actprepkind(ai->mtpfcembed.kind, dim, &stride);
+	if(actkind != ACT_NONE && pool.ntokens <= MTP_CHUNK && nhrows <= MOE_CHUNK){
+		for(t = tid; t < pool.ntokens; t += nactive)
+			actprep(actkind, st->xbq8 + (vlong)t * stride, (float*)st->xb.data + (vlong)t * dim, (int)dim);
+		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+		for(t = 0; t < pool.ntokens; t++)
+			xacts[t] = st->xbq8 + (vlong)t * stride;
+		if(n > 0){
+			wslice = tensorshard(&ai->mtpfcembed, tid, b->r0, b->r1);
+			for(t = 0; t < pool.ntokens; t++)
+				outs[t] = (float*)st->xb2.data + (vlong)t * dim + b->r0;
+			gemmbatch(outs, &wslice, nil, xacts, actkind, pool.ntokens);
+		}
+		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+		for(t = tid; t < nhrows; t += nactive)
+			actprep(actkind, st->xbq8 + (vlong)t * stride, (float*)st->hcnormed.data + (vlong)t * dim, (int)dim);
+		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+		for(t = 0; t < nhrows; t++)
+			hacts[t] = st->xbq8 + (vlong)t * stride;
+		if(n > 0){
+			wslice = tensorshard(&ai->mtpfchidden, tid, b->r0, b->r1);
+			for(t = 0; t < nhrows; t++)
+				outs[t] = (float*)st->hcx.data + (vlong)t * dim + b->r0;
+			gemmbatch(outs, &wslice, nil, hacts, actkind, nhrows);
+		}
+	} else if(n > 0){
+		Tensor xsub, invec;
+		wslice = tensorshard(&ai->mtpfcembed, tid, b->r0, b->r1);
+		for(t = 0; t < pool.ntokens; t++){
+			xsub = tensorvec((float*)st->xb2.data + (vlong)t * dim + b->r0, F32, n);
+			invec = tensorvec((float*)st->xb.data + (vlong)t * dim, F32, dim);
+			gemv(&xsub, &wslice, &invec);
+		}
+		wslice = tensorshard(&ai->mtpfchidden, tid, b->r0, b->r1);
+		for(t = 0; t < nhrows; t++){
+			xsub = tensorvec((float*)st->hcx.data + (vlong)t * dim + b->r0, F32, n);
+			invec = tensorvec((float*)st->hcnormed.data + (vlong)t * dim, F32, dim);
+			gemv(&xsub, &wslice, &invec);
+		}
+	}
+	if(n > 0){
+		for(t = 0; t < pool.ntokens; t++){
+			float *ep = (float*)st->xb2.data + (vlong)t * dim + b->r0;
+			for(c = 0; c < (int)ai->hccount; c++)
+				vecaddscaled((float*)st->hcx.data + (vlong)t * hcdim + (vlong)c * dim + b->r0, ep, n, 1.0f);
+		}
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+	metricstep(tid, M_MTPFC, s, nil, &w0, 0);
+}
+
 void
 mtpstep(int tid, int nactive)
 {
@@ -209,12 +277,37 @@ mtpstep(int tid, int nactive)
 	ThreadBounds *b = &pool.bounds[tid];
 	LayerWeights *lw;
 	int l, t, localsense = pool.bar.releasesense;
-	vlong dim = ai->dmodel, kvdim = (vlong)ai->nkvheads * ai->dhead, loff, w0 = 0;
+	vlong dim = ai->dmodel, hdim = mtphdim(ai), loff, w0 = 0;
 	Tensor hint, xlast, xblast, wslice, xsub, fcvec;
 
 	normstep(&st->xb, &st->x, &ai->mtp_pre_fc_norm_embed, pool.ntokens, tid, nactive, &localsense);
-	hint = tensorvec(pool.mtp_h_in, F32, dim);
-	normstep(&st->xb2, &hint, &ai->mtp_pre_fc_norm_hidden, pool.ntokens, tid, nactive, &localsense);
+	hint = tensorvec(pool.mtp_h_in, F32, hdim);
+	normstep(ai->arch == AQWEN4 ? &st->hcnormed : &st->xb2, &hint, &ai->mtp_pre_fc_norm_hidden, pool.ntokens, tid, nactive, &localsense);
+
+	if(ai->arch == AQWEN4){
+		mtpfusion4(s, tid, nactive, &localsense);
+		if(gpu.mtp != nil && gpu.mtp(s, tid, nactive, &localsense))
+			return;
+		for(l = 0; l < (int)ai->mtp_nlayers; l++){
+			lw = &ai->mtp_layers[l];
+			loff = (vlong)l * ai->nkvheads * ai->maxseq;
+			grread(s, &lw->attnhc, (float*)st->hcx.data, pool.ntokens, tid, nactive, &localsense);
+			attnstep(s, lw, &s->mtp_kcache, &s->mtp_vcache, loff, l, 1, tid, nactive, &localsense);
+			grwrite(s, pool.ntokens, tid, nactive, &localsense);
+			grread(s, &lw->mlphc, (float*)st->hcx.data, pool.ntokens, tid, nactive, &localsense);
+			ffnstep(s, lw, tid, nactive, &localsense);
+			grwrite(s, pool.ntokens, tid, nactive, &localsense);
+		}
+		if(!pool.mtp_prefill){
+			float *hlast = (float*)st->hcx.data + (vlong)(pool.ntokens - 1) * hdim;
+			if(tid == 0 && pool.mtp_h_out != nil)
+				memmove(pool.mtp_h_out, hlast, (ulong)hdim * sizeof(float));
+			grread(s, &ai->mtphcmix, hlast, 1, tid, nactive, &localsense);
+			xblast = tensorvec(st->xb.data, F32, dim);
+			clsstep(s, (float*)st->logits.data, &xblast, 1, tid, nactive, &localsense);
+		}
+		return;
+	}
 
 	if(b->r1 > b->r0){
 		for(t = 0; t < pool.ntokens; t++){
@@ -244,8 +337,8 @@ mtpstep(int tid, int nactive)
 
 	for(l = 0; l < (int)ai->mtp_nlayers; l++){
 		lw = &ai->mtp_layers[l];
-		loff = (vlong)l * ai->maxseq * kvdim;
-		fullattnlayerstep(s, lw, &s->mtp_kcache, &s->mtp_vcache, loff, tid, nactive, &localsense);
+		loff = (vlong)l * ai->nkvheads * ai->maxseq;
+		fullattnlayerstep(s, lw, &s->mtp_kcache, &s->mtp_vcache, loff, l, tid, nactive, &localsense);
 	}
 
 	if(!pool.mtp_prefill){
@@ -278,38 +371,41 @@ static int
 aiprefillchunk(AISession *s, u32int *tokens, int ntokens)
 {
 	AI *ai = s->ai;
-	vlong dim = ai->dmodel;
-	float *prevh = nil, *hbuf = nil;
-	int off, chunk;
+	vlong hdim = mtphdim(ai);
+	float *prevh = nil, *hbuf = nil, *hsrc;
+	int off, chunk, mtpchunk;
 
 	assert(s != nil && tokens != nil && ntokens > 0 && ntokens <= PREFILL_CHUNK);
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;
 	s->mtp_has_pending = 0;
 
-	if(ai->mtp_nlayers > 0 && s->mtp_h_valid && s->mtp_h != nil){
-		prevh = malloc((ulong)dim * sizeof(float));
+	if(ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid && s->mtp_h != nil){
+		prevh = malloc((ulong)hdim * sizeof(float));
 		if(prevh != nil)
-			memmove(prevh, s->mtp_h, (ulong)dim * sizeof(float));
+			memmove(prevh, s->mtp_h, (ulong)hdim * sizeof(float));
 	}
 	if(aiforward(s, tokens, ntokens, s->pos) == nil){
 		free(prevh);
 		return -1;
 	}
-	if(ai->mtp_nlayers > 0){
+	if(ai->mtp_nlayers > 0 && s->mtp_k > 0){
+		mtpchunk = (ai->hccount > 0 && MOE_CHUNK / (int)ai->hccount < MTP_CHUNK)
+			? (MOE_CHUNK / (int)ai->hccount) : MTP_CHUNK;
+		hsrc = (ai->arch == AQWEN4) ? (float*)s->state.hcx.data : (float*)s->state.xb.data;
 		if(ntokens > 1){
-			hbuf = malloc((ulong)((vlong)(ntokens - 1) * dim * sizeof(float)));
+			hbuf = malloc((ulong)((vlong)(ntokens - 1) * hdim * sizeof(float)));
 			if(hbuf != nil)
-				memmove(hbuf, s->state.xb.data, (ulong)((vlong)(ntokens - 1) * dim * sizeof(float)));
+				memmove(hbuf, hsrc, (ulong)((vlong)(ntokens - 1) * hdim * sizeof(float)));
 		}
 		if(prevh != nil && (ntokens == 1 || hbuf != nil))
 			mtprun(s, &tokens[0], 1, s->pos - 1, prevh, nil, 1);
 		if(hbuf != nil){
-			for(off = 0; off < ntokens - 1; off += MTP_CHUNK){
+			for(off = 0; off < ntokens - 1; off += mtpchunk){
 				chunk = ntokens - 1 - off;
-				if(chunk > MTP_CHUNK)
-					chunk = MTP_CHUNK;
-				mtprun(s, &tokens[1 + off], chunk, s->pos + off, hbuf + (vlong)off * dim, nil, 1);
+				if(chunk > mtpchunk)
+					chunk = mtpchunk;
+				mtprun(s, &tokens[1 + off], chunk, s->pos + off, hbuf + (vlong)off * hdim, nil, 1);
 			}
 			free(hbuf);
 		}
@@ -362,30 +458,47 @@ draftcpupick(float *lg, u32int pend, u32int sstart, u32int nvocab, int wantp1, f
 	return best;
 }
 
+static void
+mtpidxsync(AISession *s, int restore)
+{
+	vlong sz;
+
+	if(s->ai->arch != AQWEN4 || s->ai->idxnheads == 0)
+		return;
+	if(s->gpusessid > 0 && gpu.mtpidxsync != nil){
+		gpu.mtpidxsync(s, restore);
+		return;
+	}
+	sz = idxkrawsize(s->ai, (int)s->ai->mtp_nlayers);
+	if(s->mtpidxkraw != nil && s->mtpidxkrawbak != nil && sz > 0)
+		memmove(restore ? s->mtpidxkraw : s->mtpidxkrawbak,
+			restore ? s->mtpidxkrawbak : s->mtpidxkraw, (ulong)sz);
+}
+
 static int
 mtpdraft(AISession *s, u32int *tok, int k)
 {
 	AI *ai = s->ai;
-	vlong dim = ai->dmodel;
+	vlong hdim = mtphdim(ai);
 	float hcurbuf[2048], hnextbuf[2048], *hcur, *hnext, cump = 1.0f, p1 = 1.0f;
 	float taueff = 0.45f * (1.25f - 0.5f * s->mtp_ema_acc);
 	int usegpuarg = (gpu.mtpready != nil && gpu.mtpready(s));
 	u32int pend, sstart, dtok;
-	int d, ndraft = 0;
+	int d, ndraft = 0, saved = 0;
 
-	if(dim <= nelem(hcurbuf)){
+	if(hdim <= nelem(hcurbuf)){
 		hcur = hcurbuf;
 		hnext = hnextbuf;
 	} else {
-		hcur = malloc((ulong)dim * sizeof(float));
-		hnext = malloc((ulong)dim * sizeof(float));
+		hcur = malloc((ulong)hdim * sizeof(float));
+		hnext = malloc((ulong)hdim * sizeof(float));
 		if(hcur == nil || hnext == nil){
 			free(hcur);
 			free(hnext);
 			return -1;
 		}
 	}
-	memmove(hcur, s->mtp_h, (ulong)dim * sizeof(float));
+	memmove(hcur, s->mtp_h, (ulong)hdim * sizeof(float));
 	if(taueff < 0.25f) taueff = 0.25f;
 	if(taueff > 0.70f) taueff = 0.70f;
 	draftvocabrange(ai, s->draftvocab, s->mtpbypass, &pend, &sstart);
@@ -393,6 +506,11 @@ mtpdraft(AISession *s, u32int *tok, int k)
 	for(d = 0; d < k; d++){
 		int wantp1 = (!s->mtp_fixed && d + 1 < k && taueff > 0.0f);
 
+		/* Snapshot MTP QSA raw keys after committed step d=0 before draft steps mutate them. */
+		if(d == 1 && !saved){
+			mtpidxsync(s, 0);
+			saved = 1;
+		}
 		pool.gpuargmax = usegpuarg;
 		pool.gpuwantp1 = usegpuarg && wantp1;
 		mtprun(s, &tok[d], 1, s->mtp_pos + d, hcur, hnext, 0);
@@ -414,8 +532,10 @@ mtpdraft(AISession *s, u32int *tok, int k)
 			if(cump < taueff)
 				break;
 		}
-		memmove(hcur, hnext, (ulong)dim * sizeof(float));
+		memmove(hcur, hnext, (ulong)hdim * sizeof(float));
 	}
+	if(saved)
+		mtpidxsync(s, 1);
 	if(hcur != hcurbuf){
 		free(hcur);
 		free(hnext);
@@ -426,12 +546,20 @@ mtpdraft(AISession *s, u32int *tok, int k)
 static void
 gdnrollback(AISession *s, int ncommit)
 {
-	vlong statesz, convsz;
+	vlong statesz, convsz, pconvsz, idxsz;
 
+	if(s->ai->plefd >= 0)
+		memmove(s->pletokhist, s->plehistbak[ncommit], sizeof(s->pletokhist));
 	if(s->gpusessid > 0 && gpu.gdnrollback != nil){
 		gpu.gdnrollback(s, ncommit);
 		return;
 	}
+	pconvsz = pleconvsize(s->ai);
+	if(s->pleconv != nil && s->pleconvbak != nil && pconvsz > 0)
+		memmove(s->pleconv, (uchar*)s->pleconvbak + (vlong)ncommit * pconvsz, (ulong)pconvsz);
+	idxsz = idxkrawsize(s->ai, s->state.nfull);
+	if(s->idxkraw != nil && s->idxkrawbak != nil && idxsz > 0)
+		memmove(s->idxkraw, (uchar*)s->idxkrawbak + (vlong)ncommit * idxsz, (ulong)idxsz);
 	if(s->state.gdn_state.data == nil)
 		return;
 	statesz = (vlong)s->state.gdn_state.rows * s->state.gdn_state.cols * sizeof(float);
@@ -446,12 +574,12 @@ static int
 mtpverifycommit(AISession *s, u32int *tok, int ndraft)
 {
 	AI *ai = s->ai;
-	vlong dim = ai->dmodel;
+	vlong hdim = mtphdim(ai);
 	int d, nacc = 0, hiteos = 0, ncommit;
 	int nextbypass = indraftgap(ai, s->draftvocab, tok[0]);
 	int usegpuarg = (s->config.° <= 0.0f && s->config.reppen <= 1.0f && gpu.spineready != nil && gpu.spineready(s));
 	u32int target;
-	float *href;
+	float *href, *hsrc;
 
 	pool.verify_mode = 1;
 	pool.verify_logits = s->verify_logits;
@@ -500,7 +628,8 @@ mtpverifycommit(AISession *s, u32int *tok, int ndraft)
 	if(ncommit < ndraft)
 		gdnrollback(s, ncommit);
 
-	memmove(s->mtp_h, (float*)s->state.xb.data + (vlong)ncommit * dim, (ulong)dim * sizeof(float));
+	hsrc = (ai->arch == AQWEN4) ? (float*)s->state.hcx.data : (float*)s->state.xb.data;
+	memmove(s->mtp_h, hsrc + (vlong)ncommit * hdim, (ulong)hdim * sizeof(float));
 	s->mtp_h_valid = 1;
 	if(usegpuarg){
 		if(!hiteos && !s->mtp_has_pending){
@@ -512,9 +641,9 @@ mtpverifycommit(AISession *s, u32int *tok, int ndraft)
 	}
 
 	if(ncommit > 0){
-		href = malloc((ulong)((vlong)ncommit * dim * sizeof(float)));
+		href = malloc((ulong)((vlong)ncommit * hdim * sizeof(float)));
 		if(href != nil){
-			memmove(href, s->state.xb.data, (ulong)((vlong)ncommit * dim * sizeof(float)));
+			memmove(href, hsrc, (ulong)((vlong)ncommit * hdim * sizeof(float)));
 			mtprun(s, &tok[1], ncommit, s->pos, href, nil, 1);
 			free(href);
 		}

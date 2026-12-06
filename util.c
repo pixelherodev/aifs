@@ -409,3 +409,22 @@ preadfull(int fd, void *dst, vlong n, vlong off)
 	}
 	return 0;
 }
+
+int
+pwritefull(int fd, void *src, vlong n, vlong off)
+{
+	uchar *p = src;
+	vlong put = 0;
+
+	while(put < n){
+		vlong chunk = n - put;
+		long w;
+		if(chunk > (1 << 24))
+			chunk = 1 << 24;
+		w = pwrite(fd, p + put, (long)chunk, off + put);
+		if(w <= 0)
+			return -1;
+		put += w;
+	}
+	return 0;
+}

@@ -1,5 +1,6 @@
 /* Engine Lifecycle & Inference API */
 int aiload(AI *ai, char *aifile);
+int aipleopen(AI *ai, char *plepath, char *aifile);
 void aifree(AI *ai);
 
 int aisessioninit(AISession *s, AI *ai, AISessionConfig *cfg);
@@ -27,6 +28,7 @@ void putu32s(uchar **p, int n, ...);
 int readnbytes(int fd, void *buf, vlong n);
 int writenbytes(int fd, void *buf, vlong n);
 int preadfull(int fd, void *dst, vlong n, vlong off);
+int pwritefull(int fd, void *src, vlong n, vlong off);
 vlong tensorbytes(int kind, int rows, int cols);
 Tensor tensorvec(void *data, int kind, int n);
 Tensor tensorslicerows(Tensor *t, int r0, int r1);
@@ -71,12 +73,20 @@ void matmuldispatch(Tensor *w, Tensor *out, int r0, vlong outstride, Tensor *in,
 void moeroutedstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
 	int tid, int nactive, int *localsense);
 void ffnstep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense);
-void attnstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int tid, int nactive, int *localsense);
+void attnstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int fidx, int ismtp, int tid, int nactive, int *localsense);
 void deltanetstep(AISession *s, LayerWeights *lw, int lidx, int tid, int nactive, int *localsense);
 int draftvocabrange(AI *ai, int draftvocab, int bypass, u32int *pend, u32int *sstart);
 int indraftgap(AI *ai, int draftvocab, u32int tok);
 void normstep(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive, int *localsense);
-void fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int tid, int nactive, int *localsense);
+vlong mtphdim(AI *ai);
+void grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nactive, int *localsense);
+void grwrite(AISession *s, int ntokens, int tid, int nactive, int *localsense);
+vlong pleconvsize(AI *ai);
+vlong idxkrawsize(AI *ai, int nlayers);
+vlong idxkblksize(AI *ai, int nlayers);
+void plelookup(AISession *s, u32int *tokens, int ntokens, int verify, int tid, int nactive, int *localsense);
+void plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense);
+void fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int fidx, int tid, int nactive, int *localsense);
 void clsstep(AISession *s, float *logits, Tensor *xb, int ntokens, int tid, int nactive, int *localsense);
 void embedandrun(AISession *s, u32int *tokens, int ntokens, int startpos);
 void mtpstep(int tid, int nactive);
@@ -116,8 +126,9 @@ void gemvbf16_4_avx2(float **outs, void *wdata, int rows, int nblocks32, float *
 void gemvbf16_8_avx512(float **outs, void *wdata, int rows, int nblocks32, float **xs, int ntok);
 void gdnchunk_avx512(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
 void vecaddscaled_avx512(float *dst, float *src, int n, float scale);
-void attndotbf16gqa_avx512(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale);
-void attnaccbf16gqa_avx512(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead);
+void attndotkv8gqa_avx512(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
+void attnacckv4gqa_avx512(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
+extern const float kv4lut[16];
 float vecsumsqf32_avx512(Tensor *src);
 void vecaddf32_avx512(Tensor *dst, Tensor *src);
 void rmsnormf32_avx512(Tensor *out, Tensor *in, Tensor *w, float scale);

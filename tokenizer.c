@@ -125,6 +125,7 @@ ismarkrune(Rune r)
 }
 
 static int runetobyte[512];
+static Rune bytetorune[256];
 static int bpeinited = 0;
 
 static void
@@ -143,6 +144,7 @@ bpedecodeinit(void)
 		else
 			r = (Rune)(256 + n++);
 
+		bytetorune[b] = r;
 		if(r < 512)
 			runetobyte[r] = b;
 	}
@@ -400,6 +402,85 @@ bpesearch(AI *ai, u32int id1, u32int id2, u32int *targetout)
 	return -1;
 }
 
+/*
+ * Static hash table avoids altering AI lifecycle/loader code while keeping
+ * whole-piece ignore_merges lookups O(1) instead of scanning nvocab.
+ */
+static struct {
+	Lock lk;
+	char *strpool;
+	u32int nvocab;
+	u32int mask;
+	u32int *slots;
+} vhash;
+
+static u32int
+vhashstr(char *s)
+{
+	u32int h;
+
+	for(h = 2166136261U; *s != '\0'; s++)
+		h = (h ^ (uchar)*s) * 16777619U;
+	return h;
+}
+
+static void
+vocabhashbuild(AI *ai)
+{
+	u32int sz, i, h;
+
+	assert(ai != nil && ai->strpool != nil && ai->tokoff != nil);
+
+	lock(&vhash.lk);
+	if(!bpeinited)
+		bpedecodeinit();
+	if(vhash.strpool == ai->strpool && vhash.nvocab == ai->nvocab && vhash.slots != nil){
+		unlock(&vhash.lk);
+		return;
+	}
+
+	sz = 1;
+	while(sz < ai->nvocab * 2)
+		sz <<= 1;
+
+	free(vhash.slots);
+	vhash.slots = malloc(sz * sizeof(u32int));
+	if(vhash.slots == nil)
+		sysfatal("vocab hash table allocation failed");
+	memset(vhash.slots, 0xFF, sz * sizeof(u32int));
+	vhash.mask = sz - 1;
+
+	for(i = 0; i < ai->nvocab; i++){
+		if(ai->tokoff[i] == (u32int)-1 || ai->tokoff[i] >= ai->nstrpool)
+			continue;
+		h = vhashstr(ai->strpool + ai->tokoff[i]) & vhash.mask;
+		while(vhash.slots[h] != (u32int)-1)
+			h = (h + 1) & vhash.mask;
+		vhash.slots[h] = i;
+	}
+
+	vhash.strpool = ai->strpool;
+	vhash.nvocab = ai->nvocab;
+	unlock(&vhash.lk);
+}
+
+static u32int
+vocablookup(AI *ai, char *s)
+{
+	u32int h, id;
+
+	if(vhash.slots == nil)
+		return (u32int)-1;
+
+	h = vhashstr(s) & vhash.mask;
+	while((id = vhash.slots[h]) != (u32int)-1){
+		if(strcmp(ai->strpool + ai->tokoff[id], s) == 0)
+			return id;
+		h = (h + 1) & vhash.mask;
+	}
+	return (u32int)-1;
+}
+
 static int
 tbpechunk(AI *ai, Chunk *c, u32int *out, int maxout)
 {
@@ -418,6 +499,20 @@ tbpechunk(AI *ai, Chunk *c, u32int *out, int maxout)
 	src = (uchar*)c->p;
 
 	if(ai->pretokflags & PRETOK_BYTE_LEVEL){
+		if(ai->pretokflags & PRETOK_IGNORE_MERGES){
+			char enc[1025], *ep;
+			u32int wholeid;
+
+			ep = enc;
+			for(i = 0; i < c->len; i++)
+				ep += runetochar(ep, &bytetorune[src[i]]);
+			*ep = '\0';
+			wholeid = vocablookup(ai, enc);
+			if(wholeid != (u32int)-1){
+				out[0] = wholeid;
+				return 1;
+			}
+		}
 		for(i = 0; i < c->len; i++)
 			tokbuf[i] = ai->bytetotok[src[i]];
 	} else {
@@ -478,6 +573,9 @@ aitokenize(AISession *s, char *text, u32int *tokbuf, int maxbuf)
 
 	if(text == nil || text[0] == '\0')
 		return 0;
+
+	if(ai->pretokflags & PRETOK_IGNORE_MERGES)
+		vocabhashbuild(ai);
 
 	nchunks = tchunk(ai, text, s->chunks, ai->maxseq);
 	if(nchunks < 0)

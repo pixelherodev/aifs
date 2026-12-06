@@ -9,7 +9,7 @@
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|compact|f32|<kind>] [-M q8|q4|q3] [-t threads] <model source> <name>\n");
+	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|compact|f32|<kind>] [-M q8|q4|q3] [-P out.ple] [-p q4|q8|bf16] [-t threads] <model source> [name]\n");
 	threadexitsall("usage");
 }
 
@@ -30,12 +30,13 @@ enum {
 };
 
 AI ai;
-char *inpath, *outpath;
+char *inpath, *outpath, *pleout;
 char *prefix = "model";
 static int quantkind = Q8_K64;
 static int quantmode = QMODELOSSLESS;
 static int mtpmode = MTPQ4;
 static int mtpexplicit = 0;
+static int plekind = PLE_Q4K32;
 static int nworkers = 16;
 
 static void
@@ -84,10 +85,16 @@ static struct { char *name; int mode; } mtpopts[] = {
 	{"q3", MTPQ3},
 };
 
+static struct { char *name; int kind; } pleopts[] = {
+	{"q4",   PLE_Q4K32},
+	{"q8",   PLE_Q8K32},
+	{"bf16", PLE_BF16},
+};
+
 static void
 argparse(int argc, char **argv)
 {
-	char *qstr, *mstr;
+	char *qstr, *mstr, *pstr;
 	int i;
 
 	ARGBEGIN {
@@ -115,6 +122,20 @@ argparse(int argc, char **argv)
 		if(i == nelem(mtpopts))
 			sysfatal("unsupported MTP quantization type: %s", mstr);
 		break;
+	case 'P':
+		pleout = EARGF(usage());
+		break;
+	case 'p':
+		pstr = EARGF(usage());
+		for(i = 0; i < nelem(pleopts); i++){
+			if(cistrcmp(pstr, pleopts[i].name) == 0){
+				plekind = pleopts[i].kind;
+				break;
+			}
+		}
+		if(i == nelem(pleopts))
+			sysfatal("unsupported PLE quantization type: %s", pstr);
+		break;
 	case 't':
 		nworkers = atoi(EARGF(usage()));
 		if(nworkers < 1)
@@ -126,10 +147,17 @@ argparse(int argc, char **argv)
 		usage();
 	} ARGEND
 
-	if(argc != 2)
-		usage();
-	inpath = argv[0];
-	outpath = argv[1];
+	if(pleout != nil){
+		if(argc != 1 && argc != 2)
+			usage();
+		inpath = argv[0];
+		outpath = (argc == 2) ? argv[1] : nil;
+	} else {
+		if(argc != 2)
+			usage();
+		inpath = argv[0];
+		outpath = argv[1];
+	}
 }
 
 static void
@@ -208,7 +236,7 @@ configsetarch(int arch)
 static int
 archfromstr(char *s)
 {
-	if(strstr(s, "Qwen4Exp") != nil || strstr(s, "qwen4_exp") != nil) return AQWEN4;
+	if(strstr(s, "Qwen4Exp") != nil || strstr(s, "qwen4_exp") != nil || strstr(s, "qwen4_moe") || strstr(s, "Qwen4") != nil) return AQWEN4;
 	if(strstr(s, "Qwen2_5") != nil || strcmp(s, "qwen2_5") == 0 || strstr(s, "Qwen2") != nil || strcmp(s, "qwen2") == 0) return AQWEN2;
 	if(strstr(s, "Qwen3_5") != nil || strstr(s, "qwen3_5") != nil) return AQWEN35;
 	if(strstr(s, "Qwen3") != nil || strcmp(s, "qwen3") == 0|| strcmp(s, "qwen3_moe") == 0) return AQWEN3;
@@ -593,7 +621,11 @@ tokextractmodel(JSON *v)
 			rank = 0;
 			for(m = e->val->first; m != nil; m = m->next)
 				tokextractmerge(m->val, rank++);
-		} else if(strcmp(e->name, "byte_fallback") == 0 || strcmp(e->name, "ignore_merges") == 0 || strcmp(e->name, "fuse_unk") == 0){
+		} else if(strcmp(e->name, "ignore_merges") == 0){
+			jsonexpecttype(e, JSONBool);
+			if(e->val->n != 0.0)
+				ai.pretokflags |= PRETOK_IGNORE_MERGES;
+		} else if(strcmp(e->name, "byte_fallback") == 0 || strcmp(e->name, "fuse_unk") == 0){
 			jsonexpecttype(e, JSONBool);
 			expect(e->val->n == 0.0, "%s unsupported", e->name);
 		} else if(strcmp(e->name, "dropout") == 0 || strcmp(e->name, "unk_token") == 0 || strcmp(e->name, "continuing_subword_prefix") == 0 || strcmp(e->name, "end_of_word_suffix") == 0){
@@ -731,11 +763,17 @@ tokenizerextract(void)
 		else if(strcmp(e->name, "truncation") == 0 || strcmp(e->name, "padding") == 0) expect(e->val->t == JSONNull || e->val->t == JSONObject, "invalid truncation/padding");
 		else if(strcmp(e->name, "model") == 0) tokextractmodel(e->val);
 		else if(strcmp(e->name, "normalizer") == 0){
-			expect(e->val != nil && e->val->t == JSONObject && e->val->first != nil, "normalizer not object");
-			jsonexpectstr(e->val->first, "NFC");
+			expect(e->val != nil && ((e->val->t == JSONObject && e->val->first != nil) || e->val->t == JSONNull), "normalizer not object");
+			if(e->val->t != JSONNull)
+				jsonexpectstr(e->val->first, "NFC");
 		}
 		else if(strcmp(e->name, "pre_tokenizer") == 0) tokextractpretok(e->val);
-		else if(strcmp(e->name, "post_processor") == 0 || strcmp(e->name, "decoder") == 0) tokextractbytelevel(e->val);
+		else if(strcmp(e->name, "post_processor") == 0){
+			expect(e->val != nil && (e->val->t == JSONNull || e->val->t == JSONObject), "post_processor not object");
+			if(e->val->t != JSONNull)
+				tokextractbytelevel(e->val);
+		}
+		else if(strcmp(e->name, "decoder") == 0) tokextractbytelevel(e->val);
 		else if(strcmp(e->name, "added_tokens") == 0){
 			expect(e->val != nil && e->val->t == JSONArray, "added_tokens not array");
 			for(a = e->val->first; a != nil; a = a->next)
@@ -1998,13 +2036,16 @@ layerplan(u32int layer, int ismtp, int emit)
 			if(emit){
 				uvlong guhalf = (uvlong)ai.moe_dff * ai.dmodel * ((stgu->dtype == F32) ? 4 : 2);
 				uvlong dnslice = (uvlong)ai.dmodel * ai.moe_dff * ((stdn->dtype == F32) ? 4 : 2);
-				int qgu = tensorquantrule(stgu->name, stgu, jlayer, 3.0f);
-				int qdn = tensorquantrule(stdn->name, stdn, jlayer, 3.0f);
+				int autogu = needsrhtk(stgu->name, jlayer);
+				int autodn = needsrhtk(stdn->name, jlayer);
 				for(e = 0; e < ai.nexperts; e++){
 					uvlong goff = stgu->offstart + (uvlong)e * 2 * guhalf;
-					jobpush(qgu, jlayer, stslice2d(stgu, ai.moe_dff, ai.dmodel, goff, guhalf));
-					jobpush(qgu, jlayer, stslice2d(stgu, ai.moe_dff, ai.dmodel, goff + guhalf, guhalf));
-					jobpush(qdn, jlayer, stslice2d(stdn, ai.dmodel, ai.moe_dff, stdn->offstart + (uvlong)e * dnslice, dnslice));
+					STTensor *sg = stslice2d(stgu, ai.moe_dff, ai.dmodel, goff, guhalf);
+					STTensor *su = stslice2d(stgu, ai.moe_dff, ai.dmodel, goff + guhalf, guhalf);
+					STTensor *sd = stslice2d(stdn, ai.dmodel, ai.moe_dff, stdn->offstart + (uvlong)e * dnslice, dnslice);
+					jobpush(autogu ? QMODEAUTO : tensorquantrule(sg->name, sg, jlayer, 3.0f), jlayer, sg);
+					jobpush(autogu ? QMODEAUTO : tensorquantrule(su->name, su, jlayer, 3.0f), jlayer, su);
+					jobpush(autodn ? QMODEAUTO : tensorquantrule(sd->name, sd, jlayer, 3.0f), jlayer, sd);
 				}
 			}
 		} else {
@@ -2090,6 +2131,258 @@ modelplan(int emit)
 	}
 }
 
+static struct {
+	Lock lk;
+	u32int nextshard;
+	u32int done;
+	u32int nrunning;
+	u32int layer;
+	u32int shardrows;
+	u32int rowbytes;
+	int fd;
+} plepool;
+
+static u32int
+plerowbytes(int kind, u32int rowdim)
+{
+	if(kind == PLE_BF16)
+		return rowdim * 2;
+	expect((rowdim % 32) == 0, "ple rowdim %ud not divisible by 32", rowdim);
+	if(kind == PLE_Q8K32)
+		return (rowdim / 32) * 34;
+	if(kind == PLE_Q4K32)
+		return (rowdim / 32) * 18;
+	sysfatal("unknown ple kind %d", kind);
+	return 0;
+}
+
+static void
+plequantrow(uchar *dst, uchar *src, int srcdtype, u32int rowdim, int kind)
+{
+	float vals[256];
+	u32int g, j, ng = rowdim / 32;
+
+	expect(rowdim <= nelem(vals), "ple rowdim %ud exceeds %d", rowdim, nelem(vals));
+	if(kind == PLE_BF16 && srcdtype == BF16){
+		memmove(dst, src, (ulong)rowdim * 2);
+		return;
+	}
+	if(srcdtype == BF16){
+		for(j = 0; j < rowdim; j++){
+			ushort h = (ushort)src[j * 2] | ((ushort)src[j * 2 + 1] << 8);
+			vals[j] = bf16tof32(h);
+		}
+	} else if(srcdtype == F32){
+		memmove(vals, src, (ulong)rowdim * sizeof(float));
+	} else {
+		sysfatal("unsupported ple shard dtype %d", srcdtype);
+	}
+	if(kind == PLE_BF16){
+		for(j = 0; j < rowdim; j++){
+			ushort h = f32tobf16(vals[j]);
+			dst[j * 2] = (uchar)(h & 0xff);
+			dst[j * 2 + 1] = (uchar)(h >> 8);
+		}
+		return;
+	}
+	for(g = 0; g < ng; g++){
+		float *vp = vals + g * 32;
+		float minv = 0.0f, maxv = 0.0f, s0, s1, scale, deff, invs;
+		ushort sbf;
+
+		for(j = 0; j < 32; j++){
+			if(vp[j] < minv) minv = vp[j];
+			if(vp[j] > maxv) maxv = vp[j];
+		}
+		if(kind == PLE_Q8K32){
+			uchar *out = dst + g * 34;
+			s0 = maxv / 127.0f;
+			s1 = -minv / 128.0f;
+			scale = (s0 > s1) ? s0 : s1;
+			sbf = (scale > 0.0f) ? f32tobf16(scale) : 0;
+			deff = bf16tof32(sbf);
+			invs = (deff > 0.0f) ? (1.0f / deff) : 0.0f;
+			out[0] = (uchar)(sbf & 0xff);
+			out[1] = (uchar)(sbf >> 8);
+			for(j = 0; j < 32; j++){
+				float a = vp[j] * invs;
+				int q = (int)(a >= 0.0f ? a + 0.5f : a - 0.5f);
+				if(q < -128) q = -128;
+				else if(q > 127) q = 127;
+				((schar*)(out + 2))[j] = (schar)q;
+			}
+		} else {
+			uchar *out = dst + g * 18;
+			s0 = maxv / 7.0f;
+			s1 = -minv / 8.0f;
+			scale = (s0 > s1) ? s0 : s1;
+			sbf = (scale > 0.0f) ? f32tobf16(scale) : 0;
+			deff = bf16tof32(sbf);
+			invs = (deff > 0.0f) ? (1.0f / deff) : 0.0f;
+			out[0] = (uchar)(sbf & 0xff);
+			out[1] = (uchar)(sbf >> 8);
+			for(j = 0; j < 16; j++){
+				float a = vp[j] * invs;
+				float b = vp[j + 16] * invs;
+				int qa = (int)(a >= 0.0f ? a + 0.5f : a - 0.5f);
+				int qb = (int)(b >= 0.0f ? b + 0.5f : b - 0.5f);
+				if(qa < -8) qa = -8;
+				else if(qa > 7) qa = 7;
+				if(qb < -8) qb = -8;
+				else if(qb > 7) qb = 7;
+				out[2 + j] = (uchar)(((qa + 8) & 0xf) | (((qb + 8) & 0xf) << 4));
+			}
+		}
+	}
+}
+
+static void
+pleworker(void)
+{
+	enum { CHUNKROWS = 4096 };
+	u32int rowdim = ai.plerowdim, rowbytes = plepool.rowbytes, shardrows = plepool.shardrows;
+	uchar *inbuf, *outbuf;
+	char pbuf[512];
+
+	inbuf = malloc((ulong)((vlong)CHUNKROWS * rowdim * 4));
+	outbuf = malloc((ulong)((vlong)CHUNKROWS * rowbytes));
+	expect(inbuf != nil && outbuf != nil, "oom in pleworker");
+
+	for(;;){
+		u32int s, r0, rc, r, esz, done;
+		STTensor *tsh;
+		int sfd;
+
+		lock(&plepool.lk);
+		if(plepool.nextshard >= ai.plenshards){
+			unlock(&plepool.lk);
+			break;
+		}
+		s = plepool.nextshard++;
+		unlock(&plepool.lk);
+
+		tsh = checktensor("%s.layers.%ud.ple.ple_embedding.ngram_embedding.shard_%ud.weight",
+			prefix, plepool.layer, s);
+		esz = (tsh->dtype == F32) ? 4 : 2;
+		expect(tsh->dtype == BF16 || tsh->dtype == F32, "ple shard %ud unsupported dtype %d", s, tsh->dtype);
+		expect(tsh->offend - tsh->offstart == (u64int)shardrows * rowdim * esz, "ple shard %ud size mismatch", s);
+
+		snprint(pbuf, sizeof(pbuf), "%s/%s", inpath, st.shards[tsh->shardidx].name);
+		sfd = open(pbuf, OREAD);
+		expect(sfd >= 0, "open %s failed: %r", pbuf);
+
+		for(r0 = 0; r0 < shardrows; r0 += CHUNKROWS){
+			vlong inoff, inlen, outoff, outlen;
+			rc = shardrows - r0;
+			if(rc > CHUNKROWS)
+				rc = CHUNKROWS;
+			inoff = (vlong)tsh->offstart + (vlong)r0 * rowdim * esz;
+			inlen = (vlong)rc * rowdim * esz;
+			expect(preadfull(sfd, inbuf, inlen, inoff) == 0, "pread ple shard %ud row %ud failed: %r", s, r0);
+			for(r = 0; r < rc; r++)
+				plequantrow(outbuf + (vlong)r * rowbytes, inbuf + (vlong)r * rowdim * esz,
+					tsh->dtype, rowdim, plekind);
+			outoff = (vlong)PLEHDRBYTES + ((vlong)s * shardrows + r0) * rowbytes;
+			outlen = (vlong)rc * rowbytes;
+			expect(pwritefull(plepool.fd, outbuf, outlen, outoff) == 0, "pwrite ple shard %ud row %ud failed: %r", s, r0);
+		}
+		close(sfd);
+
+		lock(&plepool.lk);
+		done = ++plepool.done;
+		if((done % 8) == 0 || done == ai.plenshards)
+			print("%ud/%ud ", done, ai.plenshards);
+		unlock(&plepool.lk);
+	}
+	free(inbuf);
+	free(outbuf);
+}
+
+static void
+plerunproc(void *arg)
+{
+	USED(arg);
+	pleworker();
+	lock(&plepool.lk);
+	plepool.nrunning--;
+	unlock(&plepool.lk);
+	threadexits(nil);
+}
+
+static void
+pleemit(void)
+{
+	uchar hdr[PLEHDRBYTES], *p;
+	u32int l, i, rowbytes, nw;
+	int plelayer = -1;
+	vlong t0, totbytes;
+	char *kname = (plekind == PLE_Q4K32) ? "q4_k32" : (plekind == PLE_Q8K32) ? "q8_k32" : "bf16";
+
+	for(l = 0; l < ai.nlayers; l++){
+		if(ai.layerple[l]){
+			plelayer = (int)l;
+			break;
+		}
+	}
+	expect(plelayer >= 0 && ai.plenshards > 0 && ai.pletotalrows > 0, "model has no PLE embedding table");
+	expect((ai.pletotalrows % ai.plenshards) == 0, "ple totalrows not divisible by plenshards");
+	rowbytes = plerowbytes(plekind, ai.plerowdim);
+	totbytes = (vlong)PLEHDRBYTES + (vlong)ai.pletotalrows * rowbytes;
+
+	memset(&plepool, 0, sizeof(plepool));
+	plepool.layer = (u32int)plelayer;
+	plepool.shardrows = ai.pletotalrows / ai.plenshards;
+	plepool.rowbytes = rowbytes;
+	plepool.fd = create(pleout, OWRITE, 0666);
+	expect(plepool.fd >= 0, "create %s failed: %r", pleout);
+
+	memset(hdr, 0, sizeof(hdr));
+	memmove(hdr, "AIPLE000", 8);
+	p = hdr + 8;
+	putu32s(&p, 8, (u32int)plekind, ai.pletotalrows, ai.plerowdim, rowbytes,
+		ai.plengram, ai.pleheads, ai.pleembeddim, 0U);
+	for(i = 0; i < nelem(ai.plemult); i++){
+		PBIT64(p, ai.plemult[i]);
+		p += 8;
+	}
+	for(i = 0; i < nelem(ai.pleoffsets); i++){
+		PBIT64(p, ai.pleoffsets[i]);
+		p += 8;
+	}
+	for(i = 0; i < nelem(ai.plevocabs); i++){
+		PBIT64(p, ai.plevocabs[i]);
+		p += 8;
+	}
+	expect(p <= hdr + sizeof(hdr), "ple header overflow");
+	expect(pwritefull(plepool.fd, hdr, sizeof(hdr), 0) == 0, "write ple header failed: %r");
+
+	nw = (u32int)nworkers;
+	if(nw > ai.plenshards)
+		nw = ai.plenshards;
+	if(nw < 1)
+		nw = 1;
+	print("Emitting PLE table (%s, %ud rows x %ud, %ud B/row = %.2f GiB) across %ud workers: ",
+		kname, ai.pletotalrows, ai.plerowdim, rowbytes, (double)totbytes / (1024.0 * 1024.0 * 1024.0), nw);
+
+	t0 = nsec();
+	plepool.nrunning = nw - 1;
+	for(i = 1; i < nw; i++)
+		proccreate(plerunproc, nil, 128*1024);
+	pleworker();
+	for(;;){
+		u32int rem;
+		lock(&plepool.lk);
+		rem = plepool.nrunning;
+		unlock(&plepool.lk);
+		if(rem == 0)
+			break;
+		sleep(1);
+	}
+	expect(pwritefull(plepool.fd, "AIPLE001", 8, 0) == 0, "finalize ple magic failed: %r");
+	close(plepool.fd);
+	print("done in %.1fs -> %s\n", (double)(nsec() - t0) / 1e9, pleout);
+}
+
 int mainstacksize = 1024*1024;
 void
 threadmain(int argc, char **argv)
@@ -2100,14 +2393,19 @@ threadmain(int argc, char **argv)
 	JSONfmtinstall();
 	configparse();
 	configvalidate();
-	tokenizerparse();
+	if(outpath != nil)
+		tokenizerparse();
 	safetensorsinit();
 	modelplan(0);
-	headeremit();
-	vocabemit();
-	bytetableemit();
-	mergesemit();
-	modelplan(1);
-	quantstatsprint();
+	if(outpath != nil){
+		headeremit();
+		vocabemit();
+		bytetableemit();
+		mergesemit();
+		modelplan(1);
+		quantstatsprint();
+	}
+	if(pleout != nil)
+		pleemit();
 	threadexitsall(nil);
 }

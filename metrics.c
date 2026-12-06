@@ -157,7 +157,10 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 	}
 	case M_MTPFC:
 		pool.wall.mtp_fc += dt;
-		pool.wall.bytes_mtp_fc += (vlong)cnt * tbytes(&ai->mtp_fc);
+		if(ai->arch == AQWEN4)
+			pool.wall.bytes_mtp_fc += (vlong)cnt * (tbytes(&ai->mtpfcembed) + (vlong)ai->hccount * tbytes(&ai->mtpfchidden));
+		else
+			pool.wall.bytes_mtp_fc += (vlong)cnt * tbytes(&ai->mtp_fc);
 		break;
 	case M_GPUGDN: {
 		vlong auxb = tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight) +
@@ -180,7 +183,7 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 		pool.wall.gpuattn += dt;
 		pool.wall.bytesgpuattn += (vlong)nch8 * (tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) + tbytes(&lw->wo)) + (vlong)cnt * auxb;
 		for(t = 0; t < cnt; t++)
-			kvb += (vlong)ai->nkvheads * (pool.startpos + t + 1) * ai->dhead * 2 * (vlong)sizeof(u16int);
+			kvb += (vlong)ai->nkvheads * (pool.startpos + t + 1) * (KVKROWBYTES(ai->dhead) + KVVROWBYTES(ai->dhead));
 		pool.wall.bytesgpukv += kvb;
 		break;
 	}
@@ -190,14 +193,18 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 	case M_GPUCLS:
 	case M_GPUMTPCLS: {
 		Tensor *nw = (phase == M_GPUMTPCLS) ? &ai->mtp_norm : &ai->rmsfinalweight;
-		vlong hb = (phase == M_GPUMTPCLS) ? 0 : hcbytes(&ai->hcmix);
+		vlong hb = (phase == M_GPUMTPCLS) ? hcbytes(&ai->mtphcmix) : hcbytes(&ai->hcmix);
 		pool.wall.gpucls += dt;
 		pool.wall.bytesgpucls += (vlong)nch8 * tensorbytes(ai->wcls.kind, aux, ai->wcls.cols) + (vlong)cnt * (tbytes(nw) + hb);
 		break;
 	}
 	case M_GPUMTPFC:
 		pool.wall.gpumtpfc += dt;
-		pool.wall.bytesgpumtpfc += (vlong)((cnt + 3) / 4) * tbytes(&ai->mtp_fc);
+		if(ai->arch == AQWEN4)
+			pool.wall.bytesgpumtpfc += (vlong)((cnt + 3) / 4) * tbytes(&ai->mtpfcembed) +
+				(vlong)((cnt * (int)ai->hccount + 3) / 4) * tbytes(&ai->mtpfchidden);
+		else
+			pool.wall.bytesgpumtpfc += (vlong)((cnt + 3) / 4) * tbytes(&ai->mtp_fc);
 		break;
 	}
 }

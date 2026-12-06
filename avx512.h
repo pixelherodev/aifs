@@ -70,6 +70,7 @@
 #define VBROADCASTSS_ZS8(d,b,o)  ES8(2,0,2,1,0,0x18, d, 0, b, (o)>>2)
 #define VPMOVZXWD_ZM0(d,b)       EM0(2,0,2,1,0,0x33, d, 0, b)
 #define VPMOVZXWD_ZS0(d,b)       ES0(2,0,2,1,0,0x33, d, 0, b)
+#define VPMOVSXBD_ZM0(d,b)       EM0(2,0,2,1,0,0x21, d, 0, b)
 #define VPMOVZXBD_ZM0(d,b)       EM0(2,0,2,1,0,0x31, d, 0, b)
 #define VPMOVZXBD_ZM8(d,b,o)     EM8(2,0,2,1,0,0x31, d, 0, b, (o)>>4)
 #define VPMOVZXBW_ZY(d,s)        ERR(2,0,2,1,0x30, d, 0, s)

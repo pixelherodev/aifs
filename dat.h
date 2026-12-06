@@ -20,6 +20,8 @@ typedef struct V3XAct V3XAct;
 typedef struct V3ActLut V3ActLut;
 
 #define AIMAGIC 0x49414f4e
+#define KVKROWBYTES(d) ((vlong)(d) + 4)
+#define KVVROWBYTES(d) (((vlong)(d) >> 1) + 4)
 
 enum {
 	MAXTHREADS = 32,
@@ -50,6 +52,13 @@ enum {
 	LAYER_LINEAR_ATTN,
 };
 
+enum {
+	PLE_BF16 = 0,
+	PLE_Q8K32,
+	PLE_Q4K32,
+	PLEHDRBYTES = 4096,
+};
+
 #pragma pack on
 struct Tensor {
 	int kind;
@@ -71,10 +80,12 @@ struct HyperConn {
 
 struct LayerWeights {
 	int type;
+	Tensor plekey, pleval, pleconvw, plenormconv, plenormkey, plenormquery;
 	Tensor rmsattweight;
 	HyperConn attnhc;
 	Tensor wq, wk, wv, wo;
 	Tensor q_norm, k_norm;
+	Tensor idxqk, idxqnorm, idxknorm;
 	Tensor bq, bk, bv;
 
 	Tensor in_proj_qkv, in_proj_z, in_proj_a, in_proj_b;
@@ -119,6 +130,10 @@ struct AI {
 	u64int plemult[8];
 	u64int pleoffsets[32];
 	u64int plevocabs[32];
+	int plefd;
+	int plekind;
+	u32int plerowbytes;
+	int plelayer;
 
 	char *strpool;
 	u32int *tokoff;
@@ -138,6 +153,9 @@ struct AI {
 	Tensor mtp_pre_fc_norm_hidden;
 	Tensor mtp_fc;
 	Tensor mtp_norm;
+	Tensor mtpfcembed;
+	Tensor mtpfchidden;
+	HyperConn mtphcmix;
 	LayerWeights *mtp_layers;
 
 	// Precomputed on startup to improve performance. Deterministic across model fields,
@@ -149,7 +167,7 @@ struct AI {
 };
 
 #ifndef MOE_CHUNK
-#define MOE_CHUNK 512
+#define MOE_CHUNK 1024
 #endif
 #ifndef GEMM_CHUNK
 #define GEMM_CHUNK 64
@@ -175,6 +193,10 @@ struct AIRunState {
 	Tensor hcmid;
 	Tensor hcgate;
 	Tensor hcinj;
+	Tensor pleemb;
+	Tensor idxqk;
+	float *idxscores;
+	int *idxtopblk;
 	uchar *xbq8;
 	uchar *w2q8;
 	uchar *xblut;
@@ -205,7 +227,7 @@ struct Chunk {
 
 enum {
 	MTP_MAX_DRAFT = 8,
-	MTP_CHUNK = 64,
+	MTP_CHUNK = 256,
 	REPPEN_WIN = 64,
 };
 
@@ -245,6 +267,21 @@ struct AISession {
 	float *mtp_fc_in;
 	float *gdn_state_bak;
 	float *gdn_conv_bak;
+	float *pleconv;
+	void *pleconvraw;
+	float *pleconvbak;
+	u32int pletokhist[8];
+	u32int plehistbak[MTP_MAX_DRAFT][8];
+	u16int *idxkblk;
+	void *idxkblkraw;
+	float *idxkraw;
+	void *idxkrawraw;
+	float *idxkrawbak;
+	u16int *mtpidxkblk;
+	void *mtpidxkblkraw;
+	float *mtpidxkraw;
+	void *mtpidxkrawraw;
+	float *mtpidxkrawbak;
 	vlong mtp_drafted;
 	vlong mtp_accepted;
 	vlong mtp_drafted_pos[MTP_MAX_DRAFT];
@@ -263,6 +300,13 @@ struct AISessionSnapshot {
 	vlong statesize;
 	float *gdnconv;
 	vlong convsize;
+	float *pleconv;
+	vlong pleconvsize;
+	u32int pletokhist[8];
+	float *idxkraw;
+	vlong idxkrawsize;
+	float *mtpidxkraw;
+	vlong mtpidxkrawsize;
 	float *mtp_h;
 	vlong mtp_hsize;
 	int mtp_h_valid;
@@ -287,13 +331,14 @@ enum {
 	PRETOK_SPACETRAIL = (1<<6),
 	PRETOK_SPACE      = (1<<7),
 	PRETOK_BYTE_LEVEL = (1<<8),
-	PRETOK_LETTERSM   = (1<<9),
-	PRETOK_PUNCTM     = (1<<10),
+	PRETOK_LETTERSM      = (1<<9),
+	PRETOK_PUNCTM        = (1<<10),
+	PRETOK_IGNORE_MERGES = (1<<11),
 
 	PRETOK_KNOWN = PRETOK_CONTRACT | PRETOK_LETTERS | PRETOK_NUM1 |
 	               PRETOK_NUM3 | PRETOK_PUNCT | PRETOK_NEWLINE |
 	               PRETOK_SPACETRAIL | PRETOK_SPACE | PRETOK_BYTE_LEVEL |
-	               PRETOK_LETTERSM | PRETOK_PUNCTM,
+	               PRETOK_LETTERSM | PRETOK_PUNCTM | PRETOK_IGNORE_MERGES,
 };
 
 struct ArrivalSlot {
@@ -433,6 +478,7 @@ struct ParallelPool {
 	volatile u32int donegen[MAXTHREADS];
 
 	AISession *session;
+	u32int *tokens;
 	int ntokens;
 	u32int startpos;
 	float *logitsout;
@@ -505,8 +551,8 @@ struct Kernels {
 	void (*gdnhead)(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps);
 	void (*gdnchunk)(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
 	void (*copynt)(void *dst, void *src, int nbytes);
-	void (*attndotbf16gqa)(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale);
-	void (*attnaccbf16gqa)(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead);
+	void (*attndotkv8gqa)(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
+	void (*attnacckv4gqa)(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
 	float (*attnsmvec)(float *p, int n, float mval);
 };
 
@@ -524,9 +570,10 @@ struct GpuOps {
 	void (*sessfree)(AISession *s);
 	void (*snapsave)(AISession *s, AISessionSnapshot *snap);
 	void (*snaprestore)(AISession *s, AISessionSnapshot *snap);
-	void (*snapkvsave)(AISession *s, u16int *kv, u16int *mtpkv, int npos, int mtpnpos);
-	void (*snapkvrestore)(AISession *s, u16int *kv, u16int *mtpkv, int npos, int mtpnpos);
+	void (*snapkvsave)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
+	void (*snapkvrestore)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
 	void (*gdnrollback)(AISession *s, int slot);
+	void (*mtpidxsync)(AISession *s, int restore);
 	int  (*spineready)(AISession *s);
 	int  (*mtpready)(AISession *s);
 	int  (*forward)(AISession *s, int tid, int nactive, int *localsense);

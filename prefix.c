@@ -20,9 +20,9 @@ struct PrefixCache {
 	ulong syslen;
 	char *sysprompt;
 	AISessionSnapshot snap;
-	u16int *kv;
+	uchar *kv;
 	vlong kvbytes;
-	u16int *mtpkv;
+	uchar *mtpkv;
 	vlong mtpkvbytes;
 };
 
@@ -40,10 +40,16 @@ struct PrefixDiskHdr {
 	u32int nkvheads;
 	u32int dhead;
 	u32int mtpnlayers;
+	u32int idxheaddim;
+	u32int idxcompress;
 	vlong convsize;
 	vlong statesize;
+	vlong pleconvsize;
+	vlong idxkrawsize;
+	vlong mtpidxkrawsize;
 	vlong mtphsize;
 	u32int rephist[REPPEN_WIN];
+	u32int pletokhist[8];
 };
 
 static struct {
@@ -84,7 +90,7 @@ void
 prefixhash(AI *ai, char *modelpath, char *sysprompt, ulong syslen, u64int *h1out, u64int *h2out)
 {
 	char *base;
-	u32int dims[7];
+	u32int dims[8];
 	u64int h1 = 0xcbf29ce484222325ULL;
 	u64int h2 = 0x517cc1b727220a95ULL;
 
@@ -99,6 +105,7 @@ prefixhash(AI *ai, char *modelpath, char *sysprompt, ulong syslen, u64int *h1out
 	dims[4] = ai->dhead;
 	dims[5] = ai->linear_d_v;
 	dims[6] = ai->mtp_nlayers;
+	dims[7] = (ai->plefd >= 0) ? 1 : 0;
 	prefixhashbytes(&h1, &h2, dims, sizeof(dims));
 	prefixhashbytes(&h1, &h2, sysprompt, syslen);
 	*h1out = h1;
@@ -126,8 +133,13 @@ prefixcachepath(u64int h1, u64int h2, int makedir)
 static void
 prefixkvdims(AI *ai, u32int pos, u32int mtppos, vlong *kvbytes, vlong *mtpkvbytes)
 {
-	*kvbytes = (vlong)2 * pstore.nfull * ai->nkvheads * pos * ai->dhead * sizeof(u16int);
-	*mtpkvbytes = (vlong)2 * ai->mtp_nlayers * ai->nkvheads * mtppos * ai->dhead * sizeof(u16int);
+	vlong pairrow = KVKROWBYTES(ai->dhead) + KVVROWBYTES(ai->dhead);
+	vlong idxrow = (ai->arch == AQWEN4 && ai->idxnheads > 0 && ai->idxcompress > 0) ? (vlong)ai->idxheaddim * sizeof(u16int) : 0;
+	vlong nblk = (idxrow > 0) ? (vlong)(pos / ai->idxcompress) : 0;
+	vlong mnblk = (idxrow > 0) ? (vlong)(mtppos / ai->idxcompress) : 0;
+
+	*kvbytes = (vlong)pstore.nfull * ai->nkvheads * pos * pairrow + (vlong)pstore.nfull * nblk * idxrow;
+	*mtpkvbytes = (vlong)ai->mtp_nlayers * ai->nkvheads * mtppos * pairrow + (vlong)ai->mtp_nlayers * mnblk * idxrow;
 }
 
 static void
@@ -161,39 +173,73 @@ prefixcachealloc(PrefixCache *pc, vlong kvbytes, vlong mtpkvbytes, AISessionSnap
 	pc->mtpkvbytes = mtpkvbytes;
 	pc->snap.convsize = tmpl->convsize;
 	pc->snap.statesize = tmpl->statesize;
+	pc->snap.pleconvsize = tmpl->pleconvsize;
+	pc->snap.idxkrawsize = tmpl->idxkrawsize;
+	pc->snap.mtpidxkrawsize = tmpl->mtpidxkrawsize;
 	pc->snap.mtp_hsize = tmpl->mtp_hsize;
 	if(allocbuf((void**)&pc->kv, kvbytes) < 0
 	|| allocbuf((void**)&pc->mtpkv, mtpkvbytes) < 0
 	|| allocbuf((void**)&pc->snap.gdnconv, tmpl->convsize) < 0
 	|| allocbuf((void**)&pc->snap.gdnstate, tmpl->statesize) < 0
+	|| allocbuf((void**)&pc->snap.pleconv, tmpl->pleconvsize) < 0
+	|| allocbuf((void**)&pc->snap.idxkraw, tmpl->idxkrawsize) < 0
+	|| allocbuf((void**)&pc->snap.mtpidxkraw, tmpl->mtpidxkrawsize) < 0
 	|| allocbuf((void**)&pc->snap.mtp_h, tmpl->mtp_hsize) < 0)
 		return -1;
 	return 0;
 }
 
 static void
-prefixkvplane(u16int **pp, u16int *kbase, u16int *vbase, int nlayers, int nkvheads, int npos, vlong rowstride, int dhead, int tocache)
+prefixkvplane(uchar **pp, uchar *kbase, uchar *vbase, int nlayers, int nkvheads, int npos, int maxseq, int dhead, int tocache)
 {
-	u16int *p = *pp;
-	vlong slicebytes = (vlong)npos * dhead * sizeof(u16int);
-	vlong step = (vlong)npos * dhead;
+	uchar *p = *pp;
+	vlong krow = KVKROWBYTES(dhead), vrow = KVVROWBYTES(dhead);
+	vlong kstride = (vlong)maxseq * krow, vstride = (vlong)maxseq * vrow;
+	vlong kslice = (vlong)npos * krow, vslice = (vlong)npos * vrow;
 	int l, h;
 
 	for(l = 0; l < nlayers; l++){
 		for(h = 0; h < nkvheads; h++){
-			vlong off = ((vlong)l * nkvheads + h) * rowstride;
+			vlong koff = ((vlong)l * nkvheads + h) * kstride;
+			vlong voff = ((vlong)l * nkvheads + h) * vstride;
 			if(tocache){
-				memmove(p, kbase + off, (ulong)slicebytes);
-				p += step;
-				memmove(p, vbase + off, (ulong)slicebytes);
-				p += step;
+				memmove(p, kbase + koff, (ulong)kslice);
+				p += kslice;
+				memmove(p, vbase + voff, (ulong)vslice);
+				p += vslice;
 			} else {
-				memmove(kbase + off, p, (ulong)slicebytes);
-				p += step;
-				memmove(vbase + off, p, (ulong)slicebytes);
-				p += step;
+				memmove(kbase + koff, p, (ulong)kslice);
+				p += kslice;
+				memmove(vbase + voff, p, (ulong)vslice);
+				p += vslice;
 			}
 		}
+	}
+	*pp = p;
+}
+
+static void
+prefixidxplane(uchar **pp, u16int *blkbase, int nlayers, int npos, int maxseq, int idxcompress, int idxheaddim, int tocache)
+{
+	uchar *p = *pp;
+	vlong nblk, maxblks, stride, slice;
+	int l;
+
+	if(blkbase == nil || nlayers <= 0 || idxcompress <= 0 || idxheaddim <= 0)
+		return;
+	nblk = (vlong)(npos / idxcompress);
+	if(nblk <= 0)
+		return;
+	maxblks = (vlong)(maxseq / idxcompress);
+	stride = maxblks * idxheaddim * sizeof(u16int);
+	slice = nblk * idxheaddim * sizeof(u16int);
+	for(l = 0; l < nlayers; l++){
+		uchar *bp = (uchar*)blkbase + (vlong)l * stride;
+		if(tocache)
+			memmove(p, bp, (ulong)slice);
+		else
+			memmove(bp, p, (ulong)slice);
+		p += slice;
 	}
 	*pp = p;
 }
@@ -202,17 +248,22 @@ static void
 prefixkvcopy(AISession *s, PrefixCache *pc, int tocache)
 {
 	AI *ai = s->ai;
-	vlong rowstride = (vlong)ai->maxseq * ai->dhead;
-	u16int *p;
+	uchar *p;
 
 	p = pc->kv;
-	prefixkvplane(&p, (u16int*)s->kcache.data, (u16int*)s->vcache.data,
-		pstore.nfull, (int)ai->nkvheads, pc->snap.pos, rowstride, (int)ai->dhead, tocache);
+	prefixkvplane(&p, (uchar*)s->kcache.data, (uchar*)s->vcache.data,
+		pstore.nfull, (int)ai->nkvheads, pc->snap.pos, (int)ai->maxseq, (int)ai->dhead, tocache);
+	if(ai->arch == AQWEN4 && ai->idxnheads > 0)
+		prefixidxplane(&p, s->idxkblk, pstore.nfull, (int)pc->snap.pos, (int)ai->maxseq,
+			(int)ai->idxcompress, (int)ai->idxheaddim, tocache);
 
 	if(ai->mtp_nlayers > 0 && pc->snap.mtp_pos > 0 && pc->mtpkv != nil){
 		p = pc->mtpkv;
-		prefixkvplane(&p, (u16int*)s->mtp_kcache.data, (u16int*)s->mtp_vcache.data,
-			(int)ai->mtp_nlayers, (int)ai->nkvheads, pc->snap.mtp_pos, rowstride, (int)ai->dhead, tocache);
+		prefixkvplane(&p, (uchar*)s->mtp_kcache.data, (uchar*)s->mtp_vcache.data,
+			(int)ai->mtp_nlayers, (int)ai->nkvheads, pc->snap.mtp_pos, (int)ai->maxseq, (int)ai->dhead, tocache);
+		if(ai->arch == AQWEN4 && ai->idxnheads > 0)
+			prefixidxplane(&p, s->mtpidxkblk, (int)ai->mtp_nlayers, pc->snap.mtp_pos, (int)ai->maxseq,
+				(int)ai->idxcompress, (int)ai->idxheaddim, tocache);
 	}
 }
 
@@ -225,20 +276,44 @@ ioif(int fd, void *buf, vlong n, int dowrite)
 }
 
 static int
-prefixkvio(int fd, u16int *kbase, u16int *vbase, int nlayers, int nkvheads, int npos, vlong rowstride, int dhead, int dowrite)
+prefixkvio(int fd, uchar *kbase, uchar *vbase, int nlayers, int nkvheads, int npos, int maxseq, int dhead, int dowrite)
 {
-	vlong slicebytes = (vlong)npos * dhead * sizeof(u16int);
+	vlong krow = KVKROWBYTES(dhead), vrow = KVVROWBYTES(dhead);
+	vlong kstride = (vlong)maxseq * krow, vstride = (vlong)maxseq * vrow;
+	vlong kslice = (vlong)npos * krow, vslice = (vlong)npos * vrow;
 	int l, h;
 
-	if(slicebytes <= 0)
+	if(kslice <= 0 && vslice <= 0)
 		return 0;
 	for(l = 0; l < nlayers; l++){
 		for(h = 0; h < nkvheads; h++){
-			vlong off = ((vlong)l * nkvheads + h) * rowstride;
-			if(ioif(fd, kbase + off, slicebytes, dowrite) < 0
-			|| ioif(fd, vbase + off, slicebytes, dowrite) < 0)
+			vlong koff = ((vlong)l * nkvheads + h) * kstride;
+			vlong voff = ((vlong)l * nkvheads + h) * vstride;
+			if(ioif(fd, kbase + koff, kslice, dowrite) < 0
+			|| ioif(fd, vbase + voff, vslice, dowrite) < 0)
 				return -1;
 		}
+	}
+	return 0;
+}
+
+static int
+prefixidxio(int fd, u16int *blkbase, int nlayers, int npos, int maxseq, int idxcompress, int idxheaddim, int dowrite)
+{
+	vlong nblk, maxblks, stride, slice;
+	int l;
+
+	if(blkbase == nil || nlayers <= 0 || idxcompress <= 0 || idxheaddim <= 0)
+		return 0;
+	nblk = (vlong)(npos / idxcompress);
+	if(nblk <= 0)
+		return 0;
+	maxblks = (vlong)(maxseq / idxcompress);
+	stride = maxblks * idxheaddim * sizeof(u16int);
+	slice = nblk * idxheaddim * sizeof(u16int);
+	for(l = 0; l < nlayers; l++){
+		if(ioif(fd, (uchar*)blkbase + (vlong)l * stride, slice, dowrite) < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -247,15 +322,23 @@ static int
 prefixkviopair(int fd, AISession *s, int npos, int mtppos, int dowrite)
 {
 	AI *ai = s->ai;
-	vlong rowstride = (vlong)ai->maxseq * ai->dhead;
 
-	if(prefixkvio(fd, (u16int*)s->kcache.data, (u16int*)s->vcache.data,
-		pstore.nfull, (int)ai->nkvheads, npos, rowstride, (int)ai->dhead, dowrite) < 0)
+	if(prefixkvio(fd, (uchar*)s->kcache.data, (uchar*)s->vcache.data,
+		pstore.nfull, (int)ai->nkvheads, npos, (int)ai->maxseq, (int)ai->dhead, dowrite) < 0)
 		return -1;
-	if(ai->mtp_nlayers > 0 && mtppos > 0 && prefixkvio(fd,
-		(u16int*)s->mtp_kcache.data, (u16int*)s->mtp_vcache.data,
-		(int)ai->mtp_nlayers, (int)ai->nkvheads, mtppos, rowstride, (int)ai->dhead, dowrite) < 0)
+	if(ai->arch == AQWEN4 && ai->idxnheads > 0
+	&& prefixidxio(fd, s->idxkblk, pstore.nfull, npos, (int)ai->maxseq,
+		(int)ai->idxcompress, (int)ai->idxheaddim, dowrite) < 0)
 		return -1;
+	if(ai->mtp_nlayers > 0 && mtppos > 0){
+		if(prefixkvio(fd, (uchar*)s->mtp_kcache.data, (uchar*)s->mtp_vcache.data,
+			(int)ai->mtp_nlayers, (int)ai->nkvheads, mtppos, (int)ai->maxseq, (int)ai->dhead, dowrite) < 0)
+			return -1;
+		if(ai->arch == AQWEN4 && ai->idxnheads > 0
+		&& prefixidxio(fd, s->mtpidxkblk, (int)ai->mtp_nlayers, mtppos, (int)ai->maxseq,
+			(int)ai->idxcompress, (int)ai->idxheaddim, dowrite) < 0)
+			return -1;
+	}
 	return 0;
 }
 
@@ -283,12 +366,16 @@ prefixslotfill(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *syspro
 static int
 prefixcheckhdr(PrefixDiskHdr *hdr, AI *ai, u64int h1, u64int h2, ulong keylen)
 {
-	return memcmp(hdr->magic, "AISNAP01", 8) == 0 && hdr->h1 == h1 && hdr->h2 == h2
+	return memcmp(hdr->magic, "AISNAP04", 8) == 0 && hdr->h1 == h1 && hdr->h2 == h2
 		&& hdr->syslen == keylen && hdr->pos > 0 && hdr->pos <= ai->maxseq
 		&& hdr->mtppos <= ai->maxseq
 		&& hdr->nfull == (u32int)pstore.nfull && hdr->nkvheads == ai->nkvheads
 		&& hdr->dhead == ai->dhead && hdr->mtpnlayers == ai->mtp_nlayers
+		&& hdr->idxheaddim == ai->idxheaddim && hdr->idxcompress == ai->idxcompress
 		&& hdr->convsize == pstore.tmpl->convsize && hdr->statesize == pstore.tmpl->statesize
+		&& hdr->pleconvsize == pstore.tmpl->pleconvsize
+		&& hdr->idxkrawsize == pstore.tmpl->idxkrawsize
+		&& hdr->mtpidxkrawsize == pstore.tmpl->mtpidxkrawsize
 		&& hdr->mtphsize == pstore.tmpl->mtp_hsize;
 }
 
@@ -296,13 +383,16 @@ static int
 prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong mtpkvbytes)
 {
 	if(s->gpusessid > 0){
-		u16int *kvbuf = malloc((ulong)kvbytes);
-		u16int *mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
+		uchar *kvbuf = malloc((ulong)kvbytes);
+		uchar *mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
 		int ok = (kvbuf != nil && (mtpkvbytes == 0 || mtpkvbuf != nil)
 			&& ioif(fd, kvbuf, kvbytes, 0) == 0
 			&& ioif(fd, mtpkvbuf, mtpkvbytes, 0) == 0
 			&& ioif(fd, pstore.tmpl->gdnconv, hdr->convsize, 0) == 0
 			&& ioif(fd, pstore.tmpl->gdnstate, hdr->statesize, 0) == 0
+			&& ioif(fd, pstore.tmpl->pleconv, hdr->pleconvsize, 0) == 0
+			&& ioif(fd, pstore.tmpl->idxkraw, hdr->idxkrawsize, 0) == 0
+			&& ioif(fd, pstore.tmpl->mtpidxkraw, hdr->mtpidxkrawsize, 0) == 0
 			&& ioif(fd, s->mtp_h, hdr->mtphsize, 0) == 0);
 		if(ok){
 			gpu.snapkvrestore(s, kvbuf, mtpkvbuf, (int)hdr->pos, (int)hdr->mtppos);
@@ -315,6 +405,9 @@ prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong
 	if(prefixkviopair(fd, s, (int)hdr->pos, (int)hdr->mtppos, 0) < 0
 	|| ioif(fd, s->state.gdn_conv.data, hdr->convsize, 0) < 0
 	|| ioif(fd, s->state.gdn_state.data, hdr->statesize, 0) < 0
+	|| ioif(fd, s->pleconv, hdr->pleconvsize, 0) < 0
+	|| ioif(fd, s->idxkraw, hdr->idxkrawsize, 0) < 0
+	|| ioif(fd, s->mtpidxkraw, hdr->mtpidxkrawsize, 0) < 0
 	|| ioif(fd, s->mtp_h, hdr->mtphsize, 0) < 0)
 		return -1;
 	return 0;
@@ -366,6 +459,7 @@ prefixreaddisk(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *key, u
 	s->rep_len = (int)hdr.replen;
 	s->rep_pos = (int)hdr.reppos;
 	memmove(s->rep_hist, hdr.rephist, sizeof(s->rep_hist));
+	memmove(s->pletokhist, hdr.pletokhist, sizeof(s->pletokhist));
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;
 	s->mtp_has_pending = 0;
@@ -449,7 +543,7 @@ prefixload(AISession *s, char *sysprompt)
 }
 
 static char*
-prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AISessionSnapshot *snap, u16int *kvpacked, u16int *mtpkvpacked)
+prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AISessionSnapshot *snap, uchar *kvpacked, uchar *mtpkvpacked)
 {
 	PrefixDiskHdr hdr;
 	AI *ai = s->ai;
@@ -485,10 +579,16 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 	hdr.nkvheads = ai->nkvheads;
 	hdr.dhead = ai->dhead;
 	hdr.mtpnlayers = ai->mtp_nlayers;
+	hdr.idxheaddim = ai->idxheaddim;
+	hdr.idxcompress = ai->idxcompress;
 	hdr.convsize = pstore.tmpl->convsize;
 	hdr.statesize = pstore.tmpl->statesize;
+	hdr.pleconvsize = pstore.tmpl->pleconvsize;
+	hdr.idxkrawsize = pstore.tmpl->idxkrawsize;
+	hdr.mtpidxkrawsize = pstore.tmpl->mtpidxkrawsize;
 	hdr.mtphsize = pstore.tmpl->mtp_hsize;
 	memmove(hdr.rephist, s->rep_hist, sizeof(hdr.rephist));
+	memmove(hdr.pletokhist, s->pletokhist, sizeof(hdr.pletokhist));
 
 	if(writenbytes(fd, &hdr, sizeof(hdr)) < 0
 	|| ioif(fd, key, keylen, 1) < 0
@@ -497,14 +597,20 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 		|| ioif(fd, mtpkvpacked, mtpkvbytes, 1) < 0
 		|| ioif(fd, snap->gdnconv, hdr.convsize, 1) < 0
 		|| ioif(fd, snap->gdnstate, hdr.statesize, 1) < 0
+		|| ioif(fd, snap->pleconv, hdr.pleconvsize, 1) < 0
+		|| ioif(fd, snap->idxkraw, hdr.idxkrawsize, 1) < 0
+		|| ioif(fd, snap->mtpidxkraw, hdr.mtpidxkrawsize, 1) < 0
 	) : (
 		prefixkviopair(fd, s, (int)s->pos, s->mtp_pos, 1) < 0
 		|| ioif(fd, s->state.gdn_conv.data, hdr.convsize, 1) < 0
 		|| ioif(fd, s->state.gdn_state.data, hdr.statesize, 1) < 0
+		|| ioif(fd, s->pleconv, hdr.pleconvsize, 1) < 0
+		|| ioif(fd, s->idxkraw, hdr.idxkrawsize, 1) < 0
+		|| ioif(fd, s->mtpidxkraw, hdr.mtpidxkrawsize, 1) < 0
 	))
 	|| ioif(fd, s->mtp_h, hdr.mtphsize, 1) < 0
 	|| seek(fd, 0, 0) < 0
-	|| write(fd, "AISNAP01", 8) != 8){
+	|| write(fd, "AISNAP04", 8) != 8){
 		fprint(2, "aifs: prefix cache write %s failed: %r\n", path);
 		close(fd);
 		remove(path);
@@ -532,7 +638,7 @@ prefixsavehash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 	prefixkvdims(ai, s->pos, (u32int)s->mtp_pos, &kvbytes, &mtpkvbytes);
 	if(key == nil){
 		if(s->gpusessid > 0){
-			u16int *kvbuf, *mtpkvbuf;
+			uchar *kvbuf, *mtpkvbuf;
 			kvbuf = malloc((ulong)kvbytes);
 			mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
 			if(kvbuf == nil || (mtpkvbytes > 0 && mtpkvbuf == nil)){

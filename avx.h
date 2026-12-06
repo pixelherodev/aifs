@@ -125,6 +125,10 @@
 #define VPMOVZXWD_YS0(d,b)       VS0(2,0,1,1,0x33, d, 0, b)
 #define VPMOVZXWD_YS8(d,b,o)     VS8(2,0,1,1,0x33, d, 0, b, o)
 #define VPMOVZXWD_YS32(d,b,o)    VS32(2,0,1,1,0x33, d, 0, b, o)
+#define VPMOVSXBD_YM0(d,b)       VM0(2,0,1,1,0x21, d, 0, b)
+#define VPMOVZXBD_YM0(d,b)       VM0(2,0,1,1,0x31, d, 0, b)
+#define VPMOVZXBD_YM8(d,b,o)     VM8(2,0,1,1,0x31, d, 0, b, o)
+#define VPERMPS_Y(d,a,b)         VRR(2,0,1,1,0x16, d, a, b)
 #define VPMOVSXWD_YX(d,s)        VRR(2,0,1,1,0x23, d, 0, s)
 
 /* Integer SIMD & shuffles */

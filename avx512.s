@@ -236,17 +236,54 @@ vas512_done:
 	VZEROUPPER
 	RET
 
+DATA kv4lut_z(SB)/4, $0x3e0379fd
+DATA kv4lut_z+4(SB)/4, $0x3ec6ae44
+DATA kv4lut_z+8(SB)/4, $0x3f28215e
+DATA kv4lut_z+12(SB)/4, $0x3f713d39
+DATA kv4lut_z+16(SB)/4, $0x3fa0cc2f
+DATA kv4lut_z+20(SB)/4, $0x3fcf1c25
+DATA kv4lut_z+24(SB)/4, $0x40046ac7
+DATA kv4lut_z+28(SB)/4, $0x402ee2bf
+DATA kv4lut_z+32(SB)/4, $0xbe0379fd
+DATA kv4lut_z+36(SB)/4, $0xbec6ae44
+DATA kv4lut_z+40(SB)/4, $0xbf28215e
+DATA kv4lut_z+44(SB)/4, $0xbf713d39
+DATA kv4lut_z+48(SB)/4, $0xbfa0cc2f
+DATA kv4lut_z+52(SB)/4, $0xbfcf1c25
+DATA kv4lut_z+56(SB)/4, $0xc0046ac7
+DATA kv4lut_z+60(SB)/4, $0xc02ee2bf
+GLOBL kv4lut_z(SB), $64
+
+DATA kv4m15_z(SB)/4, $0x0000000f
+DATA kv4m15_z+4(SB)/4, $0x0000000f
+DATA kv4m15_z+8(SB)/4, $0x0000000f
+DATA kv4m15_z+12(SB)/4, $0x0000000f
+DATA kv4m15_z+16(SB)/4, $0x0000000f
+DATA kv4m15_z+20(SB)/4, $0x0000000f
+DATA kv4m15_z+24(SB)/4, $0x0000000f
+DATA kv4m15_z+28(SB)/4, $0x0000000f
+DATA kv4m15_z+32(SB)/4, $0x0000000f
+DATA kv4m15_z+36(SB)/4, $0x0000000f
+DATA kv4m15_z+40(SB)/4, $0x0000000f
+DATA kv4m15_z+44(SB)/4, $0x0000000f
+DATA kv4m15_z+48(SB)/4, $0x0000000f
+DATA kv4m15_z+52(SB)/4, $0x0000000f
+DATA kv4m15_z+56(SB)/4, $0x0000000f
+DATA kv4m15_z+60(SB)/4, $0x0000000f
+GLOBL kv4m15_z(SB), $64
+
 /*
- * attnaccbf16gqa_avx512(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead)
+ * attnacckv4gqa_avx512(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead)
  */
-TEXT attnaccbf16gqa_avx512(SB), 0, $16448
+TEXT attnacckv4gqa_avx512(SB), 0, $16448
 	MOVQ	BP, 0(SP)
 	MOVL	dhead+40(FP), AX
 	TESTL	AX, AX
 	JLE	aag512_done
 	MOVQ	AX, BX
-	SHLQ	$1, BX
-	MOVQ	BX, 8(SP)		/* vstride = dhead * 2 bytes */
+	SHRQ	$1, BX
+	ADDQ	$4, BX
+	MOVQ	BX, 8(SP)		/* vstride = (dhead >> 1) + 4 bytes */
 	SHLQ	$2, AX
 	MOVQ	AX, 40(SP)		/* dhead * 4 bytes */
 	MOVL	npos+32(FP), AX
@@ -262,20 +299,50 @@ TEXT attnaccbf16gqa_avx512(SB), 0, $16448
 	MOVQ	$0, 32(SP)		/* voff_bytes */
 
 aag512_d:
+	LEAQ	kv4lut_z(SB), AX
+	VMOVUPS_ZLD0(6, R_AX)
+	LEAQ	kv4m15_z(SB), AX
+	VMOVUPS_ZLD0(7, R_AX)
 	MOVQ	vbase+8(FP), R9
-	ADDQ	32(SP), R9
+	LEAQ	4(R9), R8
+	ADDQ	32(SP), R8
 	MOVQ	8(SP), BX
 	LEAQ	64(SP), DI
 	MOVL	npos+32(FP), CX
-aag512_cvt:
+	MOVQ	24(SP), AX
+	TESTQ	$64, AX
+	JNZ	aag512_cvt_hi
+
+aag512_cvt_lo:
 	PREFETCHT0_R32(R_R9, 2048)
-	VPMOVZXWD_ZM0(4, R_R9)
-	VPSLLD_Z(4, 4, 0x10)
+	VPMOVZXBD_ZM0(4, R_R8)
+	VPANDD_Z(4, 4, 7)
+	VPERMPS_Z(4, 4, 6)
+	VBROADCASTSS_ZM0(5, R_R9)
+	VMULPS_Z(4, 4, 5)
 	VMOVUPS_ZST0(R_DI, 4)
 	ADDQ	BX, R9
+	ADDQ	BX, R8
 	ADDQ	$64, DI
 	DECL	CX
-	JNZ	aag512_cvt
+	JNZ	aag512_cvt_lo
+	JMP	aag512_cvt_done
+
+aag512_cvt_hi:
+	PREFETCHT0_R32(R_R9, 2048)
+	VPMOVZXBD_ZM0(4, R_R8)
+	VPSRLD_Z(4, 4, 0x4)
+	VPERMPS_Z(4, 4, 6)
+	VBROADCASTSS_ZM0(5, R_R9)
+	VMULPS_Z(4, 4, 5)
+	VMOVUPS_ZST0(R_DI, 4)
+	ADDQ	BX, R9
+	ADDQ	BX, R8
+	ADDQ	$64, DI
+	DECL	CX
+	JNZ	aag512_cvt_hi
+
+aag512_cvt_done:
 
 	MOVQ	0(SP), SI
 	MOVQ	probs+16(FP), R14
@@ -394,8 +461,12 @@ aag512_q2_p:
 	VMOVUPS_ZST0(R_R11, 9)
 
 aag512_d_next:
+	MOVQ	24(SP), AX
+	TESTQ	$64, AX
+	JZ	aag512_novinc
+	ADDQ	$16, 32(SP)
+aag512_novinc:
 	ADDQ	$64, 24(SP)
-	ADDQ	$32, 32(SP)
 	MOVQ	24(SP), AX
 	CMPQ	AX, 40(SP)
 	JL	aag512_d
@@ -405,16 +476,16 @@ aag512_done:
 	RET
 
 /*
- * attndotbf16gqa_avx512(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale)
+ * attndotkv8gqa_avx512(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale)
  */
-TEXT attndotbf16gqa_avx512(SB), 0, $3136
+TEXT attndotkv8gqa_avx512(SB), 0, $3136
 	MOVQ	BP, 0(SP)
 	MOVQ	kbase+16(FP), AX
 	MOVQ	AX, 8(SP)
 	MOVL	dhead+40(FP), AX
 	MOVQ	AX, BX
-	SHLQ	$1, BX
-	MOVQ	BX, 16(SP)		/* kstride = dhead * 2 bytes */
+	ADDQ	$4, BX
+	MOVQ	BX, 16(SP)		/* kstride = dhead + 4 bytes */
 	LEAQ	(BX)(BX*2), DX
 	MOVQ	DX, 48(SP)		/* kstride3 = 3 * kstride */
 	MOVL	AX, DX
@@ -443,16 +514,22 @@ adg512_p3:
 	MOVQ	16(SP), BX
 	LEAQ	(R9)(BX*1), R10
 	LEAQ	(R9)(BX*2), R11
+	VBROADCASTSS_ZM0(13, R_R9)
+	VBROADCASTSS_ZM0(14, R_R10)
+	VBROADCASTSS_ZM0(15, R_R11)
+	ADDQ	$4, R9
+	ADDQ	$4, R10
+	ADDQ	$4, R11
 	LEAQ	64(SP), DI
 	MOVL	40(SP), CX
 adg512_cvt3:
 	PREFETCHNTA_R32(R_R9, 1536)
 	PREFETCHNTA_R32(R_R10, 1536)
 	PREFETCHNTA_R32(R_R11, 1536)
-	VPMOVZXWD_ZM0(0, R_R9);  VPSLLD_Z(0, 0, 0x10); VMOVUPS_ZST0(R_DI, 0)
-	VPMOVZXWD_ZM0(1, R_R10); VPSLLD_Z(1, 1, 0x10); VMOVUPS_ZST8(R_DI, 64, 1)
-	VPMOVZXWD_ZM0(2, R_R11); VPSLLD_Z(2, 2, 0x10); VMOVUPS_ZST8(R_DI, 128, 2)
-	ADDQ	$32, R9; ADDQ $32, R10; ADDQ $32, R11; ADDQ $192, DI
+	VPMOVSXBD_ZM0(0, R_R9);  VCVTDQ2PS_Z(0, 0); VMULPS_Z(0, 0, 13); VMOVUPS_ZST0(R_DI, 0)
+	VPMOVSXBD_ZM0(1, R_R10); VCVTDQ2PS_Z(1, 1); VMULPS_Z(1, 1, 14); VMOVUPS_ZST8(R_DI, 64, 1)
+	VPMOVSXBD_ZM0(2, R_R11); VCVTDQ2PS_Z(2, 2); VMULPS_Z(2, 2, 15); VMOVUPS_ZST8(R_DI, 128, 2)
+	ADDQ	$16, R9; ADDQ $16, R10; ADDQ $16, R11; ADDQ $192, DI
 	DECL	CX
 	JNZ	adg512_cvt3
 
@@ -532,20 +609,23 @@ adg512_q4_1:
 	MOVQ	16(SI), R12
 	MOVQ	24(SI), R13
 	MOVQ	8(SP), R9
+	ADDQ	$4, R9
 	MOVL	40(SP), CX
 	VXORPS_Z(4, 4, 4); VXORPS_Z(5, 5, 5); VXORPS_Z(6, 6, 6); VXORPS_Z(7, 7, 7)
 
 adg512_d1:
-	VPMOVZXWD_ZM0(3, R_R9); VPSLLD_Z(3, 3, 0x10)
+	VPMOVSXBD_ZM0(3, R_R9); VCVTDQ2PS_Z(3, 3)
 	VMOVUPS_ZLD0(0, R_R10); VFMADD231PS_Z(4, 0, 3)
 	VMOVUPS_ZLD0(0, R_R11); VFMADD231PS_Z(5, 0, 3)
 	VMOVUPS_ZLS0(0, R_R12); VFMADD231PS_Z(6, 0, 3)
 	VMOVUPS_ZLD8(0, R_R13, 0); VFMADD231PS_Z(7, 0, 3)
-	ADDQ $32, R9; ADDQ $64, R10; ADDQ $64, R11; ADDQ $64, R12; ADDQ $64, R13
+	ADDQ $16, R9; ADDQ $64, R10; ADDQ $64, R11; ADDQ $64, R12; ADDQ $64, R13
 	DECL CX
 	JNZ adg512_d1
 
-	MOVSS	scale+48(FP), X2
+	MOVQ	8(SP), R9
+	MOVSS	0(R9), X2
+	MULSS	scale+48(FP), X2
 	MOVQ	24(SP), DX
 	HREDUCE_Z(4); VMULSS_X(0, 0, 2); VMOVSS_XST0(R_DI, 0); ADDQ DX, DI
 	HREDUCE_Z(5); VMULSS_X(0, 0, 2); VMOVSS_XST0(R_DI, 0); ADDQ DX, DI

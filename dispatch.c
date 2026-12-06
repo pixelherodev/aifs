@@ -23,8 +23,8 @@ void cgdnconv(float *qkv, float *cs, float *cw, vlong convdim, vlong r0, vlong r
 void cgdnhead(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps);
 void cgdnchunk(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
 static void ccopynt(void *dst, void *src, int nbytes) { memmove(dst, src, (ulong)nbytes); }
-void cattndotbf16gqa(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale);
-void cattnaccbf16gqa(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead);
+void cattndotkv8gqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
+void cattnacckv4gqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
 float cattnsmvec(float *p, int n, float mval);
 
 void gemvbf16_avx2(Tensor *out, Tensor *w, Tensor *x);
@@ -35,8 +35,8 @@ void gdnconv_avx2(float *qkv, float *cs, float *cw, vlong convdim, vlong r0, vlo
 void gdnhead_avx2(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps);
 void gdnchunk_avx2(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
 void copynt_avx2(void *dst, void *src, int nbytes);
-void attndotbf16gqa_avx2(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale);
-void attnaccbf16gqa_avx2(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead);
+void attndotkv8gqa_avx2(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
+void attnacckv4gqa_avx2(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
 float attnsmvec_avx2(float *p, int n, float mval);
 void swiglu_avx2(Tensor *out, Tensor *in);
 
@@ -410,8 +410,8 @@ dispatchinitbase(void)
 	kernels.gdnhead = cgdnhead;
 	kernels.gdnchunk = cgdnchunk;
 	kernels.copynt = ccopynt;
-	kernels.attndotbf16gqa = cattndotbf16gqa;
-	kernels.attnaccbf16gqa = cattnaccbf16gqa;
+	kernels.attndotkv8gqa = cattndotkv8gqa;
+	kernels.attnacckv4gqa = cattnacckv4gqa;
 	kernels.attnsmvec = cattnsmvec;
 	kernels.vecadd[F32] = cvecaddf32;
 	kernels.rmsnorm[F32] = crmsnormf32;
@@ -445,8 +445,8 @@ dispatchinitavx2(void)
 	kernels.gdnhead = gdnhead_avx2;
 	kernels.gdnchunk = gdnchunk_avx2;
 	kernels.copynt = copynt_avx2;
-	kernels.attndotbf16gqa = attndotbf16gqa_avx2;
-	kernels.attnaccbf16gqa = attnaccbf16gqa_avx2;
+	kernels.attndotkv8gqa = attndotkv8gqa_avx2;
+	kernels.attnacckv4gqa = attnacckv4gqa_avx2;
 	kernels.attnsmvec = attnsmvec_avx2;
 }
 
@@ -458,8 +458,8 @@ dispatchinitavx512(void)
 	kernels.avx512vnni = 1;
 	kernels.gemv[D2_5H_K64] = gemvv3q8;
 	kernels.gdnchunk = gdnchunk_avx512;
-	kernels.attndotbf16gqa = attndotbf16gqa_avx512;
-	kernels.attnaccbf16gqa = attnaccbf16gqa_avx512;
+	kernels.attndotkv8gqa = attndotkv8gqa_avx512;
+	kernels.attnacckv4gqa = attnacckv4gqa_avx512;
 	kernels.rmsnorm[F32] = rmsnormf32_avx512;
 	kernels.vecadd[F32] = vecaddf32_avx512;
 	kernels.vecaddscaled = vecaddscaled_avx512;

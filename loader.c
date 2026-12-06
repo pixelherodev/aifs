@@ -38,6 +38,7 @@ struct ShardJob {
 	int direct;
 	uchar *src;
 	vlong foff;
+	vlong nbytes;
 };
 
 typedef struct LoadCtx LoadCtx;
@@ -240,8 +241,21 @@ ailoadstep(int tid)
 			return;
 		}
 	}
-	for(i = 0; i < loadctx.njobs && !loadctx.err; i++)
-		copyshard(&loadctx.jobs[i], tid, fd);
+	for(i = 0; i < loadctx.njobs && !loadctx.err; i++){
+		ShardJob *j = &loadctx.jobs[i];
+		if(j->mode == SHARD_NONE){
+			if(j->direct){
+				vlong b0 = (j->nbytes * tid) / loadctx.nshards;
+				vlong b1 = (j->nbytes * (tid + 1)) / loadctx.nshards;
+				if(b1 > b0)
+					loadpread(fd, (uchar*)j->dst->data + b0, b1 - b0, j->foff + b0);
+			} else if((i % loadctx.nshards) == tid){
+				memmove(j->dst->data, j->src, (ulong)j->nbytes);
+			}
+			continue;
+		}
+		copyshard(j, tid, fd);
+	}
 	if(fd >= 0)
 		close(fd);
 }
@@ -359,31 +373,42 @@ streamreadgpu(Tensor *out, vlong nbytes)
 static int
 streamreadunsharded(Tensor *out, vlong nbytes)
 {
-	uchar *dst = sbrk64(nbytes);
-	vlong avail, take;
+	uchar *dst;
+	ShardJob *j;
 
-	if(dst == (uchar*)-1){
-		loadseterr("sbrk64 failed allocating %lld bytes for tensor", nbytes);
-		return -1;
-	}
-	out->data = dst;
-	tensorsetd(out);
-	avail = loadctx.rlen - loadctx.rpos;
-	take = (avail < nbytes) ? avail : nbytes;
-	if(take > 0){
-		memmove(dst, loadctx.rbuf + loadctx.rpos, (ulong)take);
-		loadctx.rpos += take;
-		loadctx.foff += take;
-	}
-	if(take < nbytes){
+	if(nbytes > STAGESZ){
+		dst = sbrk64(nbytes);
+		if(dst == (uchar*)-1){
+			loadseterr("sbrk64 failed allocating %lld bytes for tensor", nbytes);
+			return -1;
+		}
+		out->data = dst;
+		tensorsetd(out);
 		if(flushjobs() < 0)
 			return -1;
+		j = &loadctx.jobs[loadctx.njobs++];
+		j->dst = out; j->mode = SHARD_NONE; j->direct = 1; j->src = nil;
+		j->foff = loadctx.foff; j->nbytes = nbytes;
+		if(flushjobs() < 0)
+			return -1;
+		loadctx.foff += nbytes;
 		loadctx.rpos = 0;
 		loadctx.rlen = 0;
-		if(loadpread(loadctx.fd, dst + take, nbytes - take, loadctx.foff) < 0)
-			return -1;
-		loadctx.foff += nbytes - take;
+		return 0;
 	}
+	if(loadctx.njobs + 1 > MAXJOBS && flushjobs() < 0)
+		return -1;
+	if(streamensure(nbytes) < 0)
+		return -1;
+	dst = slaballoc(loadctx.njobs % loadctx.nshards, nbytes);
+	out->data = dst;
+	tensorsetd(out);
+	j = &loadctx.jobs[loadctx.njobs++];
+	j->dst = out; j->mode = SHARD_NONE; j->direct = 0;
+	j->src = loadctx.rbuf + loadctx.rpos;
+	j->foff = loadctx.foff; j->nbytes = nbytes;
+	loadctx.rpos += nbytes;
+	loadctx.foff += nbytes;
 	return 0;
 }
 
@@ -433,51 +458,6 @@ streamreadsharded(Tensor *out, int mode, vlong nbytes)
 	pushshardjobs(out, mode, splitcls, 0, loadctx.rbuf + loadctx.rpos, loadctx.foff);
 	loadctx.rpos += nbytes;
 	loadctx.foff += nbytes;
-	return 0;
-}
-
-static int
-streamskiptensor(void)
-{
-	uchar *hdr;
-	int kind, rows, cols;
-	vlong nbytes;
-
-	if(streamalign64() < 0 || streamensure(64) < 0)
-		return -1;
-	hdr = loadctx.rbuf + loadctx.rpos;
-	kind = GBIT32(hdr);
-	rows = GBIT32(hdr + 4);
-	cols = GBIT32(hdr + 8);
-	loadctx.rpos += 64;
-	loadctx.foff += 64;
-
-	nbytes = tensorbytes(kind, rows, cols);
-	if(loadctx.foff + nbytes > loadctx.fsz){
-		loadseterr("skipped tensor (%d x %d, kind %d) exceeds file size at %lld", rows, cols, kind, loadctx.foff);
-		return -1;
-	}
-	if(loadctx.rlen - loadctx.rpos >= nbytes){
-		loadctx.rpos += nbytes;
-		loadctx.foff += nbytes;
-		return 0;
-	}
-	if(flushjobs() < 0)
-		return -1;
-	loadctx.rpos = 0;
-	loadctx.rlen = 0;
-	loadctx.foff += nbytes;
-	return 0;
-}
-
-static int
-skiptensors(int n)
-{
-	int i;
-
-	for(i = 0; i < n; i++)
-		if(streamskiptensor() < 0)
-			return -1;
 	return 0;
 }
 
@@ -570,7 +550,15 @@ layerread(AI *ai, int layer, int ismtp, int type, int is_moe, int hasbias, int h
 {
 	lw->type = type;
 	if(!ismtp && ai->arch == AQWEN4 && ai->layerple[layer]){
-		if(skiptensors(6) < 0)
+		TensorSpec ple[] = {
+			{ &lw->plekey,       SHARD_HCUP | SHARD_GPU },
+			{ &lw->pleval,       SHARD_R | SHARD_GPU },
+			{ &lw->pleconvw,     SHARD_NONE },
+			{ &lw->plenormconv,  SHARD_NONE },
+			{ &lw->plenormkey,   SHARD_NONE },
+			{ &lw->plenormquery, SHARD_NONE },
+		};
+		if(readspecs(ple, nelem(ple)) < 0)
 			return -1;
 	}
 	if(ai->arch == AQWEN4){
@@ -610,7 +598,12 @@ layerread(AI *ai, int layer, int ismtp, int type, int is_moe, int hasbias, int h
 		if(hasqknorm && readspecs(qkn, nelem(qkn)) < 0)
 			return -1;
 		if(ai->arch == AQWEN4 && ai->idxnheads > 0){
-			if(skiptensors(3) < 0)
+			TensorSpec idx[] = {
+				{ &lw->idxqk,    SHARD_NONE | SHARD_GPU },
+				{ &lw->idxqnorm, SHARD_NONE },
+				{ &lw->idxknorm, SHARD_NONE },
+			};
+			if(readspecs(idx, nelem(idx)) < 0)
 				return -1;
 		}
 		if(hasbias && readspecs(bias, nelem(bias)) < 0)
@@ -637,10 +630,15 @@ layerread(AI *ai, int layer, int ismtp, int type, int is_moe, int hasbias, int h
 			return -1;
 		}
 		for(e = 0; e < (int)ai->nexperts; e++){
+#ifdef PLAN9PORT
+			int smode = SHARD_NONE, smode2 = SHARD_NONE;
+#else
+			int smode = SHARD_MOEFFN, smode2 = SHARD_R;
+#endif
 			TensorSpec exp[] = {
-				{ &lw->ew1[e], SHARD_MOEFFN },
-				{ &lw->ew3[e], SHARD_MOEFFN },
-				{ &lw->ew2[e], SHARD_R },
+				{ &lw->ew1[e], smode },
+				{ &lw->ew3[e], smode },
+				{ &lw->ew2[e], smode2 },
 			};
 			if(readspecs(exp, nelem(exp)) < 0)
 				return -1;
@@ -707,6 +705,30 @@ fixuphc(HyperConn *hc)
 }
 
 static void
+transposeconvw(Tensor *t)
+{
+	int cr, cc, rows, cols;
+	float *src, *tmp;
+
+	ensuref32(t);
+	if(t->data == nil || t->cols <= 1)
+		return;
+	rows = t->rows;
+	cols = t->cols;
+	src = (float*)t->data;
+	tmp = malloc((vlong)rows * cols * sizeof(float));
+	if(tmp == nil)
+		sysfatal("oom transposing conv1d_w");
+	for(cr = 0; cr < rows; cr++)
+		for(cc = 0; cc < cols; cc++)
+			tmp[(vlong)cc * rows + cr] = src[(vlong)cr * cols + cc];
+	memmove(src, tmp, (vlong)rows * cols * sizeof(float));
+	free(tmp);
+	t->rows = cols;
+	t->cols = rows;
+}
+
+static void
 fixupqwen35(AI *ai)
 {
 	int l;
@@ -722,30 +744,21 @@ fixupqwen35(AI *ai)
 		if(ai->arch == AQWEN4){
 			fixuphc(&lw->attnhc);
 			fixuphc(&lw->mlphc);
+			if(ai->layerple[l]){
+				transposeconvw(&lw->pleconvw);
+				addone(&lw->plenormconv);
+				addone(&lw->plenormkey);
+				addone(&lw->plenormquery);
+			}
 		} else {
 			addone(&lw->rmsattweight);
 			addone(&lw->rmsffnweight);
 		}
 		addone(&lw->q_norm);
 		addone(&lw->k_norm);
-		ensuref32(&lw->conv1d_w);
-		if(lw->conv1d_w.data != nil && lw->conv1d_w.cols > 1){
-			int cr, cc, rows, cols;
-			float *src, *tmp;
-			rows = lw->conv1d_w.rows;
-			cols = lw->conv1d_w.cols;
-			src = (float*)lw->conv1d_w.data;
-			tmp = malloc((vlong)rows * cols * sizeof(float));
-			if(tmp == nil)
-				sysfatal("oom transposing conv1d_w");
-			for(cr = 0; cr < rows; cr++)
-				for(cc = 0; cc < cols; cc++)
-					tmp[(vlong)cc * rows + cr] = src[(vlong)cr * cols + cc];
-			memmove(src, tmp, (vlong)rows * cols * sizeof(float));
-			free(tmp);
-			lw->conv1d_w.rows = cols;
-			lw->conv1d_w.cols = rows;
-		}
+		addone(&lw->idxqnorm);
+		addone(&lw->idxknorm);
+		transposeconvw(&lw->conv1d_w);
 		ensuref32(&lw->dt_bias);
 		ensuref32(&lw->A_log);
 		ensuref32(&lw->lin_norm);
@@ -753,13 +766,23 @@ fixupqwen35(AI *ai)
 	if(ai->mtp_nlayers > 0){
 		addone(&ai->mtp_pre_fc_norm_embed);
 		addone(&ai->mtp_pre_fc_norm_hidden);
-		addone(&ai->mtp_norm);
+		if(ai->arch == AQWEN4)
+			fixuphc(&ai->mtphcmix);
+		else
+			addone(&ai->mtp_norm);
 		for(l = 0; l < (int)ai->mtp_nlayers; l++){
 			LayerWeights *lw = &ai->mtp_layers[l];
-			addone(&lw->rmsattweight);
-			addone(&lw->rmsffnweight);
+			if(ai->arch == AQWEN4){
+				fixuphc(&lw->attnhc);
+				fixuphc(&lw->mlphc);
+			} else {
+				addone(&lw->rmsattweight);
+				addone(&lw->rmsffnweight);
+			}
 			addone(&lw->q_norm);
 			addone(&lw->k_norm);
+			addone(&lw->idxqnorm);
+			addone(&lw->idxknorm);
 		}
 	}
 }
@@ -869,8 +892,11 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 		ai->plenshards   = r32(&ptr);
 		ai->pletotalrows = r32(&ptr);
 		ai->plerowdim    = r32(&ptr);
-		for(l = 0; l < 128; l++)
+		for(l = 0; l < 128; l++){
 			ai->layerple[l] = *(ptr++);
+			if(ai->layerple[l] && l < (int)ai->nlayers && ai->plelayer < 0)
+				ai->plelayer = l;
+		}
 		for(l = 0; l < nelem(ai->plemult); l++)
 			ai->plemult[l] = r64(&ptr);
 		for(l = 0; l < nelem(ai->pleoffsets); l++)
@@ -1058,19 +1084,28 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 		return -1;
 	ai->wcls = ai->wclslo;
 
-	/* AQWEN4 MTP tensors sit at EOF; defer MTP to keep bring-up memory ~1.34 GiB lower. */
-	if(ai->arch == AQWEN4)
-		ai->mtp_nlayers = 0;
-
 	if(ai->mtp_nlayers > 0){
-		TensorSpec mtphdr[] = {
-			{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
-			{ &ai->mtp_pre_fc_norm_hidden, SHARD_NONE },
-			{ &ai->mtp_fc,                 SHARD_R | SHARD_GPU },
-			{ &ai->mtp_norm,               SHARD_NONE },
-		};
-		if(readspecs(mtphdr, nelem(mtphdr)) < 0)
-			return -1;
+		if(ai->arch == AQWEN4){
+			TensorSpec mtphdr[] = {
+				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
+				{ &ai->mtp_pre_fc_norm_hidden, SHARD_NONE },
+				{ &ai->mtpfcembed,             SHARD_R | SHARD_GPU },
+				{ &ai->mtpfchidden,            SHARD_R | SHARD_GPU },
+			};
+			if(readspecs(mtphdr, nelem(mtphdr)) < 0)
+				return -1;
+			if(hcread(&ai->mtphcmix, 0) < 0)
+				return -1;
+		} else {
+			TensorSpec mtphdr[] = {
+				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
+				{ &ai->mtp_pre_fc_norm_hidden, SHARD_NONE },
+				{ &ai->mtp_fc,                 SHARD_R | SHARD_GPU },
+				{ &ai->mtp_norm,               SHARD_NONE },
+			};
+			if(readspecs(mtphdr, nelem(mtphdr)) < 0)
+				return -1;
+		}
 		if(loadlayers(ai, &ai->mtp_layers, (int)ai->mtp_nlayers, 1, hasbias, hasqknorm) < 0)
 			return -1;
 	}
@@ -1098,6 +1133,8 @@ aiload(AI *ai, char *aifile)
 	}
 
 	memset(ai, 0, sizeof(AI));
+	ai->plefd = -1;
+	ai->plelayer = -1;
 	memset(&loadctx, 0, sizeof(loadctx));
 	loadctx.path = aifile;
 	loadctx.fd = fd;
@@ -1132,9 +1169,128 @@ aiload(AI *ai, char *aifile)
 	return 0;
 }
 
+int
+aipleopen(AI *ai, char *plepath, char *aifile)
+{
+	uchar hdr[PLEHDRBYTES], *ptr;
+	char auto_buf[512], *path, *ext;
+	u32int kind, totalrows, rowdim, rowbytes, ngram, heads, embeddim, wantrb, ntot, i;
+	vlong fsz, need;
+	int fd, explicit = (plepath != nil);
+
+	if(ai->arch != AQWEN4 || ai->plelayer < 0)
+		return 0;
+	if(plepath != nil && strcmp(plepath, "none") == 0)
+		return 0;
+	if(plepath != nil){
+		path = plepath;
+	} else {
+		snprint(auto_buf, sizeof(auto_buf), "%s", aifile);
+		ext = strrchr(auto_buf, '.');
+		if(ext != nil && strcmp(ext, ".ai") == 0)
+			snprint(ext, sizeof(auto_buf) - (ext - auto_buf), ".ple");
+		else
+			snprint(auto_buf, sizeof(auto_buf), "%s.ple", aifile);
+		path = auto_buf;
+	}
+
+	fd = open(path, OREAD);
+	if(fd < 0){
+		if(!explicit){
+			fprint(2, "ple: sidecar %s not found; running without PLE\n", path);
+			return 0;
+		}
+		werrstr("unable to open PLE file %s: %r", path);
+		return -1;
+	}
+	fsz = seek(fd, 0, 2);
+	if(fsz < PLEHDRBYTES || preadfull(fd, hdr, PLEHDRBYTES, 0) < 0){
+		close(fd);
+		werrstr("invalid PLE file %s (size=%lld)", path, fsz);
+		return -1;
+	}
+	if(memcmp(hdr, "AIPLE001", 8) != 0){
+		close(fd);
+		werrstr("invalid PLE magic in %s", path);
+		return -1;
+	}
+	ptr = hdr + 8;
+	kind      = r32(&ptr);
+	totalrows = r32(&ptr);
+	rowdim    = r32(&ptr);
+	rowbytes  = r32(&ptr);
+	ngram     = r32(&ptr);
+	heads     = r32(&ptr);
+	embeddim  = r32(&ptr);
+	r32(&ptr);
+
+	if(kind == PLE_BF16)
+		wantrb = rowdim * 2;
+	else if(kind == PLE_Q8K32 && (rowdim % 32) == 0)
+		wantrb = (rowdim / 32) * 34;
+	else if(kind == PLE_Q4K32 && (rowdim % 32) == 0)
+		wantrb = (rowdim / 32) * 18;
+	else {
+		close(fd);
+		werrstr("unsupported PLE kind %ud (rowdim=%ud) in %s", kind, rowdim, path);
+		return -1;
+	}
+	if(totalrows != ai->pletotalrows || rowdim != ai->plerowdim || rowbytes != wantrb ||
+	   ngram != ai->plengram || heads != ai->pleheads || embeddim != ai->pleembeddim){
+		close(fd);
+		werrstr("PLE header mismatch in %s (got rows=%ud dim=%ud rb=%ud ngram=%ud heads=%ud emb=%ud)",
+			path, totalrows, rowdim, rowbytes, ngram, heads, embeddim);
+		return -1;
+	}
+	ntot = (ngram - 1) * heads;
+	for(i = 0; i < nelem(ai->plemult); i++){
+		u64int v = r64(&ptr);
+		if(i < ngram && v != ai->plemult[i]){
+			close(fd);
+			werrstr("PLE multiplier mismatch at %ud in %s", i, path);
+			return -1;
+		}
+	}
+	for(i = 0; i < nelem(ai->pleoffsets); i++){
+		u64int v = r64(&ptr);
+		if(i < ntot && v != ai->pleoffsets[i]){
+			close(fd);
+			werrstr("PLE offset mismatch at %ud in %s", i, path);
+			return -1;
+		}
+	}
+	for(i = 0; i < nelem(ai->plevocabs); i++){
+		u64int v = r64(&ptr);
+		if(i < ntot && v != ai->plevocabs[i]){
+			close(fd);
+			werrstr("PLE vocab mismatch at %ud in %s", i, path);
+			return -1;
+		}
+	}
+	need = (vlong)PLEHDRBYTES + (vlong)totalrows * rowbytes;
+	if(fsz < need){
+		close(fd);
+		werrstr("PLE file %s truncated (%lld < %lld bytes)", path, fsz, need);
+		return -1;
+	}
+
+	ai->plefd = fd;
+	ai->plekind = (int)kind;
+	ai->plerowbytes = rowbytes;
+	fprint(2, "ple: loaded %s (%s, %ud rows x %ud, %.2f GiB)\n",
+		path,
+		kind == PLE_Q4K32 ? "q4_k32" : kind == PLE_Q8K32 ? "q8_k32" : "bf16",
+		totalrows, rowdim, (double)need / (1024.0 * 1024.0 * 1024.0));
+	return 0;
+}
+
 void
 aifree(AI *ai)
 {
+	if(ai->plefd >= 0){
+		close(ai->plefd);
+		ai->plefd = -1;
+	}
 	if(ai->ropecos != nil)
 		free(ai->ropecos);
 	if(ai->ropesin != nil)

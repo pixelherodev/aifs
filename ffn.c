@@ -16,6 +16,9 @@ struct MoeCtx {
 	int cnt;
 	int actkind;
 	int actstride;
+	int w2ak;
+	int w2str;
+	int w2fused;
 	uchar *actbuf;
 	float *dst;
 	int doshared;
@@ -241,9 +244,11 @@ moerouter(MoeCtx *c, int prepinput, uchar *localq8, V3ActLut *locallut)
 
 static void
 moew13expert(MoeCtx *c, Tensor *w1s, Tensor *w3s, int br0, int br1,
-	int nitems, u16int *toks, uchar *slots, float *hbdst, vlong hbstride)
+	int nitems, u16int *toks, uchar *slots, float *hbdst, vlong hbstride,
+	uchar *q8dst, int q8str)
 {
 	float hb2loc[GEMM_CHUNK * 2 * 128];
+	float hbloc[128];
 	float *xs[MOE_CHUNK], *outs[MOE_CHUNK], *uouts[MOE_CHUNK];
 	void *acts[MOE_CHUNK];
 	int r0, r1, nrows, off, sub, j, t, slotidx;
@@ -278,9 +283,11 @@ moew13expert(MoeCtx *c, Tensor *w1s, Tensor *w3s, int br0, int br1,
 				t = (toks != nil) ? (int)toks[off + j] : (off + j);
 				slotidx = (slots != nil) ? (t * c->nused + (int)slots[off + j]) : (c->boff + t);
 				hb2sub = tensorvec(outs[j], F32, 2 * nrows);
-				hbsub = tensorvec(hbdst + ((vlong)slotidx * hbstride) + r0, F32, nrows);
+				hbsub = tensorvec((q8dst != nil) ? hbloc : (hbdst + ((vlong)slotidx * hbstride) + r0), F32, nrows);
 				cycles(&c0);
 				swiglu(&hbsub, &hb2sub);
+				if(q8dst != nil)
+					quantizev3act(q8dst + (vlong)slotidx * q8str + (vlong)(r0 >> 7) * (vlong)sizeof(V3XAct), hbloc, nrows);
 				cycleadd(&pool.metrics[c->tid].cyclesact, c0);
 			}
 		}
@@ -314,13 +321,36 @@ moew13(MoeCtx *c)
 	AIRunState *st = c->st;
 	int u, expert;
 
+	c->w2fused = (c->cnt > 1 && st->moe_nu >= 2 * c->nactive &&
+		c->lw->ew1[0].shards == nil && c->w2ak == ACT_V3Q8 && (c->moedim & 127) == 0);
 	if(c->doshared && c->lw->sharedw1.data != nil && c->b->sharedr1 > c->b->sharedr0){
 		Tensor sw1s = tensorshard(&c->lw->sharedw1, c->tid, c->b->sharedr0, c->b->sharedr1);
 		Tensor sw3s = tensorshard(&c->lw->sharedw3, c->tid, c->b->sharedr0, c->b->sharedr1);
 		moew13expert(c, &sw1s, &sw3s, c->b->sharedr0, c->b->sharedr1,
-			c->cnt, nil, nil, (float*)st->hb.data, st->hb.cols);
+			c->cnt, nil, nil, (float*)st->hb.data, st->hb.cols, nil, 0);
 	}
-	if(c->b->moeffnr1 > c->b->moeffnr0){
+	if(st->moe_nu > 0 && c->lw->ew1[0].shards == nil){
+		int step = (st->moe_nu >= 2 * c->nactive) ? 128 : 32;
+		int nrt = ((int)c->moedim + step - 1) / step;
+		int tot = st->moe_nu * nrt;
+		int idx, rt, r0, r1;
+		uchar *q8dst = c->w2fused ? st->w2q8 : nil;
+		for(idx = c->tid; idx < tot; idx += c->nactive){
+			Tensor ew1s, ew3s;
+			u = idx / nrt;
+			rt = idx % nrt;
+			r0 = rt * step;
+			r1 = r0 + step;
+			if(r1 > (int)c->moedim)
+				r1 = (int)c->moedim;
+			expert = st->moe_uexp[u];
+			ew1s = tensorslicerows(&c->lw->ew1[expert], r0, r1);
+			ew3s = tensorslicerows(&c->lw->ew3[expert], r0, r1);
+			moew13expert(c, &ew1s, &ew3s, r0, r1,
+				st->moe_ucnt[u], st->moe_utok + u * MOE_CHUNK, st->moe_uslot + u * MOE_CHUNK,
+				(float*)st->moe_hb.data, c->moedim, q8dst, c->w2str);
+		}
+	} else if(c->b->moeffnr1 > c->b->moeffnr0){
 		for(u = 0; u < st->moe_nu; u++){
 			Tensor ew1s, ew3s;
 			expert = st->moe_uexp[u];
@@ -328,7 +358,7 @@ moew13(MoeCtx *c)
 			ew3s = tensorshard(&c->lw->ew3[expert], c->tid, c->b->moeffnr0, c->b->moeffnr1);
 			moew13expert(c, &ew1s, &ew3s, c->b->moeffnr0, c->b->moeffnr1,
 				st->moe_ucnt[u], st->moe_utok + u * MOE_CHUNK, st->moe_uslot + u * MOE_CHUNK,
-				(float*)st->moe_hb.data, c->moedim);
+				(float*)st->moe_hb.data, c->moedim, nil, 0);
 		}
 	}
 	moesharedgate(c);
@@ -356,16 +386,21 @@ moew2prep(MoeCtx *c, int w2ak, int w2str, int sw2ak, int sw2str,
 			actprep(sw2ak, sw2buf, (float*)st->hb.data + ((vlong)c->boff * st->hb.cols), (int)c->lw->shared_w2.cols);
 		}
 	} else {
+		int needprep = 0;
 		if(w2ak != ACT_NONE){
 			w2buf = (w2ak == ACT_V3LUT) ? st->w2lut : st->w2q8;
-			actprepbatch(w2ak, w2buf, w2str, (float*)st->moe_hb.data, c->moedim, (int)c->moedim, totslots, c->tid, c->nactive);
+			if(!c->w2fused){
+				actprepbatch(w2ak, w2buf, w2str, (float*)st->moe_hb.data, c->moedim, (int)c->moedim, totslots, c->tid, c->nactive);
+				needprep = 1;
+			}
 		}
 		if(sw2ak != ACT_NONE){
 			sw2buf = (sw2ak == ACT_V3LUT) ? st->xblut : st->xbq8;
 			actprepbatch(sw2ak, sw2buf, sw2str, (float*)st->hb.data + ((vlong)c->boff * st->hb.cols),
 				st->hb.cols, (int)c->lw->shared_w2.cols, c->cnt, c->tid, c->nactive);
+			needprep = 1;
 		}
-		if(w2ak != ACT_NONE || sw2ak != ACT_NONE)
+		if(needprep)
 			barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncswiglu);
 	}
 	*w2bufout = w2buf;
@@ -455,6 +490,7 @@ moectxinit(MoeCtx *c, AISession *s, LayerWeights *lw, float *dst, int doshared,
 	c->moedim = ai->moe_dff;
 	c->nused = (int)ai->nexperts_used;
 	c->actkind = actprepkind(lw->ew1[0].kind, c->dim, &c->actstride);
+	c->w2ak = (lw->ew2 != nil) ? actprepkind(lw->ew2[0].kind, c->moedim, &c->w2str) : ACT_NONE;
 	c->dst = dst;
 	c->doshared = doshared;
 	c->tid = tid;

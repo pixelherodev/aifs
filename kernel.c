@@ -506,39 +506,59 @@ cgdnchunk(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, 
 	cgdnrecur(S, q, k, v + j0, y + j0, dk, 32, decay, beta);
 }
 
+const float kv4lut[16] = {
+	 0.12839504f,  0.38804829f,  0.65675914f,  0.94234043f,
+	 1.25623119f,  1.61804640f,  2.06901717f,  2.73258948f,
+	-0.12839504f, -0.38804829f, -0.65675914f, -0.94234043f,
+	-1.25623119f, -1.61804640f, -2.06901717f, -2.73258948f,
+};
+
 void
-cattndotbf16gqa(float *scores, float **qs, u16int *kbase, int nq, int npos, int dhead, float scale)
+cattndotkv8gqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale)
 {
+	vlong stride = KVKROWBYTES(dhead);
 	int p, q, d;
-	u16int *kp;
-	float *qp, sum;
+	uchar *kp;
+	schar *kd;
+	float *qp, kscale, ks, sum;
 
 	for(p = 0; p < npos; p++){
-		kp = kbase + (vlong)p * dhead;
+		kp = kbase + (vlong)p * stride;
+		memmove(&kscale, kp, 4);
+		kd = (schar*)(kp + 4);
+		ks = kscale * scale;
 		for(q = 0; q < nq; q++){
 			qp = qs[q];
 			sum = 0.0f;
 			for(d = 0; d < dhead; d++)
-				sum += qp[d] * bf16tof32(kp[d]);
-			scores[(vlong)q * npos + p] = sum * scale;
+				sum += qp[d] * (float)kd[d];
+			scores[(vlong)q * npos + p] = sum * ks;
 		}
 	}
 }
 
 void
-cattnaccbf16gqa(float **outs, u16int *vbase, float *probs, int nq, int npos, int dhead)
+cattnacckv4gqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead)
 {
-	int p, q, d;
-	u16int *vp;
-	float *op, w;
+	vlong stride = KVVROWBYTES(dhead);
+	int p, q, b, j, nblk = dhead >> 5;
+	uchar *vp, *vd, by;
+	float *op, vscale, w;
 
 	for(p = 0; p < npos; p++){
-		vp = vbase + (vlong)p * dhead;
+		vp = vbase + (vlong)p * stride;
+		memmove(&vscale, vp, 4);
+		vd = vp + 4;
 		for(q = 0; q < nq; q++){
-			w = probs[(vlong)q * npos + p];
+			w = probs[(vlong)q * npos + p] * vscale;
 			op = outs[q];
-			for(d = 0; d < dhead; d++)
-				op[d] += w * bf16tof32(vp[d]);
+			for(b = 0; b < nblk; b++){
+				for(j = 0; j < 16; j++){
+					by = vd[b * 16 + j];
+					op[b * 32 + j] += w * kv4lut[by & 15];
+					op[b * 32 + j + 16] += w * kv4lut[by >> 4];
+				}
+			}
 		}
 	}
 }

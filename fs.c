@@ -129,6 +129,7 @@ static AISessionConfig config;
 static int maxctx;
 static int mtpk = -1;
 static int usegpu = 0;
+static char *plepath;
 static char *srvname = "ai";
 static char *mtpt = "/mnt/ai";
 static char *listenaddr;
@@ -139,7 +140,7 @@ int mainstacksize = 1024 * 1024;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-s sysprompt] -m model\n");
+	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-E plefile|none] [-s sysprompt] -m model\n");
 	threadexitsall("usage");
 }
 
@@ -199,6 +200,9 @@ argparse(int argc, char **argv)
 		break;
 	case 'G':
 		usegpu = 1;
+		break;
+	case 'E':
+		plepath = EARGF(usage());
 		break;
 	case 'm':
 		config.model = EARGF(usage());
@@ -1346,6 +1350,8 @@ threadmain(int argc, char **argv)
 
 	if(aiload(&srvstate.model, config.model) < 0)
 		sysfatal("failed to load model %s: %r", config.model);
+	if(aipleopen(&srvstate.model, plepath, config.model) < 0)
+		sysfatal("failed to open PLE table: %r");
 	if(maxctx > 0 && maxctx < srvstate.model.maxseq)
 		srvstate.model.maxseq = maxctx;
 	tload = nsec();

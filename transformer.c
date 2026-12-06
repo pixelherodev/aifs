@@ -230,7 +230,7 @@ normstep(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive, 
 
 	w0 = wallstart(tid);
 
-	if(nactive <= 1 || ntokens > 1 || dim <= 8192){
+	if(nactive <= 1 || ntokens > 1 || dim != (int)pool.session->ai->dmodel || dim <= 8192){
 		float invdim = 1.0f / (float)dim;
 		float eps = pool.session->ai->rmsnormε;
 		for(t = tid; t < ntokens; t += nactive){
@@ -251,13 +251,19 @@ normstep(Tensor *out, Tensor *in, Tensor *w, int ntokens, int tid, int nactive, 
 }
 
 void
-fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff,
+fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int fidx,
 	int tid, int nactive, int *localsense)
 {
 	normstep(&s->state.xb, &s->state.x, &lw->rmsattweight, pool.ntokens, tid, nactive, localsense);
-	attnstep(s, lw, kcache, vcache, loff, tid, nactive, localsense);
+	attnstep(s, lw, kcache, vcache, loff, fidx, 0, tid, nactive, localsense);
 	normstep(&s->state.xb, &s->state.x, &lw->rmsffnweight, pool.ntokens, tid, nactive, localsense);
 	ffnstep(s, lw, tid, nactive, localsense);
+}
+
+vlong
+mtphdim(AI *ai)
+{
+	return (ai->arch == AQWEN4) ? (vlong)ai->hccount * ai->dmodel : (vlong)ai->dmodel;
 }
 
 static void
@@ -276,7 +282,7 @@ grinit(AISession *s, int ntokens, int tid, int nactive, int *localsense)
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 }
 
-static void
+void
 grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nactive, int *localsense)
 {
 	AI *ai = s->ai;
@@ -362,7 +368,7 @@ grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nact
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 }
 
-static void
+void
 grwrite(AISession *s, int ntokens, int tid, int nactive, int *localsense)
 {
 	AI *ai = s->ai;
@@ -385,19 +391,212 @@ grwrite(AISession *s, int ntokens, int tid, int nactive, int *localsense)
 }
 
 static void
+pledequantrow(float *dst, uchar *src, int kind, u32int rowdim)
+{
+	u32int g, j, ng = rowdim / 32;
+
+	if(kind == PLE_BF16){
+		for(j = 0; j < rowdim; j++){
+			ushort h = (ushort)src[j * 2] | ((ushort)src[j * 2 + 1] << 8);
+			dst[j] = bf16tof32(h);
+		}
+		return;
+	}
+	for(g = 0; g < ng; g++){
+		float *out = dst + g * 32;
+		if(kind == PLE_Q8K32){
+			uchar *sp = src + g * 34;
+			ushort sbf = (ushort)sp[0] | ((ushort)sp[1] << 8);
+			float scale = bf16tof32(sbf);
+			schar *qp = (schar*)(sp + 2);
+			for(j = 0; j < 32; j++)
+				out[j] = (float)qp[j] * scale;
+		} else {
+			uchar *sp = src + g * 18;
+			ushort sbf = (ushort)sp[0] | ((ushort)sp[1] << 8);
+			float scale = bf16tof32(sbf);
+			for(j = 0; j < 16; j++){
+				uchar b = sp[2 + j];
+				out[j]      = (float)((int)(b & 0xf) - 8) * scale;
+				out[j + 16] = (float)((int)(b >> 4)  - 8) * scale;
+			}
+		}
+	}
+}
+
+void
+plelookup(AISession *s, u32int *tokens, int ntokens, int verify, int tid, int nactive, int *localsense)
+{
+	AI *ai = s->ai;
+	int ctxlen = (int)ai->plengram - 1;
+	int t, p, ng, h, head;
+	uchar raw[512];
+
+	assert(ai->plefd >= 0 && ai->plerowbytes <= sizeof(raw));
+	for(t = tid; t < ntokens; t += nactive){
+		u64int sh[8], mixed;
+		int saweos = 0;
+		float *out = (float*)s->state.pleemb.data + (vlong)t * ai->pleembeddim;
+
+		sh[0] = (u64int)tokens[t];
+		for(p = 1; p < (int)ai->plengram; p++){
+			u32int prev = (t >= p) ? tokens[t - p] : s->pletokhist[ctxlen - (p - t)];
+			if(prev == ai->eos)
+				saweos = 1;
+			sh[p] = saweos ? (u64int)ai->eos : (u64int)prev;
+		}
+		mixed = sh[0] * ai->plemult[0];
+		head = 0;
+		for(ng = 2; ng <= (int)ai->plengram; ng++){
+			mixed ^= sh[ng - 1] * ai->plemult[ng - 1];
+			for(h = 0; h < (int)ai->pleheads; h++, head++){
+				u64int row = (mixed % ai->plevocabs[head]) + ai->pleoffsets[head];
+				vlong off = (vlong)PLEHDRBYTES + (vlong)row * ai->plerowbytes;
+				if(preadfull(ai->plefd, raw, ai->plerowbytes, off) < 0)
+					sysfatal("plelookup: pread row %llud failed: %r", row);
+				pledequantrow(out + (vlong)head * ai->plerowdim, raw, ai->plekind, ai->plerowdim);
+			}
+		}
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+	if(tid == 0){
+		u32int curhist[8];
+		int k;
+		memmove(curhist, s->pletokhist, sizeof(curhist));
+		for(t = 0; t < ntokens; t++){
+			for(k = 0; k < ctxlen - 1; k++)
+				curhist[k] = curhist[k + 1];
+			if(ctxlen > 0)
+				curhist[ctxlen - 1] = tokens[t];
+			if(verify && t < ntokens - 1)
+				memmove(s->plehistbak[t], curhist, sizeof(curhist));
+		}
+		memmove(s->pletokhist, curhist, sizeof(curhist));
+	}
+}
+
+void
+plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense)
+{
+	AI *ai = s->ai;
+	AIRunState *st = &s->state;
+	ThreadBounds *b = &pool.bounds[tid];
+	vlong dim = ai->dmodel, hcdim = (vlong)ai->hccount * dim, edim = ai->pleembeddim;
+	int ntokens = pool.ntokens, tot = ntokens * (int)ai->hccount;
+	int K = (int)ai->pleconvk, D = (int)ai->plengram, statelen = (K - 1) * D;
+	int u, t, c, k, actkind, actkindv;
+	vlong i, ch;
+	uchar localq8[sizeof(V3XAct) * 128 + 64], localq8v[sizeof(V3XAct) * 128 + 64];
+	void *acts[MOE_CHUNK], *actsv[MOE_CHUNK];
+	Tensor wslice;
+
+	plelookup(s, pool.tokens, ntokens, pool.verify_mode, tid, nactive, localsense);
+
+	actkind = prepact(lw->plekey.kind, (float*)st->pleemb.data, edim, localq8, st->xbq8, acts,
+		tid, nactive, localsense, &pool.metrics[tid].syncnorm);
+	if(b->hcup1 > b->hcup0){
+		wslice = tensorshard(&lw->plekey, tid, b->hcup0, b->hcup1);
+		matmuldispatch(&wslice, &st->hcgate, b->hcup0, hcdim, &st->pleemb, edim, actkind, acts);
+	}
+	if(lw->pleval.kind == lw->plekey.kind){
+		actkindv = actkind;
+		memmove(actsv, acts, (ulong)ntokens * sizeof(void*));
+	} else {
+		actkindv = prepact(lw->pleval.kind, (float*)st->pleemb.data, edim, localq8v, st->xbq8, actsv,
+			tid, nactive, localsense, &pool.metrics[tid].syncnorm);
+	}
+	if(b->r1 > b->r0){
+		wslice = tensorshard(&lw->pleval, tid, b->r0, b->r1);
+		matmuldispatch(&wslice, &st->xb, b->r0, dim, &st->pleemb, edim, actkindv, actsv);
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+
+	for(u = tid; u < tot; u += nactive){
+		float *kp, *qp, *vp, *gvp, *nkw, *nqw, *ncw;
+		double ssk = 0.0, ssq = 0.0, dot = 0.0, ssgv = 0.0;
+		float invk, invq, invgv, g, ag, gs, sig;
+
+		t = u / (int)ai->hccount;
+		c = u % (int)ai->hccount;
+		kp  = (float*)st->hcgate.data + (vlong)t * hcdim + (vlong)c * dim;
+		qp  = (float*)st->hcx.data + (vlong)t * hcdim + (vlong)c * dim;
+		vp  = (float*)st->xb.data + (vlong)t * dim;
+		gvp = (float*)st->hcnormed.data + (vlong)t * hcdim + (vlong)c * dim;
+		nkw = (float*)lw->plenormkey.data + (vlong)c * dim;
+		nqw = (float*)lw->plenormquery.data + (vlong)c * dim;
+		ncw = (float*)lw->plenormconv.data + (vlong)c * dim;
+
+		for(i = 0; i < dim; i++){
+			ssk += (double)kp[i] * (double)kp[i];
+			ssq += (double)qp[i] * (double)qp[i];
+		}
+		invk = 1.0f / (float)sqrt(ssk / (double)dim + (double)ai->rmsnormε);
+		invq = 1.0f / (float)sqrt(ssq / (double)dim + (double)ai->rmsnormε);
+		for(i = 0; i < dim; i++)
+			dot += (double)(kp[i] * invk * nkw[i]) * (double)(qp[i] * invq * nqw[i]);
+
+		g = (float)(dot / sqrt((double)dim));
+		ag = (g < 0.0f) ? -g : g;
+		gs = (g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f)) * (float)sqrt((double)(ag > 1e-6f ? ag : 1e-6f));
+		sig = 1.0f / (1.0f + (float)exp((double)-gs));
+
+		for(i = 0; i < dim; i++){
+			float v = sig * vp[i];
+			gvp[i] = v;
+			ssgv += (double)v * (double)v;
+		}
+		invgv = 1.0f / (float)sqrt(ssgv / (double)dim + (double)ai->rmsnormε);
+		for(i = 0; i < dim; i++)
+			kp[i] = gvp[i] * invgv * ncw[i];
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+
+	if(b->hcup1 > b->hcup0){
+		float *cs = s->pleconv;
+		float *cw = (float*)lw->pleconvw.data;
+		vlong rlen = b->hcup1 - b->hcup0;
+
+		for(t = 0; t < ntokens; t++){
+			float *gn = (float*)st->hcgate.data + (vlong)t * hcdim;
+			float *gv = (float*)st->hcnormed.data + (vlong)t * hcdim;
+			float *hx = (float*)st->hcx.data + (vlong)t * hcdim;
+			for(ch = b->hcup0; ch < b->hcup1; ch++){
+				float raw = gn[ch];
+				float sum = raw * cw[(vlong)(K - 1) * hcdim + ch];
+				for(k = 0; k < K - 1; k++)
+					sum += cs[(vlong)(k * D) * hcdim + ch] * cw[(vlong)k * hcdim + ch];
+				for(k = 0; k < statelen - 1; k++)
+					cs[(vlong)k * hcdim + ch] = cs[(vlong)(k + 1) * hcdim + ch];
+				if(statelen > 0)
+					cs[(vlong)(statelen - 1) * hcdim + ch] = raw;
+				hx[ch] += gv[ch] + sum * fastsigmoidf(sum);
+			}
+			if(pool.verify_mode && t < ntokens - 1 && s->pleconvbak != nil){
+				float *dst = s->pleconvbak + (vlong)t * statelen * hcdim;
+				for(k = 0; k < statelen; k++)
+					memmove(dst + (vlong)k * hcdim + b->hcup0, cs + (vlong)k * hcdim + b->hcup0, (ulong)rlen * sizeof(float));
+			}
+		}
+	}
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+}
+
+static void
 layerstep(AISession *s, int layer, int tid, int nactive, int *localsense)
 {
 	AI *ai = s->ai;
 	LayerWeights *lw = &ai->layers[layer];
-	vlong kvdim = (vlong)ai->nkvheads * ai->dhead, loff;
+	vlong loff;
 
 	if(ai->arch == AQWEN4){
+		if(ai->layerple[layer] && ai->plefd >= 0)
+			plestep(s, lw, tid, nactive, localsense);
 		grread(s, &lw->attnhc, (float*)s->state.hcx.data, pool.ntokens, tid, nactive, localsense);
 		if(ai->layer_types[layer] == LAYER_LINEAR_ATTN){
 			deltanetstep(s, lw, s->state.gdn_idx[layer], tid, nactive, localsense);
 		} else {
-			loff = (vlong)s->state.full_idx[layer] * ai->maxseq * kvdim;
-			attnstep(s, lw, &s->kcache, &s->vcache, loff, tid, nactive, localsense);
+			loff = (vlong)s->state.full_idx[layer] * ai->nkvheads * ai->maxseq;
+			attnstep(s, lw, &s->kcache, &s->vcache, loff, s->state.full_idx[layer], 0, tid, nactive, localsense);
 		}
 		grwrite(s, pool.ntokens, tid, nactive, localsense);
 		grread(s, &lw->mlphc, (float*)s->state.hcx.data, pool.ntokens, tid, nactive, localsense);
@@ -413,8 +612,8 @@ layerstep(AISession *s, int layer, int tid, int nactive, int *localsense)
 		ffnstep(s, lw, tid, nactive, localsense);
 		return;
 	}
-	loff = (vlong)s->state.full_idx[layer] * ai->maxseq * kvdim;
-	fullattnlayerstep(s, lw, &s->kcache, &s->vcache, loff, tid, nactive, localsense);
+	loff = (vlong)s->state.full_idx[layer] * ai->nkvheads * ai->maxseq;
+	fullattnlayerstep(s, lw, &s->kcache, &s->vcache, loff, s->state.full_idx[layer], tid, nactive, localsense);
 }
 
 static void
@@ -534,7 +733,7 @@ warmupstate(AISession *s, ThreadBounds *b, int tid, int nactive)
 	if(s->verify_logits != nil && nbak > 0)
 		touchrange((uchar*)s->verify_logits, (uchar*)s->verify_logits + (vlong)(nbak + 1) * ai->nvocab * sizeof(float));
 	if(s->mtp_h != nil)
-		touchrange((uchar*)s->mtp_h, (uchar*)s->mtp_h + (vlong)ai->dmodel * sizeof(float));
+		touchrange((uchar*)s->mtp_h, (uchar*)s->mtp_h + mtphdim(ai) * sizeof(float));
 	if(s->mtp_fc_in != nil)
 		touchrange((uchar*)s->mtp_fc_in, (uchar*)s->mtp_fc_in + (vlong)MTP_CHUNK * 2 * ai->dmodel * sizeof(float));
 	if(st->gdn_state.data != nil)
@@ -616,10 +815,15 @@ transformerstep(int tid, int nactive)
 		layerstep(s, layer, tid, nactive, &localsense);
 
 	if(ai->arch == AQWEN4){
+		vlong hcdim = (vlong)ai->hccount * dim;
 		grread(s, &ai->hcmix, (float*)st->hcx.data, pool.ntokens, tid, nactive, &localsense);
 		if(pool.verify_mode){
 			clsstep(s, pool.verify_logits, &st->xb, pool.ntokens, tid, nactive, &localsense);
 			return;
+		}
+		if(tid == 0 && ai->mtp_nlayers > 0 && s->mtp_h != nil){
+			memmove(s->mtp_h, (float*)st->hcx.data + ((vlong)(pool.ntokens - 1) * hcdim), (ulong)hcdim * sizeof(float));
+			s->mtp_h_valid = 1;
 		}
 		xblast = tensorvec((float*)st->xb.data + ((vlong)(pool.ntokens - 1) * dim), F32, dim);
 		clsstep(s, (float*)st->logits.data, &xblast, 1, tid, nactive, &localsense);
@@ -675,6 +879,7 @@ embedandrun(AISession *s, u32int *tokens, int ntokens, int startpos)
 	u32int targetgen;
 
 	pool.session = s;
+	pool.tokens = tokens;
 	pool.ntokens = ntokens;
 	pool.startpos = startpos;
 	pool.nactive = pool.nthreads;

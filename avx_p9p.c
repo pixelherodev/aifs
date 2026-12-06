@@ -1,3 +1,6 @@
+#define _GNU_SOURCE
+#include <sched.h>
+#undef _XOPEN_SOURCE
 #include <cpuid.h>
 #include <u.h>
 #include <libc.h>
@@ -61,5 +64,11 @@ iounit(int fd)
 void
 corewire(int core)
 {
-	USED(core);
+	cpu_set_t set;
+
+	if(core < 0 || core >= CPU_SETSIZE)
+		return;
+	CPU_ZERO(&set);
+	CPU_SET(core, &set);
+	sched_setaffinity(0, sizeof(set), &set);
 }

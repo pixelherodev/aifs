@@ -23,6 +23,39 @@ gdnsizes(AI *ai, int nlinear, vlong *statesz, vlong *convsz)
 	*convsz = (vlong)nlinear * ai->linear_conv_dim * (ai->linear_kernel - 1) * sizeof(float);
 }
 
+vlong
+pleconvsize(AI *ai)
+{
+	if(ai->arch != AQWEN4 || ai->plelayer < 0 || ai->plefd < 0 || ai->pleconvk <= 1 || ai->plengram == 0)
+		return 0;
+	return (vlong)(ai->pleconvk - 1) * ai->plengram * ai->hccount * ai->dmodel * sizeof(float);
+}
+
+vlong
+idxkrawsize(AI *ai, int nlayers)
+{
+	if(ai->arch != AQWEN4 || ai->idxnheads == 0 || ai->idxcompress == 0 || ai->idxheaddim == 0 || nlayers <= 0)
+		return 0;
+	return (vlong)nlayers * ai->idxcompress * ai->idxheaddim * sizeof(float);
+}
+
+vlong
+idxkblksize(AI *ai, int nlayers)
+{
+	if(ai->arch != AQWEN4 || ai->idxnheads == 0 || ai->idxcompress == 0 || ai->idxheaddim == 0 || nlayers <= 0)
+		return 0;
+	return (vlong)nlayers * (ai->maxseq / ai->idxcompress) * ai->idxheaddim * sizeof(u16int);
+}
+
+static void
+plehistreset(AISession *s)
+{
+	int i;
+
+	for(i = 0; i < (int)nelem(s->pletokhist); i++)
+		s->pletokhist[i] = s->ai->eos;
+}
+
 static void
 sessionbaseinit(AISession *s, AI *ai, AISessionConfig *cfg)
 {
@@ -31,22 +64,25 @@ sessionbaseinit(AISession *s, AI *ai, AISessionConfig *cfg)
 	if(cfg != nil)
 		s->config = *cfg;
 	rngseed(s);
+	plehistreset(s);
 }
 
 static int
 sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 {
 	AI *ai = s->ai;
-	vlong ksize, statesz, convsz;
+	vlong ksize, vsize, statesz, convsz;
 	void *kptr, *vptr, *sptr, *cptr;
 
 	if(gpu.sessinit != nil)
 		gpu.sessinit(s, nfull, nlinear);
 
-	s->kcache.kind = BF16;
+	s->kcache.kind = I8;
 	s->kcache.rows = (nfull > 0 ? nfull : 1);
-	s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->dhead);
-	s->vcache = s->kcache;
+	s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * KVKROWBYTES(ai->dhead));
+	s->vcache.kind = I8;
+	s->vcache.rows = (nfull > 0 ? nfull : 1);
+	s->vcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * KVVROWBYTES(ai->dhead));
 
 	if(nlinear > 0){
 		vlong dk = ai->linear_d_v;
@@ -59,9 +95,10 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 	}
 
 	if(s->gpusessid == 0){
-		ksize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * ai->dhead * sizeof(u16int);
+		ksize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * KVKROWBYTES(ai->dhead);
+		vsize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * KVVROWBYTES(ai->dhead);
 		kptr = bufalloc(ksize, usesbrk, &s->kcache_raw);
-		vptr = bufalloc(ksize, usesbrk, &s->vcache_raw);
+		vptr = bufalloc(vsize, usesbrk, &s->vcache_raw);
 		if(kptr == nil || vptr == nil){
 			werrstr("failed allocating KV cache");
 			return -1;
@@ -81,6 +118,29 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 			memset(cptr, 0, (ulong)convsz);
 			s->state.gdn_state.data = sptr;
 			s->state.gdn_conv.data = cptr;
+		}
+		if(pleconvsize(ai) > 0){
+			vlong psz = pleconvsize(ai);
+			void *pptr = bufalloc(psz, usesbrk, &s->pleconvraw);
+			if(pptr == nil){
+				werrstr("failed allocating PLE conv state");
+				return -1;
+			}
+			memset(pptr, 0, (ulong)psz);
+			s->pleconv = pptr;
+		}
+		if(idxkblksize(ai, nfull) > 0){
+			vlong bsz = idxkblksize(ai, nfull);
+			vlong rsz = idxkrawsize(ai, nfull);
+			void *bptr = bufalloc(bsz, usesbrk, &s->idxkblkraw);
+			void *rptr = bufalloc(rsz, usesbrk, &s->idxkrawraw);
+			if(bptr == nil || rptr == nil){
+				werrstr("failed allocating QSA indexer cache");
+				return -1;
+			}
+			memset(rptr, 0, (ulong)rsz);
+			s->idxkblk = bptr;
+			s->idxkraw = rptr;
 		}
 	}
 
@@ -122,6 +182,13 @@ aisessionreset(AISession *s)
 		memset(s->state.gdn_state.data, 0, (vlong)s->state.gdn_state.rows * s->state.gdn_state.cols * sizeof(float));
 	if(s->state.gdn_conv.data != nil)
 		memset(s->state.gdn_conv.data, 0, (vlong)s->state.gdn_conv.rows * s->state.gdn_conv.cols * sizeof(float));
+	if(s->pleconv != nil && pleconvsize(s->ai) > 0)
+		memset(s->pleconv, 0, (ulong)pleconvsize(s->ai));
+	if(s->idxkraw != nil && idxkrawsize(s->ai, s->state.nfull) > 0)
+		memset(s->idxkraw, 0, (ulong)idxkrawsize(s->ai, s->state.nfull));
+	if(s->mtpidxkraw != nil && idxkrawsize(s->ai, (int)s->ai->mtp_nlayers) > 0)
+		memset(s->mtpidxkraw, 0, (ulong)idxkrawsize(s->ai, (int)s->ai->mtp_nlayers));
+	plehistreset(s);
 }
 
 void
@@ -171,7 +238,7 @@ static int
 mtpalloc(AISession *s, int usesbrk)
 {
 	AI *ai;
-	vlong mksize, statesz, convsz;
+	vlong mksize, mvsize, statesz, convsz;
 	void *mkptr, *mvptr;
 
 	ai = s->ai;
@@ -184,22 +251,25 @@ mtpalloc(AISession *s, int usesbrk)
 	s->mtpbypass = 0;
 	s->mtp_ema_acc = 0.7f;
 	if(s->gpusessid == 0){
-		mksize = (vlong)ai->mtp_nlayers * ai->nkvheads * ai->maxseq * ai->dhead * sizeof(u16int);
+		mksize = (vlong)ai->mtp_nlayers * ai->nkvheads * ai->maxseq * KVKROWBYTES(ai->dhead);
+		mvsize = (vlong)ai->mtp_nlayers * ai->nkvheads * ai->maxseq * KVVROWBYTES(ai->dhead);
 		mkptr = bufalloc(mksize, usesbrk, &s->mtp_kcache_raw);
-		mvptr = bufalloc(mksize, usesbrk, &s->mtp_vcache_raw);
+		mvptr = bufalloc(mvsize, usesbrk, &s->mtp_vcache_raw);
 		if(mkptr == nil || mvptr == nil){
 			werrstr("OOM allocating MTP KV cache");
 			return -1;
 		}
-		s->mtp_kcache.kind = BF16;
+		s->mtp_kcache.kind = I8;
 		s->mtp_kcache.rows = ai->mtp_nlayers;
-		s->mtp_kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->dhead);
+		s->mtp_kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * KVKROWBYTES(ai->dhead));
 		s->mtp_kcache.data = mkptr;
-		s->mtp_vcache = s->mtp_kcache;
+		s->mtp_vcache.kind = I8;
+		s->mtp_vcache.rows = ai->mtp_nlayers;
+		s->mtp_vcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * KVVROWBYTES(ai->dhead));
 		s->mtp_vcache.data = mvptr;
 	}
 
-	s->mtp_h = bufalloc((vlong)ai->dmodel * sizeof(float), usesbrk, nil);
+	s->mtp_h = bufalloc(mtphdim(ai) * sizeof(float), usesbrk, nil);
 	s->verify_logits = bufalloc((vlong)(MTP_MAX_DRAFT + 1) * ai->nvocab * sizeof(float), usesbrk, nil);
 	s->mtp_fc_in = bufalloc((vlong)MTP_CHUNK * 2 * ai->dmodel * sizeof(float), usesbrk, nil);
 	if(s->mtp_h == nil || s->verify_logits == nil || s->mtp_fc_in == nil){
@@ -224,6 +294,37 @@ mtpalloc(AISession *s, int usesbrk)
 				return -1;
 			}
 		}
+	}
+	if(s->gpusessid == 0 && pleconvsize(ai) > 0){
+		vlong psz = pleconvsize(ai);
+		s->pleconvbak = bufalloc((vlong)MTP_MAX_DRAFT * psz, usesbrk, nil);
+		if(s->pleconvbak == nil){
+			werrstr("OOM allocating MTP PLE conv backup");
+			return -1;
+		}
+		memset(s->pleconvbak, 0, (ulong)((vlong)MTP_MAX_DRAFT * psz));
+	}
+	if(s->gpusessid == 0 && idxkrawsize(ai, s->state.nfull) > 0){
+		vlong rsz = idxkrawsize(ai, s->state.nfull);
+		s->idxkrawbak = bufalloc((vlong)MTP_MAX_DRAFT * rsz, usesbrk, nil);
+		if(s->idxkrawbak == nil){
+			werrstr("OOM allocating MTP QSA raw backup");
+			return -1;
+		}
+		memset(s->idxkrawbak, 0, (ulong)((vlong)MTP_MAX_DRAFT * rsz));
+	}
+	if(s->gpusessid == 0 && idxkblksize(ai, (int)ai->mtp_nlayers) > 0){
+		vlong mbsz = idxkblksize(ai, (int)ai->mtp_nlayers);
+		vlong mrsz = idxkrawsize(ai, (int)ai->mtp_nlayers);
+		s->mtpidxkblk = bufalloc(mbsz, usesbrk, &s->mtpidxkblkraw);
+		s->mtpidxkraw = bufalloc(mrsz, usesbrk, &s->mtpidxkrawraw);
+		s->mtpidxkrawbak = bufalloc(mrsz, usesbrk, nil);
+		if(s->mtpidxkblk == nil || s->mtpidxkraw == nil || s->mtpidxkrawbak == nil){
+			werrstr("OOM allocating MTP QSA cache");
+			return -1;
+		}
+		memset(s->mtpidxkraw, 0, (ulong)mrsz);
+		memset(s->mtpidxkrawbak, 0, (ulong)mrsz);
 	}
 	return 0;
 }
@@ -276,6 +377,27 @@ scratchinitcore(AIRunState *st, AI *ai, int maxbatch, vlong qdim, vlong maxdim)
 		   st->hcmid.data == (void*)-1 || st->hcgate.data == (void*)-1 ||
 		   st->hcinj.data == (void*)-1){
 			werrstr("sbrk64 failed allocating HC RunState buffers");
+			return -1;
+		}
+	}
+	if(ai->plefd >= 0 && ai->pleembeddim > 0){
+		if((vlong)ai->pleembeddim > maxcols)
+			maxcols = ai->pleembeddim;
+		st->pleemb = tensoralloc(F32, maxbatch, ai->pleembeddim);
+		if(st->pleemb.data == (void*)-1){
+			werrstr("sbrk64 failed allocating PLE embedding buffer");
+			return -1;
+		}
+	}
+	if(ai->arch == AQWEN4 && ai->idxnheads > 0){
+		vlong idxqkdim = (vlong)(ai->idxnheads + ai->idxkvheads) * ai->idxheaddim;
+		vlong maxblks = ai->maxseq / ai->idxcompress;
+		vlong kblk = ai->idxbudget / ai->idxcompress;
+		st->idxqk = tensoralloc(F32, maxbatch, idxqkdim);
+		st->idxscores = sbrk64((maxblks > 0 ? maxblks : 1) * sizeof(float));
+		st->idxtopblk = sbrk64((vlong)maxbatch * (kblk > 0 ? kblk : 1) * sizeof(int));
+		if(st->idxqk.data == (void*)-1 || st->idxscores == (void*)-1 || st->idxtopblk == (void*)-1){
+			werrstr("sbrk64 failed allocating QSA scratch buffers");
 			return -1;
 		}
 	}
@@ -404,6 +526,14 @@ aisessionfreeshared(AISession *s)
 	free(s->mtp_fc_in);
 	free(s->gdn_state_bak);
 	free(s->gdn_conv_bak);
+	free(s->pleconvraw);
+	free(s->pleconvbak);
+	free(s->idxkblkraw);
+	free(s->idxkrawraw);
+	free(s->idxkrawbak);
+	free(s->mtpidxkblkraw);
+	free(s->mtpidxkrawraw);
+	free(s->mtpidxkrawbak);
 	memset(s, 0, sizeof(AISession));
 }
 
@@ -433,10 +563,19 @@ aisnapinitmodel(AI *ai, AIRunState *st, AISessionSnapshot *snap)
 			return -1;
 	}
 	if(ai->mtp_nlayers > 0){
-		snap->mtp_hsize = (vlong)ai->dmodel * sizeof(float);
+		snap->mtp_hsize = mtphdim(ai) * sizeof(float);
 		if((snap->mtp_h = snapalloc(snap->mtp_hsize, "mtp_h")) == nil)
 			return -1;
 	}
+	snap->pleconvsize = pleconvsize(ai);
+	if(snap->pleconvsize > 0 && (snap->pleconv = snapalloc(snap->pleconvsize, "ple_conv")) == nil)
+		return -1;
+	snap->idxkrawsize = idxkrawsize(ai, st->nfull);
+	if(snap->idxkrawsize > 0 && (snap->idxkraw = snapalloc(snap->idxkrawsize, "idx_kraw")) == nil)
+		return -1;
+	snap->mtpidxkrawsize = idxkrawsize(ai, (int)ai->mtp_nlayers);
+	if(snap->mtpidxkrawsize > 0 && (snap->mtpidxkraw = snapalloc(snap->mtpidxkrawsize, "mtp_idx_kraw")) == nil)
+		return -1;
 	return 0;
 }
 
@@ -456,6 +595,12 @@ snapxferbufs(AISession *s, AISessionSnapshot *snap, int save)
 		memmove(save ? snap->gdnconv : s->state.gdn_conv.data, save ? s->state.gdn_conv.data : snap->gdnconv, (ulong)snap->convsize);
 	if(snap->gdnstate != nil && s->state.gdn_state.data != nil && snap->statesize > 0)
 		memmove(save ? snap->gdnstate : s->state.gdn_state.data, save ? s->state.gdn_state.data : snap->gdnstate, (ulong)snap->statesize);
+	if(snap->pleconv != nil && s->pleconv != nil && snap->pleconvsize > 0)
+		memmove(save ? snap->pleconv : s->pleconv, save ? s->pleconv : snap->pleconv, (ulong)snap->pleconvsize);
+	if(snap->idxkraw != nil && s->idxkraw != nil && snap->idxkrawsize > 0)
+		memmove(save ? snap->idxkraw : s->idxkraw, save ? s->idxkraw : snap->idxkraw, (ulong)snap->idxkrawsize);
+	if(snap->mtpidxkraw != nil && s->mtpidxkraw != nil && snap->mtpidxkrawsize > 0)
+		memmove(save ? snap->mtpidxkraw : s->mtpidxkraw, save ? s->mtpidxkraw : snap->mtpidxkraw, (ulong)snap->mtpidxkrawsize);
 }
 
 void
@@ -467,6 +612,7 @@ aisnapsave(AISession *s, AISessionSnapshot *snap)
 	snap->rep_len = s->rep_len;
 	snap->rep_pos = s->rep_pos;
 	memmove(snap->rep_hist, s->rep_hist, sizeof(s->rep_hist));
+	memmove(snap->pletokhist, s->pletokhist, sizeof(s->pletokhist));
 	snapxferbufs(s, snap, 1);
 }
 
@@ -479,6 +625,7 @@ aisnaprestore(AISession *s, AISessionSnapshot *snap)
 	s->rep_len = snap->rep_len;
 	s->rep_pos = snap->rep_pos;
 	memmove(s->rep_hist, snap->rep_hist, sizeof(s->rep_hist));
+	memmove(s->pletokhist, snap->pletokhist, sizeof(s->pletokhist));
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;
 	s->mtp_has_pending = 0;
@@ -492,6 +639,9 @@ aisnapfree(AISessionSnapshot *snap)
 	if(!snap->sbrkalloc){
 		free(snap->gdnconv);
 		free(snap->gdnstate);
+		free(snap->pleconv);
+		free(snap->idxkraw);
+		free(snap->mtpidxkraw);
 		free(snap->mtp_h);
 	}
 	memset(snap, 0, sizeof(AISessionSnapshot));
