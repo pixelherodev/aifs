@@ -733,10 +733,13 @@ ensurepinnedo(size_t need)
 		clReleaseMemObject(pinned_obuf);
 		pinned_optr = NULL;
 		pinned_obuf = NULL;
+		pinned_ocap = 0;
 	}
 	pinned_obuf = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, need, NULL, &err);
 	if(err != CL_SUCCESS){
 		gpuwarn("ensurepinnedo clCreateBuffer", err);
+		pinned_obuf = NULL;
+		pinned_ocap = 0;
 		return;
 	}
 	pinned_optr = (float*)clEnqueueMapBuffer(gpuq, pinned_obuf, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, need, 0, NULL, NULL, &err);
@@ -744,6 +747,7 @@ ensurepinnedo(size_t need)
 		gpuwarn("ensurepinnedo clEnqueueMapBuffer", err);
 		clReleaseMemObject(pinned_obuf);
 		pinned_obuf = NULL;
+		pinned_ocap = 0;
 		return;
 	}
 	pinned_ocap = need;
@@ -1738,14 +1742,26 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsffn, m->dmodel, m->eps, ntok, 1, 1);
 
 	err = clEnqueueReadBuffer(gpuq, devxb.mem, CL_FALSE, 0, xbbytes, xbout, 0, NULL, NULL);
-	if(err != CL_SUCCESS) cldie("finishffnprep read xb", err);
+	if(err != CL_SUCCESS){
+		gpuwarn("finishffnprep read xb", err);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
 	if(ntok == 1 || (size_t)xbq8stride == q8row){
 		err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, 0, q8tot, xbq8out, 0, NULL, &evread);
-		if(err != CL_SUCCESS) cldie("finishffnprep read xbq8", err);
+		if(err != CL_SUCCESS){
+			gpuwarn("finishffnprep read xbq8", err);
+			pthread_mutex_unlock(&gpulock);
+			return;
+		}
 	} else {
 		ensurehostx(q8tot);
 		err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, 0, q8tot, host_xbuf, 0, NULL, &evread);
-		if(err != CL_SUCCESS) cldie("finishffnprep read xbq8 bounce", err);
+		if(err != CL_SUCCESS){
+			gpuwarn("finishffnprep read xbq8 bounce", err);
+			pthread_mutex_unlock(&gpulock);
+			return;
+		}
 	}
 	/* Flush readback batch before enqueuing shared_expert so evread completes immediately. */
 	gpuflush("finishffnprep read flush");
@@ -1758,8 +1774,10 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 	pthread_mutex_unlock(&gpulock);
 	err = clWaitForEvents(1, &evread);
 	clReleaseEvent(evread);
-	if(err != CL_SUCCESS)
-		cldie("finishffnprep clWaitForEvents", err);
+	if(err != CL_SUCCESS){
+		gpuwarn("finishffnprep clWaitForEvents", err);
+		return;
+	}
 
 	if(ntok > 1 && (size_t)xbq8stride != q8row){
 		int t;
@@ -1786,7 +1804,8 @@ gpuxupload(float *x, int width, int ntok, int expand)
 		err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
 		if(err != CL_SUCCESS){
 			pthread_mutex_unlock(&gpulock);
-			cldie("gpuxupload", err);
+			gpuwarn("gpuxupload", err);
+			return;
 		}
 		cllaunch(k_hc_expand, "hc_expand", 2, gsz, lsz, a, 5, NULL);
 		pthread_mutex_unlock(&gpulock);
@@ -1795,7 +1814,7 @@ gpuxupload(float *x, int width, int ntok, int expand)
 	devbufensure(&devx, bytes, CL_MEM_READ_WRITE);
 	err = clEnqueueWriteBuffer(gpuq, devx.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
 	pthread_mutex_unlock(&gpulock);
-	if(err != CL_SUCCESS) cldie("gpuxupload", err);
+	if(err != CL_SUCCESS) gpuwarn("gpuxupload", err);
 }
 
 void
@@ -1826,7 +1845,8 @@ gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify)
 	err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, embbytes, pleemb, 0, NULL, NULL);
 	if(err != CL_SUCCESS){
 		pthread_mutex_unlock(&gpulock);
-		cldie("gpuplelayer write pleemb", err);
+		gpuwarn("gpuplelayer write pleemb", err);
+		return;
 	}
 	enqquantv3(scratchx.mem, devxb.mem, edim, ntok);
 	enqueuegemm_qkv(devhcgate.mem, hcdim, &gputensors[lc->plekey - 1],
@@ -2104,10 +2124,18 @@ gpumoecommit(float *moedelta, float *shgate, int hasshared, int dmodel, int ntok
 	devbufensure(&devmoe, mbytes, CL_MEM_READ_ONLY);
 	devbufensure(&devshgate, gbytes, CL_MEM_READ_ONLY);
 	err = clEnqueueWriteBuffer(gpuq, devmoe.mem, CL_FALSE, 0, mbytes, moedelta, 0, NULL, NULL);
-	if(err != CL_SUCCESS) cldie("gpumoecommit write moe", err);
+	if(err != CL_SUCCESS){
+		gpuwarn("gpumoecommit write moe", err);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
 	if(hasshared){
 		err = clEnqueueWriteBuffer(gpuq, devshgate.mem, CL_FALSE, 0, gbytes, shgate, 0, NULL, NULL);
-		if(err != CL_SUCCESS) cldie("gpumoecommit write shgate", err);
+		if(err != CL_SUCCESS){
+			gpuwarn("gpumoecommit write shgate", err);
+			pthread_mutex_unlock(&gpulock);
+			return;
+		}
 	}
 	if(m->hccount > 0){
 		ClArg a[] = { AMEM(devx.mem), AMEM(devmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
@@ -2144,8 +2172,10 @@ clsargmaxreduce(int na, int nb, int r0b, int ntok, int wantp1, int *argmaxout, f
 		err = clEnqueueReadBuffer(gpuq, dev_rmax, CL_FALSE, 0, (size_t)ntok * (size_t)nparts * sizeof(float), hmax, 0, NULL, NULL);
 		err |= clEnqueueReadBuffer(gpuq, dev_ridx, CL_TRUE, 0, (size_t)ntok * (size_t)nparts * sizeof(int), hidx, 0, NULL, NULL);
 	}
-	if(err != CL_SUCCESS)
-		cldie("clsargmaxreduce read", err);
+	if(err != CL_SUCCESS){
+		gpuwarn("clsargmaxreduce read", err);
+		return;
+	}
 
 	for(t = 0; t < ntok; t++){
 		float bv = hmax[t * nparts];
