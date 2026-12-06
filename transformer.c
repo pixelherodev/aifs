@@ -806,8 +806,16 @@ transformerstep(int tid, int nactive)
 	dim = ai->dmodel;
 	localsense = pool.bar.releasesense;
 
-	if(gpu.forward != nil && gpu.forward(s, tid, nactive, &localsense))
-		return;
+	if(gpu.forward != nil){
+		if(gpu.forward(s, tid, nactive, &localsense))
+			return;
+		/* GPU sessions skip allocating CPU KV/GDN buffers; never fall through to layerstep with nil caches. */
+		if(s->gpusessid > 0 && s->kcache.data == nil){
+			if(tid == 0 && st->logits.data != nil)
+				memset(st->logits.data, 0, (ulong)ai->nvocab * sizeof(float));
+			return;
+		}
+	}
 
 	if(ai->arch == AQWEN4)
 		grinit(s, pool.ntokens, tid, nactive, &localsense);

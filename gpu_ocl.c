@@ -762,33 +762,51 @@ readout(float *dst, long long dststride, cl_mem devbuf, int rows, int ntok, cl_b
 	if(ntok == 1 || dststride == (long long)rows){
 		if(bytes >= 65536){
 			ensurepinnedo(bytes);
-			if(pinned_optr == NULL)
-				return;
-			err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, pinned_optr, 0, NULL, NULL);
-			if(err != CL_SUCCESS){
-				gpuwarn("readout pinned clEnqueueReadBuffer", err);
-				return;
-			}
-			memcpy(dst, pinned_optr, bytes);
-		} else {
-			err = clEnqueueReadBuffer(gpuq, devbuf, blocking, 0, bytes, dst, 0, NULL, NULL);
-			if(err != CL_SUCCESS){
-				gpuwarn("readout clEnqueueReadBuffer", err);
+			if(pinned_optr != NULL){
+				err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, pinned_optr, 0, NULL, NULL);
+				if(err != CL_SUCCESS){
+					gpuwarn("readout pinned clEnqueueReadBuffer", err);
+					return;
+				}
+				memcpy(dst, pinned_optr, bytes);
 				return;
 			}
+			/* Pinned map failed (e.g. VRAM contention): clear transient error and read directly into dst. */
+			gpuerrclear();
+		}
+		err = clEnqueueReadBuffer(gpuq, devbuf, blocking, 0, bytes, dst, 0, NULL, NULL);
+		if(err != CL_SUCCESS){
+			gpuwarn("readout clEnqueueReadBuffer", err);
+			return;
 		}
 	} else {
 		int t;
 		ensurepinnedo(bytes);
-		if(pinned_optr == NULL)
-			return;
-		err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, pinned_optr, 0, NULL, NULL);
-		if(err != CL_SUCCESS){
-			gpuwarn("readout clEnqueueReadBuffer scatter", err);
-			return;
+		if(pinned_optr != NULL){
+			err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, pinned_optr, 0, NULL, NULL);
+			if(err != CL_SUCCESS){
+				gpuwarn("readout clEnqueueReadBuffer scatter", err);
+				return;
+			}
+			for(t = 0; t < ntok; t++)
+				memcpy(dst + (size_t)t * (size_t)dststride, pinned_optr + (size_t)t * (size_t)rows, (size_t)rows * sizeof(float));
+		} else {
+			float *tmp = (float*)malloc(bytes);
+			gpuerrclear();
+			if(tmp == NULL){
+				gpuwarn("readout malloc", CL_OUT_OF_HOST_MEMORY);
+				return;
+			}
+			err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, tmp, 0, NULL, NULL);
+			if(err != CL_SUCCESS){
+				free(tmp);
+				gpuwarn("readout clEnqueueReadBuffer scatter", err);
+				return;
+			}
+			for(t = 0; t < ntok; t++)
+				memcpy(dst + (size_t)t * (size_t)dststride, tmp + (size_t)t * (size_t)rows, (size_t)rows * sizeof(float));
+			free(tmp);
 		}
-		for(t = 0; t < ntok; t++)
-			memcpy(dst + (size_t)t * (size_t)dststride, pinned_optr + (size_t)t * (size_t)rows, (size_t)rows * sizeof(float));
 	}
 }
 

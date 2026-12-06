@@ -458,8 +458,6 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 		gpuxupload((float*)st->x.data, (int)ai->dmodel, pool.ntokens, 1);
 	}
 	for(layer = 0; layer < (int)ai->nlayers; layer++){
-		if(gpuhaserr())
-			return 0;
 		if(ai->arch == AQWEN4 && ai->layerple[layer] && ai->plefd >= 0){
 			plelookup(s, pool.tokens, pool.ntokens, pool.verify_mode, tid, nactive, localsense);
 			if(tid == 0)
