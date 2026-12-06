@@ -275,7 +275,7 @@ gpusessinit(AISession *s, int nfull, int nlinear)
 
 	if(!gpuactive() || ai->gpuropecos <= 0)
 		return;
-	s->gpusessid = gpusessioninit(nfull, (int)ai->maxseq, nlinear, ai->mtp_nlayers > 0, pleconvsize(ai));
+	s->gpusessid = gpusessioninit(nfull, s->maxseq > 0 ? s->maxseq : (int)ai->maxseq, nlinear, ai->mtp_nlayers > 0, pleconvsize(ai));
 }
 
 static void
@@ -451,8 +451,10 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 
 	if(!gpuspineready(s))
 		return 0;
-	if(tid == 0)
+	if(tid == 0){
+		gpuerrclear();
 		gpuxupload((float*)st->x.data, (int)ai->dmodel, pool.ntokens, 1);
+	}
 	for(layer = 0; layer < (int)ai->nlayers; layer++){
 		if(ai->arch == AQWEN4 && ai->layerple[layer] && ai->plefd >= 0){
 			plelookup(s, pool.tokens, pool.ntokens, pool.verify_mode, tid, nactive, localsense);
@@ -462,6 +464,8 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 		gpulayerstep(s, &ai->layers[layer], layer, st->full_idx[layer], st->gdn_idx[layer], 0, tid, nactive, localsense);
 	}
 	gpufinalstep(s, tid, nactive, localsense);
+	if(gpuhaserr())
+		return 0;
 	return 1;
 }
 

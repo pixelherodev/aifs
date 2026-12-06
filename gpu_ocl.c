@@ -156,6 +156,20 @@ static pthread_mutex_t gpulock = PTHREAD_MUTEX_INITIALIZER;
 
 #include "gpu_kernels.h"
 
+static int gpu_err;
+
+void
+gpuerrclear(void)
+{
+	gpu_err = 0;
+}
+
+int
+gpuhaserr(void)
+{
+	return gpu_err;
+}
+
 static void
 cldie(const char *msg, cl_int err)
 {
@@ -164,11 +178,18 @@ cldie(const char *msg, cl_int err)
 }
 
 static void
+gpuwarn(const char *msg, cl_int err)
+{
+	fprintf(stderr, "gpu_ocl: error: %s (cl_int=%d)\n", msg, (int)err);
+	gpu_err = 1;
+}
+
+static void
 gpuflush(const char *what)
 {
 	cl_int err = clFlush(gpuq);
 	if(err != CL_SUCCESS)
-		cldie(what, err);
+		gpuwarn(what, err);
 }
 
 static void
@@ -176,7 +197,7 @@ gpufinish(const char *what)
 {
 	cl_int err = clFinish(gpuq);
 	if(err != CL_SUCCESS)
-		cldie(what, err);
+		gpuwarn(what, err);
 }
 
 static cl_mem
@@ -710,9 +731,17 @@ ensurepinnedo(size_t need)
 		pinned_obuf = NULL;
 	}
 	pinned_obuf = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, need, NULL, &err);
-	if(err != CL_SUCCESS) cldie("ensurepinnedo clCreateBuffer", err);
+	if(err != CL_SUCCESS){
+		gpuwarn("ensurepinnedo clCreateBuffer", err);
+		return;
+	}
 	pinned_optr = (float*)clEnqueueMapBuffer(gpuq, pinned_obuf, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, need, 0, NULL, NULL, &err);
-	if(err != CL_SUCCESS) cldie("ensurepinnedo clEnqueueMapBuffer", err);
+	if(err != CL_SUCCESS){
+		gpuwarn("ensurepinnedo clEnqueueMapBuffer", err);
+		clReleaseMemObject(pinned_obuf);
+		pinned_obuf = NULL;
+		return;
+	}
 	pinned_ocap = need;
 }
 
@@ -725,18 +754,31 @@ readout(float *dst, long long dststride, cl_mem devbuf, int rows, int ntok, cl_b
 	if(ntok == 1 || dststride == (long long)rows){
 		if(bytes >= 65536){
 			ensurepinnedo(bytes);
+			if(pinned_optr == NULL)
+				return;
 			err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, pinned_optr, 0, NULL, NULL);
-			if(err != CL_SUCCESS) cldie("readout pinned clEnqueueReadBuffer", err);
+			if(err != CL_SUCCESS){
+				gpuwarn("readout pinned clEnqueueReadBuffer", err);
+				return;
+			}
 			memcpy(dst, pinned_optr, bytes);
 		} else {
 			err = clEnqueueReadBuffer(gpuq, devbuf, blocking, 0, bytes, dst, 0, NULL, NULL);
-			if(err != CL_SUCCESS) cldie("readout clEnqueueReadBuffer", err);
+			if(err != CL_SUCCESS){
+				gpuwarn("readout clEnqueueReadBuffer", err);
+				return;
+			}
 		}
 	} else {
 		int t;
 		ensurepinnedo(bytes);
+		if(pinned_optr == NULL)
+			return;
 		err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, pinned_optr, 0, NULL, NULL);
-		if(err != CL_SUCCESS) cldie("readout clEnqueueReadBuffer scatter", err);
+		if(err != CL_SUCCESS){
+			gpuwarn("readout clEnqueueReadBuffer scatter", err);
+			return;
+		}
 		for(t = 0; t < ntok; t++)
 			memcpy(dst + (size_t)t * (size_t)dststride, pinned_optr + (size_t)t * (size_t)rows, (size_t)rows * sizeof(float));
 	}

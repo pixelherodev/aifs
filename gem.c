@@ -1978,6 +1978,8 @@ poolacquire(char *sys, int think, Turn *turns, int nturns, int ephemeral, char *
 	free(clonestr);
 
 	snprint(path, sizeof(path), "%s/ctl", sidout);
+	if(ephemeral)
+		p9writeall(p9, path, "maxctx 16384", 12);
 	snprint(ctl, sizeof(ctl), "think %d", think ? 1 : 0);
 	if(p9writeall(p9, path, ctl, strlen(ctl)) < 0){
 		c9close(p9);

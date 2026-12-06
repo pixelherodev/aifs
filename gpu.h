@@ -105,6 +105,8 @@ void gpusnapkvrestore(int sessid, unsigned char *kvpacked, unsigned char *mtpkvp
 void gpugdnrollback(int sessid, int slot);
 void gpumtpidxsync(int sessid, int restore);
 void gpuxupload(float *x, int width, int ntok, int expand);
+int gpuhaserr(void);
+void gpuerrclear(void);
 void gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify);
 void gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride);
 void gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride);

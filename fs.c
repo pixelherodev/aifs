@@ -907,6 +907,23 @@ ctlprefix(Session *s, Cmdbuf *cb, int *doclose)
 }
 
 static char*
+ctlmaxctx(Session *s, Cmdbuf *cb, int *doclose)
+{
+	int n;
+
+	USED(doclose);
+	if(s->session.gpusessid >= 0 || s->session.pos > 0)
+		return "cannot change maxctx after generation started";
+	n = atoi(cb->f[1]);
+	if(n <= 0)
+		return "maxctx must be > 0";
+	if(n > (int)srvstate.model.maxseq)
+		n = (int)srvstate.model.maxseq;
+	s->session.maxseq = n;
+	return nil;
+}
+
+static char*
 ctlclose(Session *s, Cmdbuf *cb, int *doclose)
 {
 	USED(s);
@@ -919,6 +936,7 @@ static CtlCmd ctlcmds[] = {
 	{ "reset",     CTL_LOCK|CTL_IDLE, 1, nil,                    ctlreset },
 	{ "stop",      CTL_LOCK,          1, nil,                    ctlstop },
 	{ "maxsteps",  CTL_LOCK,          2, "usage: maxsteps n",    ctlmaxsteps },
+	{ "maxctx",    CTL_LOCK|CTL_IDLE, 2, "usage: maxctx n",      ctlmaxctx },
 	{ "mtp",       CTL_LOCK|CTL_IDLE, 2, "usage: mtp k",         ctlmtp },
 	{ "sysprompt", CTL_LOCK,          2, "usage: sysprompt text", ctlsysprompt },
 	{ "think",     CTL_LOCK,          2, "usage: think 0|1",     ctlthink },

@@ -292,6 +292,7 @@ struct AISession {
 	int rep_pos;
 	u64int rng_state;
 	int gpusessid;
+	int maxseq;
 };
 
 struct AISessionSnapshot {
