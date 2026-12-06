@@ -383,12 +383,27 @@ static void
 srvrespproc(void *arg)
 {
 	SrvResp *sr = arg;
-	WaitReq *w;
+	WaitReq *w, *wn;
 
 	for(;;){
 		qlock(&sr->lk);
 		while(sr->head == nil && !sr->closing)
 			rsleep(&sr->rz);
+		
+		if(sr->closing){
+			w = sr->head;
+			sr->head = nil;
+			sr->tail = nil;
+			qunlock(&sr->lk);
+			while(w != nil){
+				wn = w->next;
+				free(w);
+				w = wn;
+			}
+			free(sr);
+			return;
+		}
+
 		w = sr->head;
 		if(w == nil){
 			qunlock(&sr->lk);
@@ -421,6 +436,8 @@ static void
 fsend(Srv *s)
 {
 	SrvResp *sr;
+	Session *sess;
+	WaitReq *w, *prev, *next;
 
 	sr = s->aux;
 	s->aux = nil;
@@ -430,6 +447,28 @@ fsend(Srv *s)
 		rwakeup(&sr->rz);
 		qunlock(&sr->lk);
 	}
+
+	qlock(&srvstate.lk);
+	for(sess = srvstate.sessions; sess != nil; sess = sess->next){
+		prev = nil;
+		w = sess->waithead;
+		while(w != nil){
+			next = w->next;
+			if(w->r->srv == s){
+				if(prev != nil)
+					prev->next = next;
+				else
+					sess->waithead = next;
+				if(sess->waittail == w)
+					sess->waittail = prev;
+				free(w);
+			} else {
+				prev = w;
+			}
+			w = next;
+		}
+	}
+	qunlock(&srvstate.lk);
 }
 
 static void
@@ -439,12 +478,16 @@ enqueueresp(WaitReq *w)
 
 	sr = w->r->srv != nil ? w->r->srv->aux : nil;
 	if(sr == nil){
-		respond(w->r, nil);
 		free(w);
 		return;
 	}
 	w->next = nil;
 	qlock(&sr->lk);
+	if(sr->closing){
+		qunlock(&sr->lk);
+		free(w);
+		return;
+	}
 	if(sr->tail != nil)
 		sr->tail->next = w;
 	else
