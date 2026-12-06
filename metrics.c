@@ -687,6 +687,12 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 	p = fmtbarriers(p, e, &cs, nactive, nbars, hasgpu, mt.genms);
 	p = fmtskew(p, e, &cs, nactive, mt.genms);
 	p = fmtmtp(p, e, session);
+	if(gpu.moecachestats != nil){
+		char mbuf[256];
+		gpu.moecachestats(mbuf, sizeof(mbuf));
+		if(mbuf[0] != '\0')
+			p = seprint(p, e, "%s", mbuf);
+	}
 	return (int)(p - buf);
 }
 

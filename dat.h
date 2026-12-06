@@ -565,6 +565,7 @@ struct GpuOps {
 	int  (*upload)(int kind, int rows, int cols, int gsize, int ngroups, void *src, vlong blkbytes, vlong totbytes);
 	int  (*uploadfd)(int kind, int rows, int cols, int gsize, int ngroups, int fd, vlong foff, vlong blkbytes, vlong totbytes, void *buf, vlong bufsz);
 	void (*stats)(vlong *vrambytes, int *ntensors);
+	void (*moecachestats)(char *buf, int sz);
 	void (*loadaux)(AI *ai);
 	void (*sessinit)(AISession *s, int nfull, int nlinear);
 	void (*sessreset)(AISession *s);

@@ -499,7 +499,8 @@ moectxinit(MoeCtx *c, AISession *s, LayerWeights *lw, float *dst, int doshared,
 }
 
 static void
-moechunk(MoeCtx *c, int prepinput, int zerodst, int routeraux, int waux, uchar *localq8, V3ActLut *locallut)
+moechunk(MoeCtx *c, int prepinput, int zerodst, int routeraux, int waux, uchar *localq8, V3ActLut *locallut,
+	void (*afterrouter)(void*, int), void *hookctx)
 {
 	vlong w0;
 	int t;
@@ -509,9 +510,16 @@ moechunk(MoeCtx *c, int prepinput, int zerodst, int routeraux, int waux, uchar *
 	w0 = wallstart(c->tid);
 	moerouter(c, prepinput, localq8, locallut);
 	metricstep(c->tid, M_ROUTER, c->s, c->lw, &w0, routeraux);
+	if(afterrouter != nil){
+		if(c->tid == 0)
+			afterrouter(hookctx, 0);
+		barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncrouter);
+		if(c->tid == 0)
+			afterrouter(hookctx, 1);
+	}
 	moew13(c);
 	metricstep(c->tid, M_MOEW13, c->s, c->lw, &w0, waux);
-	if(zerodst && c->b->r1 > c->b->r0){
+	if(zerodst && (afterrouter == nil || c->st->moe_nu > 0) && c->b->r1 > c->b->r0){
 		for(t = 0; t < c->cnt; t++)
 			memset(c->dst + ((vlong)(c->boff + t) * c->dim) + c->b->r0, 0, (ulong)(c->b->r1 - c->b->r0) * sizeof(float));
 	}
@@ -521,7 +529,7 @@ moechunk(MoeCtx *c, int prepinput, int zerodst, int routeraux, int waux, uchar *
 
 void
 moeroutedstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
-	int tid, int nactive, int *localsense)
+	int tid, int nactive, int *localsense, void (*afterrouter)(void*, int), void *hookctx)
 {
 	MoeCtx c;
 	uchar localq8[128 * sizeof(V3XAct) + 64];
@@ -535,7 +543,7 @@ moeroutedstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float 
 		c.actbuf = preq8;
 		c.actstride = preq8str;
 	}
-	moechunk(&c, prepinput, 1, 1, 0, localq8, &locallut);
+	moechunk(&c, prepinput, 1, 1, 0, localq8, &locallut, afterrouter, hookctx);
 }
 
 static void
@@ -556,7 +564,7 @@ moeffnstep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense
 			cnt = MOE_CHUNK;
 		c.boff = boff;
 		c.cnt = cnt;
-		moechunk(&c, 1, ishc, 0, 1, localq8, &locallut);
+		moechunk(&c, 1, ishc, 0, 1, localq8, &locallut, nil, nil);
 	}
 }
 

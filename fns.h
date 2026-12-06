@@ -71,7 +71,7 @@ int prepact(int wkind, float *xbase, vlong dim, uchar *localbuf, uchar *stbuf, v
 void matmuldispatch(Tensor *w, Tensor *out, int r0, vlong outstride, Tensor *in, vlong instride,
 	int actkind, void **acts);
 void moeroutedstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
-	int tid, int nactive, int *localsense);
+	int tid, int nactive, int *localsense, void (*afterrouter)(void*, int), void *hookctx);
 void ffnstep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense);
 void attnstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int fidx, int ismtp, int tid, int nactive, int *localsense);
 void deltanetstep(AISession *s, LayerWeights *lw, int lidx, int tid, int nactive, int *localsense);

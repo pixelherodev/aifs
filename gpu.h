@@ -111,7 +111,17 @@ int gpusessionrestore(int sessid);
 void gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify);
 void gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride);
 void gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride);
-void gpumoecommit(float *moedelta, float *shgate, int hasshared, int dmodel, int ntok);
+void gpumoecacheinit(int nlayers, int nexperts, int dmodel, int moedff);
+void gpumoecachereg(int layer, int expert,
+	int kind1, int rows1, int cols1, int g1, int ng1, long long bb1, long long tb1, void *d1,
+	int kind3, int rows3, int cols3, int g3, int ng3, long long bb3, long long tb3, void *d3,
+	int kind2, int rows2, int cols2, int g2, int ng2, long long bb2, long long tb2, void *d2);
+int gpumoecacheactive(void);
+void gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake);
+int gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int *ucnt, unsigned char *uslot, unsigned short *utok, float *w, int *nuio);
+void gpumoeenqueue(int ntok, int nhot);
+void gpumoecachestats(char *buf, int sz);
+void gpumoecommit(float *moedelta, float *shgate, int hasshared, int hascold, int hashot, int dmodel, int ntok);
 void gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int wantp1, float *xbout, float *hcxout, float *logitsout, int *argmaxout, float *p1out);
 void gpugemv1(float *out, long long outstride, int gpuid, void *xq8, int xq8stride, int ntok);
 void gpucls(float *logits, int nvocab, int gpuid, void *xq8, int xq8stride, int ntok, int r0a, int r1a, int r0b, int r1b);

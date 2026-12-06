@@ -170,6 +170,44 @@ gpumodelreg(AI *ai)
 }
 
 static void
+gpuregmoecache(AI *ai)
+{
+	u32int l, e;
+
+	if(ai->nexperts == 0 || ai->moe_dff == 0)
+		return;
+	gpumoecacheinit((int)ai->nlayers, (int)ai->nexperts, (int)ai->dmodel, (int)ai->moe_dff);
+	for(l = 0; l < ai->nlayers; l++){
+		LayerWeights *lw = &ai->layers[l];
+		if(!lw->is_moe || lw->ew1 == nil || lw->ew3 == nil || lw->ew2 == nil)
+			continue;
+		for(e = 0; e < ai->nexperts; e++){
+			Tensor *t1 = &lw->ew1[e];
+			Tensor *t3 = &lw->ew3[e];
+			Tensor *t2 = &lw->ew2[e];
+			int g1 = 0, ng1 = 0, g3 = 0, ng3 = 0, g2 = 0, ng2 = 0;
+			vlong bb1 = 0, bb3 = 0, bb2 = 0;
+			vlong tb1, tb3, tb2;
+
+			if(t1->shards != nil || t3->shards != nil || t2->shards != nil)
+				continue;
+			if(t1->data == nil || t3->data == nil || t2->data == nil)
+				continue;
+			v3geom(t1->kind, t1->rows, t1->cols, &g1, &ng1, &bb1);
+			v3geom(t3->kind, t3->rows, t3->cols, &g3, &ng3, &bb3);
+			v3geom(t2->kind, t2->rows, t2->cols, &g2, &ng2, &bb2);
+			tb1 = tensorbytes(t1->kind, t1->rows, t1->cols);
+			tb3 = tensorbytes(t3->kind, t3->rows, t3->cols);
+			tb2 = tensorbytes(t2->kind, t2->rows, t2->cols);
+			gpumoecachereg((int)l, (int)e,
+				t1->kind, t1->rows, t1->cols, g1, ng1, bb1, tb1, t1->data,
+				t3->kind, t3->rows, t3->cols, g3, ng3, bb3, tb3, t3->data,
+				t2->kind, t2->rows, t2->cols, g2, ng2, bb2, tb2, t2->data);
+		}
+	}
+}
+
+static void
 gpuloadaux(AI *ai)
 {
 	vlong ropen;
@@ -193,6 +231,7 @@ gpuloadaux(AI *ai)
 	ai->gpuropecos = gpuuploadf32(ai->ropecos, ropen);
 	ai->gpuropesin = gpuuploadf32(ai->ropesin, ropen);
 	gpumodelreg(ai);
+	gpuregmoecache(ai);
 }
 
 static int
@@ -361,6 +400,37 @@ gpufinalclsrun(AISession *s, int ismtp, int ntok, int allowsplit, float *xbout, 
 	}
 }
 
+typedef struct MoeHook MoeHook;
+struct MoeHook {
+	AISession *s;
+	int layer;
+	int ismtp;
+	int cnt;
+	int hashot;
+};
+
+static void
+moerouterhook(void *arg, int phase)
+{
+	MoeHook *h = arg;
+	AIRunState *st = &h->s->state;
+	int wake;
+
+	if(h->ismtp)
+		return;
+	if(phase == 0){
+		wake = (h->layer == (int)h->s->ai->nlayers - 1);
+		gpumoerecord(h->layer, st->moe_uexp, st->moe_ucnt, st->moe_nu, wake);
+		if(gpumoecacheactive()){
+			h->hashot = gpumoepartition(h->layer, h->cnt, (int)h->s->ai->nexperts_used,
+				MOE_CHUNK, st->moe_uexp, st->moe_ucnt, st->moe_uslot, st->moe_utok,
+				st->moe_w, &st->moe_nu);
+		}
+	} else if(h->hashot > 0){
+		gpumoeenqueue(h->cnt, h->hashot);
+	}
+}
+
 static void
 gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int ismtp, int tid, int nactive, int *localsense)
 {
@@ -369,12 +439,18 @@ gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int 
 	vlong dim = ai->dmodel;
 	int cnt = pool.ntokens, bstride = 0, hasshared;
 	uchar *xbq8 = st->xbq8;
+	MoeHook mh;
 
 	assert(cnt <= MOE_CHUNK);
 	actprepkind(Q8_K64, dim, &bstride);
 	if(bstride == 0)
 		bstride = (int)(((dim + 127) >> 7) * (vlong)sizeof(V3XAct));
 	hasshared = (lw->sharedw1.gpuid > 0 && lw->sharedw3.gpuid > 0 && lw->shared_w2.gpuid > 0);
+	mh.s = s;
+	mh.layer = layer;
+	mh.ismtp = ismtp;
+	mh.cnt = cnt;
+	mh.hashot = 0;
 
 	if(tid == 0){
 		uvlong t0, t1;
@@ -393,9 +469,9 @@ gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int 
 	}
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncgpu);
 
-	moeroutedstep(s, lw, xbq8, bstride, (float*)st->xb2.data, tid, nactive, localsense);
+	moeroutedstep(s, lw, xbq8, bstride, (float*)st->xb2.data, tid, nactive, localsense, moerouterhook, &mh);
 	if(tid == 0)
-		gpumoecommit((float*)st->xb2.data, st->shared_gate_val, hasshared, (int)dim, cnt);
+		gpumoecommit((float*)st->xb2.data, st->shared_gate_val, hasshared, st->moe_nu > 0, mh.hashot > 0, (int)dim, cnt);
 }
 
 static void
@@ -579,6 +655,7 @@ gputransformerinit(void)
 	gpu.upload = gpuupload;
 	gpu.uploadfd = gpuuploadfd;
 	gpu.stats = gpustats;
+	gpu.moecachestats = gpumoecachestats;
 	gpu.loadaux = gpuloadaux;
 	gpu.sessinit = gpusessinit;
 	gpu.sessreset = gpusessreset;
