@@ -31,6 +31,10 @@ struct GpuSession {
 	cl_mem idxkblk, idxkraw;
 	cl_mem mtpidxkblk, mtpidxkraw, mtpidxkrawbak;
 	long long vrambytes;
+	int evicted;
+	unsigned long long lastuse;
+	void *hostbuf[12];
+	size_t bufsz[12];
 };
 
 typedef struct GpuTensor GpuTensor;
@@ -981,6 +985,136 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 	gpuflush("gpusessioninit clFlush");
 	pthread_mutex_unlock(&gpulock);
 	return sid;
+}
+
+static unsigned long long gpuseq;
+
+static void
+sessbufs(GpuSession *gs, cl_mem **devp)
+{
+	devp[0] = &gs->kcache;
+	devp[1] = &gs->vcache;
+	devp[2] = &gs->mtp_kcache;
+	devp[3] = &gs->mtp_vcache;
+	devp[4] = &gs->gdn_state;
+	devp[5] = &gs->gdn_conv;
+	devp[6] = &gs->pleconv;
+	devp[7] = &gs->idxkblk;
+	devp[8] = &gs->idxkraw;
+	devp[9] = &gs->mtpidxkblk;
+	devp[10] = &gs->mtpidxkraw;
+	devp[11] = &gs->mtpidxkrawbak;
+}
+
+static int
+sess_evict_locked(int sid)
+{
+	GpuSession *gs = &gpusessions[sid - 1];
+	cl_mem *devp[12];
+	int i;
+
+	if(!gs->used || gs->evicted)
+		return 0;
+	sessbufs(gs, devp);
+	for(i = 0; i < 12; i++){
+		size_t sz = 0;
+		cl_int err;
+		if(*devp[i] == NULL)
+			continue;
+		err = clGetMemObjectInfo(*devp[i], CL_MEM_SIZE, sizeof(size_t), &sz, NULL);
+		if(err != CL_SUCCESS || sz == 0){
+			gpuwarn("sess_evict clGetMemObjectInfo", err);
+			return -1;
+		}
+		gs->bufsz[i] = sz;
+		gs->hostbuf[i] = malloc(sz);
+		if(gs->hostbuf[i] == NULL){
+			gpuwarn("sess_evict oom", -1);
+			return -1;
+		}
+		err = clEnqueueReadBuffer(gpuq, *devp[i], CL_TRUE, 0, sz, gs->hostbuf[i], 0, NULL, NULL);
+		if(err != CL_SUCCESS){
+			gpuwarn("sess_evict clEnqueueReadBuffer", err);
+			free(gs->hostbuf[i]);
+			gs->hostbuf[i] = NULL;
+			return -1;
+		}
+		clReleaseMemObject(*devp[i]);
+		*devp[i] = NULL;
+	}
+	gs->evicted = 1;
+	gpuvrambytes -= gs->vrambytes;
+	fprintf(stderr, "gpu_ocl: evicted session %d (%.2f GiB) to host RAM\n",
+		sid, (double)gs->vrambytes / (1024.0 * 1024.0 * 1024.0));
+	return 0;
+}
+
+static void
+evict_lru_locked(long long need, int exclude_sid)
+{
+	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 85) / 100){
+		int best = -1;
+		unsigned long long bestuse = ~0ULL;
+		int i;
+		for(i = 0; i < MAXGPUSESSIONS; i++){
+			GpuSession *gs = &gpusessions[i];
+			if(!gs->used || gs->evicted || (i + 1) == exclude_sid)
+				continue;
+			if(gs->lastuse < bestuse){
+				bestuse = gs->lastuse;
+				best = i + 1;
+			}
+		}
+		if(best < 0)
+			break;
+		if(sess_evict_locked(best) < 0)
+			break;
+	}
+}
+
+int
+gpusessionrestore(int sessid)
+{
+	GpuSession *gs;
+	cl_mem *devp[12];
+	int i;
+
+	if(!gpuenabled || sessid <= 0)
+		return 0;
+	assert(sessid <= MAXGPUSESSIONS);
+	pthread_mutex_lock(&gpulock);
+	gs = &gpusessions[sessid - 1];
+	if(!gs->used){
+		pthread_mutex_unlock(&gpulock);
+		return -1;
+	}
+	if(!gs->evicted){
+		gs->lastuse = ++gpuseq;
+		pthread_mutex_unlock(&gpulock);
+		return 0;
+	}
+	evict_lru_locked(gs->vrambytes, sessid);
+	sessbufs(gs, devp);
+	for(i = 0; i < 12; i++){
+		cl_int err;
+		if(gs->hostbuf[i] == NULL || gs->bufsz[i] == 0)
+			continue;
+		*devp[i] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, gs->bufsz[i], gs->hostbuf[i], &err);
+		if(err != CL_SUCCESS){
+			gpuwarn("gpusessionrestore clCreateBuffer", err);
+			pthread_mutex_unlock(&gpulock);
+			return -1;
+		}
+		free(gs->hostbuf[i]);
+		gs->hostbuf[i] = NULL;
+	}
+	gs->evicted = 0;
+	gpuvrambytes += gs->vrambytes;
+	gs->lastuse = ++gpuseq;
+	fprintf(stderr, "gpu_ocl: restored session %d (%.2f GiB) from host RAM\n",
+		sessid, (double)gs->vrambytes / (1024.0 * 1024.0 * 1024.0));
+	pthread_mutex_unlock(&gpulock);
+	return 0;
 }
 
 void

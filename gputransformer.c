@@ -453,6 +453,8 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 		return 0;
 	if(tid == 0){
 		gpuerrclear();
+		if(gpusessionrestore(s->gpusessid) < 0)
+			return 0;
 		gpuxupload((float*)st->x.data, (int)ai->dmodel, pool.ntokens, 1);
 	}
 	for(layer = 0; layer < (int)ai->nlayers; layer++){
