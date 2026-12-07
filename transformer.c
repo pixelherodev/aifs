@@ -326,18 +326,28 @@ grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nact
 		}
 	}
 	if(hc->winject.data != nil){
-		for(u = tid; u < tot; u += nactive){
-			float *xp, *wp;
-			double acc = 0.0;
-			vlong k;
+		if(ntokens >= nactive){
+			for(t = tid; t < ntokens; t += nactive){
+				Tensor xt = tensorvec((float*)st->hcnormed.data + (vlong)t * hcdim, F32, (int)hcdim);
+				Tensor outt = tensorvec((float*)st->hcinj.data + (vlong)t * ai->hccount, F32, (int)ai->hccount);
+				float *ip = (float*)st->hcinj.data + (vlong)t * ai->hccount;
+				gemv(&outt, &hc->winject, &xt);
+				for(c = 0; c < (int)ai->hccount; c++)
+					ip[c] = 2.0f * fastsigmoidf(ip[c] * invhc);
+			}
+		} else {
+			for(u = tid; u < tot; u += nactive){
+				Tensor xt, wt, outt;
+				float acc = 0.0f;
 
-			t = u / (int)ai->hccount;
-			c = u % (int)ai->hccount;
-			xp = (float*)st->hcnormed.data + (vlong)t * hcdim;
-			wp = (float*)hc->winject.data + (vlong)c * hcdim;
-			for(k = 0; k < hcdim; k++)
-				acc += (double)wp[k] * (double)xp[k];
-			((float*)st->hcinj.data)[u] = 2.0f * fastsigmoidf((float)acc * invhc);
+				t = u / (int)ai->hccount;
+				c = u % (int)ai->hccount;
+				xt = tensorvec((float*)st->hcnormed.data + (vlong)t * hcdim, F32, (int)hcdim);
+				wt = tensorslicerows(&hc->winject, c, c + 1);
+				outt = tensorvec(&acc, F32, 1);
+				gemv(&outt, &wt, &xt);
+				((float*)st->hcinj.data)[u] = 2.0f * fastsigmoidf(acc * invhc);
+			}
 		}
 	}
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
@@ -350,7 +360,31 @@ grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nact
 	}
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 
-	if(b->r1 > b->r0){
+	if(ntokens >= nactive){
+		for(t = tid; t < ntokens; t += nactive){
+			float *xp = (float*)st->xb.data + (vlong)t * dim;
+			float *gp = (float*)st->hcgate.data + (vlong)t * hcdim;
+			float *np = (float*)st->hcnormed.data + (vlong)t * hcdim;
+			if(ai->hccount == 4){
+				float *g0 = gp, *g1 = gp + dim, *g2 = gp + 2 * dim, *g3 = gp + 3 * dim;
+				float *n0 = np, *n1 = np + dim, *n2 = np + 2 * dim, *n3 = np + 3 * dim;
+				for(i = 0; i < (int)dim; i++){
+					float s0 = fastsigmoidf(g0[i]) * n0[i] + fastsigmoidf(g1[i]) * n1[i];
+					float s1 = fastsigmoidf(g2[i]) * n2[i] + fastsigmoidf(g3[i]) * n3[i];
+					xp[i] = (s0 + s1) * invhc;
+				}
+			} else {
+				for(i = 0; i < (int)dim; i++){
+					float sum = 0.0f;
+					for(c = 0; c < (int)ai->hccount; c++){
+						vlong idx = (vlong)c * dim + i;
+						sum += fastsigmoidf(gp[idx]) * np[idx];
+					}
+					xp[i] = sum * invhc;
+				}
+			}
+		}
+	} else if(b->r1 > b->r0){
 		for(t = 0; t < ntokens; t++){
 			float *xp = (float*)st->xb.data + (vlong)t * dim;
 			float *gp = (float*)st->hcgate.data + (vlong)t * hcdim;
