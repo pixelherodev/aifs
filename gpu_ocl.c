@@ -2073,8 +2073,8 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 		if(useflash){
 			int maxtsg = (int)(attnflashmaxwg / (size_t)(32 * nwgq));
 			int ntpairs = (cur + 1) >> 1;
-			if(maxtsg > 4)
-				maxtsg = 4;
+			if(maxtsg > 2)
+				maxtsg = 2;
 			if(maxtsg < 1)
 				maxtsg = 1;
 			ntsg = (ntpairs < maxtsg) ? ntpairs : maxtsg;
