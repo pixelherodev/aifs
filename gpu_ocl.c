@@ -2819,8 +2819,9 @@ enum {
 	MOESLOTLOADING = 1,
 	MOESLOTREADY = 2,
 	MOEMAXSLOTS = 7168,
-	MOEMAXHOT = 64,
-	MOEMAXTOKS = 2048,
+	MOEMAXHOT = 256,
+	MOEMAXTOKS = 8192,
+	MOEMAXJOBS = 1024,
 	MOEPROMBATCH = 128,
 	MOEPROFCAP = 128,
 	MOEMAXSLABS = 8,
@@ -3834,13 +3835,13 @@ moebuildtokcsr(int ntok, int tottoks, const int *hottoks, int *tokoff, int *tokc
 void
 gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 {
-	static MoeJobMeta jobs[MOEMAXHOT];
+	static MoeJobMeta jobs[MOEMAXJOBS];
 	static int *hosttokoff, *hosttokcur, *hosttokrows;
 	static int hosttokcap, hostrowcap;
 	GpuModelCfg *m = &gpumodel;
 	int dmodel = moecache.dmodel, moedff = moecache.moedff;
 	int tottoks = moecache.tottoks;
-	int nsb, insb, j, mask13 = 0, mask2 = 0, same13 = 1;
+	int nsb, insb, j, njobs = 0, mask13 = 0, mask2 = 0, same13 = 1, fused13;
 	int nrg13 = moedff >> 4, nrg2 = dmodel >> 4;
 	size_t outbytes;
 	cl_int err;
@@ -3869,45 +3870,61 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 
 	for(j = 0; j < nhot; j++){
 		MoeHotJob *hj = &moecache.hot[j];
-		jobs[j].w1 = (cl_ulong)(hj->slaboff + hj->off1);
-		jobs[j].doff1 = (cl_ulong)hj->ew1.doff;
-		jobs[j].w3 = (cl_ulong)(hj->slaboff + hj->off3);
-		jobs[j].doff3 = (cl_ulong)hj->ew3.doff;
-		jobs[j].w2 = (cl_ulong)(hj->slaboff + hj->off2);
-		jobs[j].doff2 = (cl_ulong)hj->ew2.doff;
-		jobs[j].kind1 = hj->ew1.kind;
-		jobs[j].kind3 = hj->ew3.kind;
-		jobs[j].kind2 = hj->ew2.kind;
-		jobs[j].n128g1 = (hj->ew1.kind == GPU_D2_5H_K64) ? (hj->ew1.gsize >> 6) : (hj->ew1.gsize >> 7);
-		jobs[j].ng1 = hj->ew1.ngroups;
-		jobs[j].n128g2 = (hj->ew2.kind == GPU_D2_5H_K64) ? (hj->ew2.gsize >> 6) : (hj->ew2.gsize >> 7);
-		jobs[j].ng2 = hj->ew2.ngroups;
-		jobs[j].tokoff = hj->tokoff;
-		jobs[j].m = hj->nitems;
-		jobs[j].slab = hj->slab;
+		MoeJobMeta base;
+		int off, rem;
+
+		base.w1 = (cl_ulong)(hj->slaboff + hj->off1);
+		base.doff1 = (cl_ulong)hj->ew1.doff;
+		base.w3 = (cl_ulong)(hj->slaboff + hj->off3);
+		base.doff3 = (cl_ulong)hj->ew3.doff;
+		base.w2 = (cl_ulong)(hj->slaboff + hj->off2);
+		base.doff2 = (cl_ulong)hj->ew2.doff;
+		base.kind1 = hj->ew1.kind;
+		base.kind3 = hj->ew3.kind;
+		base.kind2 = hj->ew2.kind;
+		base.n128g1 = (hj->ew1.kind == GPU_D2_5H_K64) ? (hj->ew1.gsize >> 6) : (hj->ew1.gsize >> 7);
+		base.ng1 = hj->ew1.ngroups;
+		base.n128g2 = (hj->ew2.kind == GPU_D2_5H_K64) ? (hj->ew2.gsize >> 6) : (hj->ew2.gsize >> 7);
+		base.ng2 = hj->ew2.ngroups;
+		base.slab = hj->slab;
 		if(hj->ew1.kind != hj->ew3.kind)
 			same13 = 0;
 		mask13 |= (1 << hj->ew1.kind) | (1 << hj->ew3.kind);
 		mask2 |= (1 << hj->ew2.kind);
+
+		off = 0;
+		rem = hj->nitems;
+		while(rem > 0){
+			int chunk = (rem > 16 && njobs + (nhot - j) < MOEMAXJOBS) ? 16 : rem;
+			jobs[njobs] = base;
+			jobs[njobs].tokoff = hj->tokoff + off;
+			jobs[njobs].m = chunk;
+			njobs++;
+			off += chunk;
+			rem -= chunk;
+		}
 	}
 
+	fused13 = (same13 && (moedff & 127) == 0);
 	nsb = (moedff + 127) >> 7;
 	insb = (dmodel + 127) >> 7;
 	outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 
 	pthread_mutex_lock(&gpulock);
-	devbufensure(&scratchhb1, (size_t)tottoks * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratchhb3, (size_t)tottoks * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
+	if(!fused13){
+		devbufensure(&scratchhb1, (size_t)tottoks * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
+		devbufensure(&scratchhb3, (size_t)tottoks * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
+	}
 	devbufensure(&scratchhbq8, (size_t)tottoks * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
 	devbufensure(&devmoetmp, (size_t)tottoks * (size_t)dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devhotmoe, outbytes, CL_MEM_READ_WRITE);
-	devbufensure(&devmoejobs, (size_t)nhot * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
+	devbufensure(&devmoejobs, (size_t)njobs * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
 	devbufensure(&devtokidx, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devtokoff, (size_t)(ntok + 1) * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devtokrows, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devtokw, (size_t)tottoks * sizeof(float), CL_MEM_READ_WRITE);
 
-	err = clEnqueueWriteBuffer(gpuq, devmoejobs.mem, CL_FALSE, 0, (size_t)nhot * sizeof(MoeJobMeta), jobs, 0, NULL, NULL);
+	err = clEnqueueWriteBuffer(gpuq, devmoejobs.mem, CL_FALSE, 0, (size_t)njobs * sizeof(MoeJobMeta), jobs, 0, NULL, NULL);
 	err |= clEnqueueWriteBuffer(gpuq, devtokidx.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(int), moecache.hottoks, 0, NULL, NULL);
 	err |= clEnqueueWriteBuffer(gpuq, devtokoff.mem, CL_FALSE, 0, (size_t)(ntok + 1) * sizeof(int), hosttokoff, 0, NULL, NULL);
 	err |= clEnqueueWriteBuffer(gpuq, devtokrows.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(int), hosttokrows, 0, NULL, NULL);
@@ -3939,24 +3956,24 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	}
 
 	gpuprof.bucket = GPROFMOEEW13;
-	if(same13 && (moedff & 127) == 0){
+	if(fused13){
 		if(mask13 & (1 << GPU_Z7_K128))
-			launchew13swkind(kgrz7ew13sw, "groupedz7ew13sw", GPU_Z7_K128, ntok == 1, nsb, dmodel, nhot);
+			launchew13swkind(kgrz7ew13sw, "groupedz7ew13sw", GPU_Z7_K128, ntok == 1, nsb, dmodel, njobs);
 		if(mask13 & (1 << GPU_D2_5H_K64))
-			launchew13swkind(kgrd25hew13sw, "groupedd25hew13sw", GPU_D2_5H_K64, ntok == 1, nsb, dmodel, nhot);
+			launchew13swkind(kgrd25hew13sw, "groupedd25hew13sw", GPU_D2_5H_K64, ntok == 1, nsb, dmodel, njobs);
 		if(mask13 & (1 << GPU_Q4_K128))
-			launchew13swkind(kgrq4ew13sw, "groupedq4ew13sw", GPU_Q4_K128, ntok == 1, nsb, dmodel, nhot);
+			launchew13swkind(kgrq4ew13sw, "groupedq4ew13sw", GPU_Q4_K128, ntok == 1, nsb, dmodel, njobs);
 		if(mask13 & (1 << GPU_Q8_K64))
-			launchew13swkind(kgrq8ew13sw, "groupedq8ew13sw", GPU_Q8_K64, ntok == 1, nsb, dmodel, nhot);
+			launchew13swkind(kgrq8ew13sw, "groupedq8ew13sw", GPU_Q8_K64, ntok == 1, nsb, dmodel, njobs);
 	} else {
 		if(mask13 & (1 << GPU_Z7_K128))
-			launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, ntok == 1, moedff, nrg13, dmodel, nhot);
+			launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, ntok == 1, moedff, nrg13, dmodel, njobs);
 		if(mask13 & (1 << GPU_D2_5H_K64))
-			launchew13kind(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, ntok == 1, moedff, nrg13, dmodel, nhot);
+			launchew13kind(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, ntok == 1, moedff, nrg13, dmodel, njobs);
 		if(mask13 & (1 << GPU_Q4_K128))
-			launchew13kind(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, ntok == 1, moedff, nrg13, dmodel, nhot);
+			launchew13kind(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, ntok == 1, moedff, nrg13, dmodel, njobs);
 		if(mask13 & (1 << GPU_Q8_K64))
-			launchew13kind(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, ntok == 1, moedff, nrg13, dmodel, nhot);
+			launchew13kind(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, ntok == 1, moedff, nrg13, dmodel, njobs);
 
 		{
 			size_t sgsz[2] = { (size_t)nsb * 32, (size_t)tottoks };
@@ -3968,13 +3985,13 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 
 	gpuprof.bucket = GPROFMOEEW2;
 	if(mask2 & (1 << GPU_Z7_K128))
-		launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, nhot);
+		launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, njobs);
 	if(mask2 & (1 << GPU_D2_5H_K64))
-		launchew2kind(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, nhot);
+		launchew2kind(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, njobs);
 	if(mask2 & (1 << GPU_Q4_K128))
-		launchew2kind(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, nhot);
+		launchew2kind(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, njobs);
 	if(mask2 & (1 << GPU_Q8_K64))
-		launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, nhot);
+		launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, njobs);
 
 	if(commit){
 		size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
