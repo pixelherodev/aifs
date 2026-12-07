@@ -2817,7 +2817,7 @@ enum {
 	MOEMAXSLOTS = 7168,
 	MOEMAXHOT = 64,
 	MOEMAXTOKS = 2048,
-	MOEPROMBATCH = 32,
+	MOEPROMBATCH = 128,
 	MOEPROFCAP = 128,
 	MOEMAXSLABS = 8,
 	MOEKVHEADROOM = 256LL * 1024 * 1024,
@@ -3057,6 +3057,29 @@ alignupsz(size_t v, size_t a)
 	return (v + a - 1) & ~(a - 1);
 }
 
+static uint16_t z7repacklut[4096];
+static int z7lutready;
+
+static void
+z7repacklutinit(void)
+{
+	int v, c;
+
+	if(z7lutready)
+		return;
+	for(v = 0; v < 4096; v++){
+		uint16_t m = 0;
+		for(c = 0; c < 4; c++){
+			uint32_t q = ((uint32_t)v >> (c * 3)) & 7U;
+			if(q & 1U) m |= (uint16_t)(1U << c);
+			if(q & 2U) m |= (uint16_t)(1U << (c + 4));
+			if(q & 4U) m |= (uint16_t)(1U << (c + 8));
+		}
+		z7repacklut[v] = m;
+	}
+	z7lutready = 1;
+}
+
 static void
 repackz7tile(unsigned char *dst, const unsigned char *src, int rows, int cols, long long z7bb, long long z7tb)
 {
@@ -3068,8 +3091,8 @@ repackz7tile(unsigned char *dst, const unsigned char *src, int rows, int cols, l
 	for(b = 0; b < nblk; b++){
 		const unsigned char *zp = src + b * 808LL;
 		unsigned char *dp = dst + b * 808LL;
-		uint32_t p0[16][4], p1[16][4], p2[16][4];
-		int tile, s, pr, c, r;
+		uint32_t p0[4][16], p1[4][16], p2[4][16];
+		int tile, s, pr;
 
 		memcpy(dp, zp, 40);
 		memset(p0, 0, sizeof(p0));
@@ -3078,30 +3101,23 @@ repackz7tile(unsigned char *dst, const unsigned char *src, int rows, int cols, l
 		for(tile = 0; tile < 4; tile++){
 			for(s = 0; s < 8; s++){
 				const unsigned char *zsp = zp + 40 + (tile * 8 + s) * 24;
+				int sh = s * 4;
 				for(pr = 0; pr < 8; pr++){
 					uint32_t v24 = (uint32_t)zsp[pr * 3] | ((uint32_t)zsp[pr * 3 + 1] << 8) | ((uint32_t)zsp[pr * 3 + 2] << 16);
-					uint32_t lo = v24 & 0xFFFU, hi = (v24 >> 12) & 0xFFFU;
+					uint32_t m0 = z7repacklut[v24 & 0xFFFU];
+					uint32_t m1 = z7repacklut[(v24 >> 12) & 0xFFFU];
 					int r0 = pr * 2, r1 = r0 + 1;
-					for(c = 0; c < 4; c++){
-						int bit = s * 4 + c;
-						uint32_t q0 = (lo >> (c * 3)) & 7U;
-						uint32_t q1 = (hi >> (c * 3)) & 7U;
-						if(q0 & 1U) p0[r0][tile] |= (1U << bit);
-						if(q0 & 2U) p1[r0][tile] |= (1U << bit);
-						if(q0 & 4U) p2[r0][tile] |= (1U << bit);
-						if(q1 & 1U) p0[r1][tile] |= (1U << bit);
-						if(q1 & 2U) p1[r1][tile] |= (1U << bit);
-						if(q1 & 4U) p2[r1][tile] |= (1U << bit);
-					}
+					p0[tile][r0] |= (m0 & 0xFU) << sh;
+					p1[tile][r0] |= ((m0 >> 4) & 0xFU) << sh;
+					p2[tile][r0] |= ((m0 >> 8) & 0xFU) << sh;
+					p0[tile][r1] |= (m1 & 0xFU) << sh;
+					p1[tile][r1] |= ((m1 >> 4) & 0xFU) << sh;
+					p2[tile][r1] |= ((m1 >> 8) & 0xFU) << sh;
 				}
 			}
-		}
-		for(tile = 0; tile < 4; tile++){
-			for(r = 0; r < 16; r++){
-				memcpy(dp + 40 + tile * 64 + r * 4, &p0[r][tile], 4);
-				memcpy(dp + 296 + tile * 64 + r * 4, &p1[r][tile], 4);
-				memcpy(dp + 552 + tile * 64 + r * 4, &p2[r][tile], 4);
-			}
+			memcpy(dp + 40 + tile * 64, p0[tile], 64);
+			memcpy(dp + 296 + tile * 64, p1[tile], 64);
+			memcpy(dp + 552 + tile * 64, p2[tile], 64);
 		}
 	}
 	if(z7doff > z7bb)
@@ -3328,8 +3344,63 @@ struct MoePromItem {
 	int slab;
 	size_t slaboff;
 	size_t capbytes;
+	size_t stageoff;
+	int staged;
 	MoeExpSrc *src;
 };
+
+typedef struct MoeRepackArg MoeRepackArg;
+struct MoeRepackArg {
+	MoePromItem *batch;
+	unsigned char *stage;
+	int i0;
+	int i1;
+};
+
+static int
+moeneedrepack(const MoeExpSrc *src)
+{
+	return src->kind1 == GPU_Z7_K128 || src->kind3 == GPU_Z7_K128 || src->kind2 == GPU_Z7_K128
+		|| src->kind1 == GPU_D2_5H_K64 || src->kind3 == GPU_D2_5H_K64 || src->kind2 == GPU_D2_5H_K64;
+}
+
+static void
+moerepackone(unsigned char *dst, const MoeExpSrc *src)
+{
+	if(src->kind1 == GPU_Z7_K128)
+		repackz7tile(dst + src->off1, src->d1, src->rows1, src->cols1, src->bb1, src->tb1);
+	else if(src->kind1 == GPU_D2_5H_K64)
+		repackd25hsplit(dst + src->off1, src->d1, src->rows1, src->cols1, src->bb1, src->tb1);
+	else
+		memcpy(dst + src->off1, src->d1, (size_t)src->tb1);
+
+	if(src->kind3 == GPU_Z7_K128)
+		repackz7tile(dst + src->off3, src->d3, src->rows3, src->cols3, src->bb3, src->tb3);
+	else if(src->kind3 == GPU_D2_5H_K64)
+		repackd25hsplit(dst + src->off3, src->d3, src->rows3, src->cols3, src->bb3, src->tb3);
+	else
+		memcpy(dst + src->off3, src->d3, (size_t)src->tb3);
+
+	if(src->kind2 == GPU_Z7_K128)
+		repackz7tile(dst + src->off2, src->d2, src->rows2, src->cols2, src->bb2, src->tb2);
+	else if(src->kind2 == GPU_D2_5H_K64)
+		repackd25hsplit(dst + src->off2, src->d2, src->rows2, src->cols2, src->bb2, src->tb2);
+	else
+		memcpy(dst + src->off2, src->d2, (size_t)src->tb2);
+}
+
+static void*
+moerepackworker(void *v)
+{
+	MoeRepackArg *a = (MoeRepackArg *)v;
+	int i;
+
+	for(i = a->i0; i < a->i1; i++){
+		if(a->batch[i].staged)
+			moerepackone(a->stage + a->batch[i].stageoff, a->batch[i].src);
+	}
+	return NULL;
+}
 
 static int
 moecachepromotebatch(int maxn)
@@ -3338,9 +3409,10 @@ moecachepromotebatch(int maxn)
 	static unsigned char *moestage;
 	static size_t moestagecap;
 	size_t stageused = 0;
-	int nbatch = 0, b, i, tot;
+	int nbatch = 0, nstaged = 0, b, i, tot;
 	cl_int err = CL_SUCCESS;
 
+	z7repacklutinit();
 	if(maxn > MOEPROMBATCH)
 		maxn = MOEPROMBATCH;
 	tot = moecache.nlayers * moecache.nexperts;
@@ -3366,8 +3438,8 @@ moecachepromotebatch(int maxn)
 		int bestidx = -1, bestslot = -1;
 		unsigned int besthit = 0;
 		int bestl = 0, beste = 0;
-		int oldslab = -1, newslab = -1;
-		size_t oldoff = 0, oldcap = 0, newoff = 0, newcap = 0;
+		int oldslab = -1, newslab = -1, staged = 0;
+		size_t oldoff = 0, oldcap = 0, newoff = 0, newcap = 0, stageoff = 0;
 		MoeExpSrc *src;
 
 		pthread_mutex_lock(&moecache.lock);
@@ -3449,51 +3521,19 @@ moecachepromotebatch(int maxn)
 			pthread_mutex_unlock(&moecache.lock);
 		}
 
-		{
-			const void *p1 = src->d1, *p3 = src->d3, *p2 = src->d2;
-			if(src->kind1 == GPU_Z7_K128 || src->kind3 == GPU_Z7_K128 || src->kind2 == GPU_Z7_K128
-			|| src->kind1 == GPU_D2_5H_K64 || src->kind3 == GPU_D2_5H_K64 || src->kind2 == GPU_D2_5H_K64){
-				size_t need = stageused + src->totbytes;
-				if(need > moestagecap){
-					pthread_mutex_lock(&moecache.lock);
-					moecache.slots[bestslot].state = MOESLOTEMPTY;
-					moecache.expslot[bestidx] = -1;
-					pthread_mutex_unlock(&moecache.lock);
-					break;
-				}
-				if(src->kind1 == GPU_Z7_K128){
-					repackz7tile(moestage + stageused + src->off1, src->d1, src->rows1, src->cols1, src->bb1, src->tb1);
-					p1 = moestage + stageused + src->off1;
-				}else if(src->kind1 == GPU_D2_5H_K64){
-					repackd25hsplit(moestage + stageused + src->off1, src->d1, src->rows1, src->cols1, src->bb1, src->tb1);
-					p1 = moestage + stageused + src->off1;
-				}
-				if(src->kind3 == GPU_Z7_K128){
-					repackz7tile(moestage + stageused + src->off3, src->d3, src->rows3, src->cols3, src->bb3, src->tb3);
-					p3 = moestage + stageused + src->off3;
-				}else if(src->kind3 == GPU_D2_5H_K64){
-					repackd25hsplit(moestage + stageused + src->off3, src->d3, src->rows3, src->cols3, src->bb3, src->tb3);
-					p3 = moestage + stageused + src->off3;
-				}
-				if(src->kind2 == GPU_Z7_K128){
-					repackz7tile(moestage + stageused + src->off2, src->d2, src->rows2, src->cols2, src->bb2, src->tb2);
-					p2 = moestage + stageused + src->off2;
-				}else if(src->kind2 == GPU_D2_5H_K64){
-					repackd25hsplit(moestage + stageused + src->off2, src->d2, src->rows2, src->cols2, src->bb2, src->tb2);
-					p2 = moestage + stageused + src->off2;
-				}
-				stageused = need;
-			}
-			err = clEnqueueWriteBuffer(gpuxferq, moeslabs[newslab], CL_FALSE, newoff + src->off1, (size_t)src->tb1, p1, 0, NULL, NULL);
-			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[newslab], CL_FALSE, newoff + src->off3, (size_t)src->tb3, p3, 0, NULL, NULL);
-			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[newslab], CL_FALSE, newoff + src->off2, (size_t)src->tb2, p2, 0, NULL, NULL);
-			if(err != CL_SUCCESS){
+		if(moeneedrepack(src)){
+			size_t need = stageused + src->totbytes;
+			if(need > moestagecap){
 				pthread_mutex_lock(&moecache.lock);
 				moecache.slots[bestslot].state = MOESLOTEMPTY;
 				moecache.expslot[bestidx] = -1;
 				pthread_mutex_unlock(&moecache.lock);
 				break;
 			}
+			stageoff = stageused;
+			stageused = need;
+			staged = 1;
+			nstaged++;
 		}
 
 		batch[nbatch].bestidx = bestidx;
@@ -3501,6 +3541,8 @@ moecachepromotebatch(int maxn)
 		batch[nbatch].slab = newslab;
 		batch[nbatch].slaboff = newoff;
 		batch[nbatch].capbytes = newcap;
+		batch[nbatch].stageoff = stageoff;
+		batch[nbatch].staged = staged;
 		batch[nbatch].src = src;
 		nbatch++;
 	}
@@ -3508,7 +3550,47 @@ moecachepromotebatch(int maxn)
 	if(nbatch == 0)
 		return 0;
 
-	err = clFinish(gpuxferq);
+	if(nstaged > 0){
+		int nthr = nbatch >= 8 ? 8 : (nstaged >= 2 ? nbatch : 1);
+		if(nthr > 1){
+			pthread_t th[8];
+			MoeRepackArg args[8];
+			int t;
+			for(t = 0; t < nthr; t++){
+				args[t].batch = batch;
+				args[t].stage = moestage;
+				args[t].i0 = (t * nbatch) / nthr;
+				args[t].i1 = ((t + 1) * nbatch) / nthr;
+				if(t > 0)
+					pthread_create(&th[t], NULL, moerepackworker, &args[t]);
+			}
+			moerepackworker(&args[0]);
+			for(t = 1; t < nthr; t++)
+				pthread_join(th[t], NULL);
+		} else {
+			MoeRepackArg arg;
+			arg.batch = batch;
+			arg.stage = moestage;
+			arg.i0 = 0;
+			arg.i1 = nbatch;
+			moerepackworker(&arg);
+		}
+	}
+
+	for(b = 0; b < nbatch; b++){
+		MoeExpSrc *src = batch[b].src;
+		if(batch[b].staged){
+			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[batch[b].slab], CL_FALSE,
+				batch[b].slaboff, src->totbytes, moestage + batch[b].stageoff, 0, NULL, NULL);
+		} else {
+			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[batch[b].slab], CL_FALSE, batch[b].slaboff + src->off1, (size_t)src->tb1, src->d1, 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[batch[b].slab], CL_FALSE, batch[b].slaboff + src->off3, (size_t)src->tb3, src->d3, 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[batch[b].slab], CL_FALSE, batch[b].slaboff + src->off2, (size_t)src->tb2, src->d2, 0, NULL, NULL);
+		}
+	}
+
+	if(err == CL_SUCCESS)
+		err = clFinish(gpuxferq);
 	if(err != CL_SUCCESS){
 		for(b = 0; b < nbatch; b++){
 			pthread_mutex_lock(&moecache.lock);
