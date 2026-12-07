@@ -160,7 +160,7 @@ typedef struct ClArg {
 
 static DevBuf scratchx, scratcho1, scratcho2, scratcho3;
 static DevBuf scratchhb1, scratchhb3, scratchhbq8, scratchshout;
-static DevBuf devx, devxb, devmoe, devmoetmp, devhotmoe, devhotxq8, devtokidx, devtokw, devmoejobs, devmoelogits, devshgate, devq, devga, devgb, devgy, devyq8;
+static DevBuf devx, devxb, devmoe, devmoetmp, devhotmoe, devhotxq8, devtokidx, devtokoff, devtokrows, devtokw, devmoejobs, devmoelogits, devshgate, devq, devga, devgb, devgy, devyq8;
 static DevBuf devattnml, devattnacc;
 static DevBuf devidxqk, devqsascores, devqsatopblk, devqsaublk, devqsaumask, devqsaucnt;
 static DevBuf devgdnw, devgdnu, devgdnqdec, devgdnkdec, devgdnqk, devgdnglast;
@@ -3993,10 +3993,27 @@ launchew2kind(cl_kernel k, const char *name, int kind, int outstride, int nrg, i
 	}
 }
 
+static void
+moebuildtokcsr(int ntok, int tottoks, const int *hottoks, int *tokoff, int *tokcur, int *tokrows)
+{
+	int t, r;
+
+	memset(tokoff, 0, (size_t)(ntok + 1) * sizeof(int));
+	for(r = 0; r < tottoks; r++)
+		tokoff[hottoks[r] + 1]++;
+	for(t = 0; t < ntok; t++)
+		tokoff[t + 1] += tokoff[t];
+	memcpy(tokcur, tokoff, (size_t)ntok * sizeof(int));
+	for(r = 0; r < tottoks; r++)
+		tokrows[tokcur[hottoks[r]]++] = r;
+}
+
 void
 gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 {
 	static MoeJobMeta jobs[MOEMAXHOT];
+	static int *hosttokoff, *hosttokcur, *hosttokrows;
+	static int hosttokcap, hostrowcap;
 	GpuModelCfg *m = &gpumodel;
 	int dmodel = moecache.dmodel, moedff = moecache.moedff;
 	int tottoks = moecache.tottoks;
@@ -4007,6 +4024,25 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 
 	if(nhot <= 0 || tottoks <= 0)
 		return;
+
+	if(ntok + 1 > hosttokcap){
+		int ncap = ntok + 1;
+		int *no = realloc(hosttokoff, (size_t)ncap * sizeof(int));
+		int *nc = realloc(hosttokcur, (size_t)ncap * sizeof(int));
+		if(no == NULL || nc == NULL)
+			return;
+		hosttokoff = no;
+		hosttokcur = nc;
+		hosttokcap = ncap;
+	}
+	if(tottoks > hostrowcap){
+		int *nr = realloc(hosttokrows, (size_t)tottoks * sizeof(int));
+		if(nr == NULL)
+			return;
+		hosttokrows = nr;
+		hostrowcap = tottoks;
+	}
+	moebuildtokcsr(ntok, tottoks, moecache.hottoks, hosttokoff, hosttokcur, hosttokrows);
 
 	for(j = 0; j < nhot; j++){
 		MoeHotJob *hj = &moecache.hot[j];
@@ -4044,10 +4080,14 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	devbufensure(&devhotmoe, outbytes, CL_MEM_READ_WRITE);
 	devbufensure(&devmoejobs, (size_t)nhot * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
 	devbufensure(&devtokidx, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
+	devbufensure(&devtokoff, (size_t)(ntok + 1) * sizeof(int), CL_MEM_READ_WRITE);
+	devbufensure(&devtokrows, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devtokw, (size_t)tottoks * sizeof(float), CL_MEM_READ_WRITE);
 
 	err = clEnqueueWriteBuffer(gpuq, devmoejobs.mem, CL_FALSE, 0, (size_t)nhot * sizeof(MoeJobMeta), jobs, 0, NULL, NULL);
 	err |= clEnqueueWriteBuffer(gpuq, devtokidx.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(int), moecache.hottoks, 0, NULL, NULL);
+	err |= clEnqueueWriteBuffer(gpuq, devtokoff.mem, CL_FALSE, 0, (size_t)(ntok + 1) * sizeof(int), hosttokoff, 0, NULL, NULL);
+	err |= clEnqueueWriteBuffer(gpuq, devtokrows.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(int), hosttokrows, 0, NULL, NULL);
 	err |= clEnqueueWriteBuffer(gpuq, devtokw.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(float), moecache.hotwts, 0, NULL, NULL);
 	if(err != CL_SUCCESS){
 		gpuwarn("gpumoeenqueue write", err);
@@ -4119,16 +4159,16 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 		cl_mem shbuf = hasshared ? scratchshout.mem : buf_dummy;
 		gpuprof.bucket = GPROFMOECOMMIT;
 		if(m->hccount > 0){
-			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok), AINT(tottoks) };
+			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
 			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, cgsz, clsz, ca, 12, NULL);
 		} else {
-			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok), AINT(tottoks) };
+			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok) };
 			cllaunch(kscatteraddcommit, "scatteraddcommit", 2, cgsz, clsz, ca, 10, NULL);
 		}
 	} else {
 		size_t agsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
 		size_t alsz[2] = { 256, 1 };
-		ClArg a[] = { AMEM(devhotmoe.mem), AMEM(devmoetmp.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AINT(dmodel), AINT(ntok), AINT(tottoks) };
+		ClArg a[] = { AMEM(devhotmoe.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AINT(dmodel), AINT(ntok) };
 		cllaunch(kscatteraddall, "scatteraddall", 2, agsz, alsz, a, 7, NULL);
 	}
 	if(!gpuprof.active){
