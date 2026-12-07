@@ -135,75 +135,22 @@ topkselect(float *logits, int nvocab, SampleCand *heap, int k)
 	}
 }
 
-static u32int
-toppsample(AISession *s, SampleCand *heap, int k, float temp)
+enum {
+	TOPKMAX = 256,
+};
+
+typedef struct SampleDist SampleDist;
+struct SampleDist {
+	int n;
+	SampleCand c[TOPKMAX];
+};
+
+static void
+topkfromcands(const float *vals, const int *ids, int ncand, SampleCand *heap, int k)
 {
-	float invtemp = 1.0f / temp, maxv = heap[0].v, sum = 0.0f;
-	float topp = s->config.topp, cum = 0.0f, r, acc = 0.0f;
-	int i, keep = k;
+	int i, j;
+	SampleCand tmp;
 
-	for(i = 0; i < k; i++){
-		heap[i].v = (float)exp((double)((heap[i].v - maxv) * invtemp));
-		sum += heap[i].v;
-	}
-	if(topp <= 0.0f || topp > 1.0f)
-		topp = 1.0f;
-	if(topp < 1.0f){
-		float cutoff = topp * sum;
-		for(i = 0; i < k; i++){
-			cum += heap[i].v;
-			keep = i + 1;
-			if(cum >= cutoff)
-				break;
-		}
-	} else {
-		cum = sum;
-	}
-	r = rngnextf(s) * cum;
-	for(i = 0; i < keep; i++){
-		acc += heap[i].v;
-		if(acc >= r)
-			return heap[i].id;
-	}
-	return heap[keep - 1].id;
-}
-
-static u32int
-samplelogits(AISession *s, float *logits)
-{
-	int nvocab = s->ai->nvocab, k = s->config.topk;
-	float temp = s->config.°;
-	SampleCand stackbuf[256], *heap;
-	u32int tok;
-
-	applyreppen(s, logits, nvocab);
-	if(temp <= 0.0f || k == 1)
-		return argmaxlogits(logits, nvocab);
-	if(k <= 0)
-		k = 256;
-	if(k > nvocab)
-		k = nvocab;
-	heap = (k <= nelem(stackbuf)) ? stackbuf : malloc((ulong)k * sizeof(SampleCand));
-	if(heap == nil)
-		return argmaxlogits(logits, nvocab);
-	topkselect(logits, nvocab, heap, k);
-	tok = toppsample(s, heap, k, temp);
-	if(heap != stackbuf)
-		free(heap);
-	return tok;
-}
-
-static u32int
-samplegputopk(AISession *s, const float *vals, const int *ids, int ncand)
-{
-	int i, j, k = s->config.topk;
-	float temp = s->config.°;
-	SampleCand heap[256], tmp;
-
-	if(k <= 0 || k > ncand)
-		k = ncand;
-	if(k > nelem(heap))
-		k = nelem(heap);
 	for(i = 0; i < k; i++){
 		heap[i].v = vals[i];
 		heap[i].id = (u32int)ids[i];
@@ -226,9 +173,159 @@ samplegputopk(AISession *s, const float *vals, const int *ids, int ncand)
 		}
 		heap[j + 1] = tmp;
 	}
+}
+
+static void
+toppdist(AISession *s, const SampleCand *heap, int k, float temp, SampleDist *out)
+{
+	float invtemp = 1.0f / temp, maxv = heap[0].v, sum = 0.0f;
+	float topp = s->config.topp, cum = 0.0f, inv;
+	int i, keep = k;
+
+	assert(k > 0 && k <= TOPKMAX);
+	for(i = 0; i < k; i++){
+		out->c[i].id = heap[i].id;
+		out->c[i].v = (float)exp((double)((heap[i].v - maxv) * invtemp));
+		sum += out->c[i].v;
+	}
+	if(topp <= 0.0f || topp > 1.0f)
+		topp = 1.0f;
+	if(topp < 1.0f){
+		float cutoff = topp * sum;
+		for(i = 0; i < k; i++){
+			cum += out->c[i].v;
+			keep = i + 1;
+			if(cum >= cutoff)
+				break;
+		}
+	} else {
+		cum = sum;
+	}
+	inv = (cum > 0.0f) ? (1.0f / cum) : 0.0f;
+	for(i = 0; i < keep; i++)
+		out->c[i].v *= inv;
+	out->n = keep;
+}
+
+static u32int
+distsample(AISession *s, const SampleDist *d)
+{
+	float r = rngnextf(s), acc = 0.0f;
+	int i;
+
+	assert(d->n > 0);
+	for(i = 0; i < d->n; i++){
+		acc += d->c[i].v;
+		if(acc >= r)
+			return d->c[i].id;
+	}
+	return d->c[d->n - 1].id;
+}
+
+static float
+distprob(const SampleDist *d, u32int id)
+{
+	int i;
+
+	for(i = 0; i < d->n; i++){
+		if(d->c[i].id == id)
+			return d->c[i].v;
+	}
+	return 0.0f;
+}
+
+static int
+specaccept(AISession *s, u32int dtok, const SampleDist *q, const SampleDist *p, u32int *outtok)
+{
+	float pd = distprob(p, dtok), qd = distprob(q, dtok);
+	float rsum = 0.0f, r, acc = 0.0f;
+	float rw[TOPKMAX];
+	int i;
+
+	if(qd > 0.0f && (pd >= qd || rngnextf(s) * qd <= pd))
+		return 1;
+	for(i = 0; i < p->n; i++){
+		float diff = p->c[i].v - distprob(q, p->c[i].id);
+		rw[i] = (diff > 0.0f) ? diff : 0.0f;
+		rsum += rw[i];
+	}
+	if(rsum <= 0.0f){
+		*outtok = distsample(s, p);
+		return 0;
+	}
+	r = rngnextf(s) * rsum;
+	for(i = 0; i < p->n; i++){
+		acc += rw[i];
+		if(acc >= r){
+			*outtok = p->c[i].id;
+			return 0;
+		}
+	}
+	*outtok = p->c[p->n - 1].id;
+	return 0;
+}
+
+static void
+distfromlogits(AISession *s, float *logits, int nvocab, int applyrep, SampleDist *out)
+{
+	int k = s->config.topk;
+	SampleCand heap[TOPKMAX];
+
+	if(applyrep)
+		applyreppen(s, logits, nvocab);
+	if(k <= 0 || k > TOPKMAX)
+		k = TOPKMAX;
+	if(k > nvocab)
+		k = nvocab;
+	topkselect(logits, nvocab, heap, k);
+	toppdist(s, heap, k, s->config.°, out);
+}
+
+static void
+distfromgpu(AISession *s, const float *vals, const int *ids, int ncand, SampleDist *out)
+{
+	int k = s->config.topk;
+	SampleCand heap[TOPKMAX];
+
+	if(k <= 0 || k > ncand)
+		k = ncand;
+	if(k > TOPKMAX)
+		k = TOPKMAX;
+	topkfromcands(vals, ids, ncand, heap, k);
+	toppdist(s, heap, k, s->config.°, out);
+}
+
+static u32int
+samplelogits(AISession *s, float *logits)
+{
+	int nvocab = s->ai->nvocab, k = s->config.topk;
+	float temp = s->config.°;
+	SampleDist d;
+
+	applyreppen(s, logits, nvocab);
+	if(temp <= 0.0f || k == 1)
+		return argmaxlogits(logits, nvocab);
+	distfromlogits(s, logits, nvocab, 0, &d);
+	return distsample(s, &d);
+}
+
+static u32int
+samplegputopk(AISession *s, const float *vals, const int *ids, int ncand)
+{
+	int k = s->config.topk;
+	float temp = s->config.°;
+	SampleCand heap[TOPKMAX];
+	SampleDist d;
+
+	if(k <= 0 || k > ncand)
+		k = ncand;
+	if(k > TOPKMAX)
+		k = TOPKMAX;
+	topkfromcands(vals, ids, ncand, heap, k);
 	if(temp <= 0.0f || k == 1)
 		return heap[0].id;
-	return toppsample(s, heap, k, temp);
+	toppdist(s, heap, k, temp, &d);
+	return distsample(s, &d);
 }
 
 static u32int
@@ -514,13 +611,16 @@ mtpidxsync(AISession *s, int restore)
 }
 
 static int
-mtpdraft(AISession *s, u32int *tok, int k)
+mtpdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 {
 	AI *ai = s->ai;
 	vlong hdim = mtphdim(ai);
 	float hcurbuf[2048], hnextbuf[2048], *hcur, *hnext, cump = 1.0f, p1 = 1.0f;
 	float taueff = 0.45f * (1.25f - 0.5f * s->mtp_ema_acc);
-	int usegpuarg = (gpu.mtpready != nil && gpu.mtpready(s));
+	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
+	int mtpgpu = (gpu.mtpready != nil && gpu.mtpready(s));
+	int usegpuarg = (!stochastic && mtpgpu);
+	int usegputopk = (stochastic && mtpgpu && s->config.topk > 1 && s->config.topk <= 64);
 	u32int pend, sstart, dtok;
 	int d, ndraft = 0, saved = 0;
 
@@ -549,13 +649,20 @@ mtpdraft(AISession *s, u32int *tok, int k)
 			mtpidxsync(s, 0);
 			saved = 1;
 		}
-		pool.gpuargmax = usegpuarg;
+		pool.gpuargmax = usegpuarg ? 1 : usegputopk ? 2 : 0;
 		pool.gpuwantp1 = usegpuarg && wantp1;
 		mtprun(s, &tok[d], 1, s->mtp_pos + d, hcur, hnext, 0);
 		pool.gpuargmax = 0;
 		pool.gpuwantp1 = 0;
 
-		if(usegpuarg){
+		if(stochastic){
+			if(usegputopk)
+				distfromgpu(s, pool.gputopkv, pool.gputopki, 256, &qdist[d]);
+			else
+				distfromlogits(s, (float*)s->state.logits.data, (int)ai->nvocab, 0, &qdist[d]);
+			dtok = distsample(s, &qdist[d]);
+			p1 = distprob(&qdist[d], dtok);
+		} else if(usegpuarg){
 			dtok = (u32int)pool.gpuargmaxout[0];
 			p1 = pool.gpup1out;
 		} else {
@@ -609,13 +716,14 @@ gdnrollback(AISession *s, int ncommit)
 }
 
 static int
-mtpverifycommit(AISession *s, u32int *tok, int ndraft)
+mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft)
 {
 	AI *ai = s->ai;
 	vlong hdim = mtphdim(ai);
 	int d, nacc = 0, hiteos = 0, ncommit;
 	int nextbypass = indraftgap(ai, s->draftvocab, tok[0]);
-	int usegpuarg = (s->config.° <= 0.0f && s->config.reppen <= 1.0f && gpu.spineready != nil && gpu.spineready(s));
+	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
+	int usegpuarg = (!stochastic && s->config.° <= 0.0f && s->config.reppen <= 1.0f && gpu.spineready != nil && gpu.spineready(s));
 	int usegputopk = (!usegpuarg && s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64 && gpu.spineready != nil && gpu.spineready(s));
 	u32int target;
 	float *href, *hsrc;
@@ -635,15 +743,28 @@ mtpverifycommit(AISession *s, u32int *tok, int ndraft)
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;
 	for(d = 0; d < ndraft; d++){
-		if(usegpuarg)
-			target = (u32int)pool.gpuargmaxout[d];
-		else if(usegputopk)
-			target = samplegputopk(s, pool.gputopkv + d * 256, pool.gputopki + d * 256, 256);
-		else
-			target = samplelogits(s, s->verify_logits + (vlong)d * ai->nvocab);
+		int accepted;
+		if(stochastic){
+			SampleDist pdist;
+			if(usegputopk)
+				distfromgpu(s, pool.gputopkv + d * 256, pool.gputopki + d * 256, 256, &pdist);
+			else
+				distfromlogits(s, s->verify_logits + (vlong)d * ai->nvocab, (int)ai->nvocab, 1, &pdist);
+			accepted = specaccept(s, tok[1 + d], &qdist[d], &pdist, &target);
+			if(accepted)
+				target = tok[1 + d];
+		} else {
+			if(usegpuarg)
+				target = (u32int)pool.gpuargmaxout[d];
+			else if(usegputopk)
+				target = samplegputopk(s, pool.gputopkv + d * 256, pool.gputopki + d * 256, 256);
+			else
+				target = samplelogits(s, s->verify_logits + (vlong)d * ai->nvocab);
+			accepted = (target == tok[1 + d]);
+		}
 		if(indraftgap(ai, s->draftvocab, target))
 			nextbypass = 1;
-		if(target == tok[1 + d]){
+		if(accepted){
 			s->mtp_queue[s->mtp_qtail++] = tok[1 + d];
 			s->mtp_accepted_pos[d]++;
 			nacc++;
@@ -708,6 +829,7 @@ aistep(AISession *s)
 {
 	AI *ai = s->ai;
 	u32int tok[MTP_MAX_DRAFT + 1];
+	SampleDist qdist[MTP_MAX_DRAFT];
 	int usemtp, k, ndraft;
 
 	assert(s != nil && s->pos > 0 && s->pos < ai->maxseq);
@@ -737,8 +859,8 @@ aistep(AISession *s)
 		return (vlong)tok[0];
 	}
 
-	ndraft = mtpdraft(s, tok, k);
-	if(ndraft < 0 || mtpverifycommit(s, tok, ndraft) < 0)
+	ndraft = mtpdraft(s, tok, qdist, k);
+	if(ndraft < 0 || mtpverifycommit(s, tok, qdist, ndraft) < 0)
 		return -1;
 	return (vlong)tok[0];
 }
