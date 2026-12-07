@@ -1,6 +1,6 @@
 </$objtype/mkfile
 
-TARG=safetensors configgen infer fs infer2 rp
+TARG=safetensors configgen infer fs infer2
 
 HFILES=\
 	dat.h\
@@ -51,5 +51,3 @@ $O.fs: $FS_OFILES
 $O.infer2: infer.$O
 	$LD $LDFLAGS -o $target infer.$O
 
-$O.rp: rp.$O
-	$LD $LDFLAGS -o $target rp.$O

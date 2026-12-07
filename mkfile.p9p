@@ -9,7 +9,7 @@ CFLAGS=-O3 -I.p9p -I. -fno-strict-aliasing $ARCHFLAGS $GPUFLAGS
 P9PFLAGS=$CFLAGS -include port_p9p.h
 SED=sed -e 's/\x27°\x27/0x00B0/g' -e 's/\([.>,[:space:]]\)°/\1temp/g' -e 's/<json\.h>/"json_p9p.h"/' -e 's/file->qid/file->dir.qid/g' -e 's/pack[[:space:]]on/pack(push,1)/g' -e 's/pack[[:space:]]off/pack(pop)/g'
 
-TARG=p9.safetensors p9.infer p9.fs p9.infer2 p9.rp p9.gem
+TARG=p9.safetensors p9.infer p9.fs p9.infer2 p9.gem
 
 all:V: $TARG
 
@@ -99,11 +99,9 @@ p9.fs: fs.o prefix.o $ENGINE
 p9.infer2: infer.o
 	$LD -o $target $prereq -lm
 
-p9.rp: rp.o
-	$LD -o $target $prereq -lm
-
 p9.gem: gem.o
 	$LD -o $target $prereq -lm
 
 clean:V:
-	rm -rf .p9p *.o p9.safetensors p9.infer p9.fs p9.infer2 p9.rp p9.gem p9.configgen
+	rm -rf .p9p *.o p9.safetensors p9.infer p9.fs p9.infer2 p9.gem p9.configgen
+
