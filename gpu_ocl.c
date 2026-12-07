@@ -101,6 +101,8 @@ static cl_kernel kgatherq8all;
 static cl_kernel kscatteraddall;
 static cl_kernel kscatteraddcommit;
 static cl_kernel khcscatteraddcommit;
+static cl_kernel krepackz7inplace;
+static cl_kernel krepackd25hinplace;
 static cl_kernel k_vec_add_scaled;
 static cl_kernel kgrz7ew13, kgrz7ew13sw, kgrz7ew2, kgrd25hew13, kgrd25hew13sw, kgrd25hew2;
 static cl_kernel kgrq4ew13, kgrq4ew13sw, kgrq4ew2, kgrq8ew13, kgrq8ew13sw, kgrq8ew2;
@@ -534,6 +536,8 @@ initkernels(void)
 		{ &kscatteraddall,         "scatteraddall", 0 },
 		{ &kscatteraddcommit,      "scatteraddcommit", 0 },
 		{ &khcscatteraddcommit,    "hcscatteraddcommit", 0 },
+		{ &krepackz7inplace,       "repackz7inplace", 0 },
+		{ &krepackd25hinplace,     "repackd25hinplace", 0 },
 		{ &k_vec_add_scaled,       "vec_add_scaled", 0 },
 		{ &kgrz7ew13,              "groupedz7ew13", 1 },
 		{ &kgrz7ew13sw,            "groupedz7ew13sw", 1 },
@@ -3057,101 +3061,33 @@ alignupsz(size_t v, size_t a)
 	return (v + a - 1) & ~(a - 1);
 }
 
-static uint16_t z7repacklut[4096];
-static int z7lutready;
-
-static void
-z7repacklutinit(void)
+static cl_int
+moerepackgpu(cl_mem slab, size_t off, int kind, int rows, int cols)
 {
-	int v, c;
+	cl_kernel k;
+	cl_ulong boff = (cl_ulong)off;
+	int nblk;
+	size_t gsz, lsz = 64;
+	cl_int err;
 
-	if(z7lutready)
-		return;
-	for(v = 0; v < 4096; v++){
-		uint16_t m = 0;
-		for(c = 0; c < 4; c++){
-			uint32_t q = ((uint32_t)v >> (c * 3)) & 7U;
-			if(q & 1U) m |= (uint16_t)(1U << c);
-			if(q & 2U) m |= (uint16_t)(1U << (c + 4));
-			if(q & 4U) m |= (uint16_t)(1U << (c + 8));
-		}
-		z7repacklut[v] = m;
+	if(kind == GPU_Z7_K128){
+		k = krepackz7inplace;
+		nblk = (rows >> 4) * (cols >> 7);
+	} else if(kind == GPU_D2_5H_K64){
+		k = krepackd25hinplace;
+		nblk = (rows >> 4) * (cols >> 6);
+	} else {
+		return CL_SUCCESS;
 	}
-	z7lutready = 1;
-}
-
-static void
-repackz7tile(unsigned char *dst, const unsigned char *src, int rows, int cols, long long z7bb, long long z7tb)
-{
-	long long nblk = (long long)(rows >> 4) * (long long)(cols >> 7);
-	long long z7doff = (z7bb + 63) & ~63LL;
-	long long dbytes = z7tb - z7doff;
-	long long b;
-
-	for(b = 0; b < nblk; b++){
-		const unsigned char *zp = src + b * 808LL;
-		unsigned char *dp = dst + b * 808LL;
-		uint32_t p0[4][16], p1[4][16], p2[4][16];
-		int tile, s, pr;
-
-		memcpy(dp, zp, 40);
-		memset(p0, 0, sizeof(p0));
-		memset(p1, 0, sizeof(p1));
-		memset(p2, 0, sizeof(p2));
-		for(tile = 0; tile < 4; tile++){
-			for(s = 0; s < 8; s++){
-				const unsigned char *zsp = zp + 40 + (tile * 8 + s) * 24;
-				int sh = s * 4;
-				for(pr = 0; pr < 8; pr++){
-					uint32_t v24 = (uint32_t)zsp[pr * 3] | ((uint32_t)zsp[pr * 3 + 1] << 8) | ((uint32_t)zsp[pr * 3 + 2] << 16);
-					uint32_t m0 = z7repacklut[v24 & 0xFFFU];
-					uint32_t m1 = z7repacklut[(v24 >> 12) & 0xFFFU];
-					int r0 = pr * 2, r1 = r0 + 1;
-					p0[tile][r0] |= (m0 & 0xFU) << sh;
-					p1[tile][r0] |= ((m0 >> 4) & 0xFU) << sh;
-					p2[tile][r0] |= ((m0 >> 8) & 0xFU) << sh;
-					p0[tile][r1] |= (m1 & 0xFU) << sh;
-					p1[tile][r1] |= ((m1 >> 4) & 0xFU) << sh;
-					p2[tile][r1] |= ((m1 >> 8) & 0xFU) << sh;
-				}
-			}
-			memcpy(dp + 40 + tile * 64, p0[tile], 64);
-			memcpy(dp + 296 + tile * 64, p1[tile], 64);
-			memcpy(dp + 552 + tile * 64, p2[tile], 64);
-		}
-	}
-	if(z7doff > z7bb)
-		memset(dst + z7bb, 0, (size_t)(z7doff - z7bb));
-	if(dbytes > 0)
-		memcpy(dst + z7doff, src + z7doff, (size_t)dbytes);
-}
-
-static void
-repackd25hsplit(unsigned char *dst, const unsigned char *src, int rows, int cols, long long bb, long long tb)
-{
-	long long nblk = (long long)(rows >> 4) * (long long)(cols >> 6);
-	long long doff = (bb + 63) & ~63LL;
-	long long dbytes = tb - doff;
-	long long b;
-
-	for(b = 0; b < nblk; b++){
-		const unsigned char *sp = src + b * 336LL;
-		unsigned char *dp = dst + b * 336LL;
-		uint32_t *sgdst = (uint32_t *)(dp + 16);
-		unsigned char *idxdst = dp + 80;
-		int s;
-
-		memcpy(dp, sp, 16);
-		for(s = 0; s < 16; s++){
-			const unsigned char *step = sp + 16 + s * 20;
-			memcpy(idxdst + s * 16, step, 16);
-			memcpy(sgdst + s, step + 16, 4);
-		}
-	}
-	if(doff > bb)
-		memset(dst + bb, 0, (size_t)(doff - bb));
-	if(dbytes > 0)
-		memcpy(dst + doff, src + doff, (size_t)dbytes);
+	if(k == NULL || nblk <= 0)
+		return CL_SUCCESS;
+	gsz = (((size_t)nblk + 3UL) / 4UL) * 64UL;
+	err = clSetKernelArg(k, 0, sizeof(cl_mem), &slab);
+	err |= clSetKernelArg(k, 1, sizeof(cl_ulong), &boff);
+	err |= clSetKernelArg(k, 2, sizeof(int), &nblk);
+	if(err != CL_SUCCESS)
+		return err;
+	return clEnqueueNDRangeKernel(gpuxferq, k, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
 }
 
 static void
@@ -3344,102 +3280,26 @@ struct MoePromItem {
 	int slab;
 	size_t slaboff;
 	size_t capbytes;
-	size_t stageoff;
-	int staged;
 	MoeExpSrc *src;
 };
-
-typedef struct MoeRepackArg MoeRepackArg;
-struct MoeRepackArg {
-	MoePromItem *batch;
-	unsigned char *stage;
-	int i0;
-	int i1;
-};
-
-static int
-moeneedrepack(const MoeExpSrc *src)
-{
-	return src->kind1 == GPU_Z7_K128 || src->kind3 == GPU_Z7_K128 || src->kind2 == GPU_Z7_K128
-		|| src->kind1 == GPU_D2_5H_K64 || src->kind3 == GPU_D2_5H_K64 || src->kind2 == GPU_D2_5H_K64;
-}
-
-static void
-moerepackone(unsigned char *dst, const MoeExpSrc *src)
-{
-	if(src->kind1 == GPU_Z7_K128)
-		repackz7tile(dst + src->off1, src->d1, src->rows1, src->cols1, src->bb1, src->tb1);
-	else if(src->kind1 == GPU_D2_5H_K64)
-		repackd25hsplit(dst + src->off1, src->d1, src->rows1, src->cols1, src->bb1, src->tb1);
-	else
-		memcpy(dst + src->off1, src->d1, (size_t)src->tb1);
-
-	if(src->kind3 == GPU_Z7_K128)
-		repackz7tile(dst + src->off3, src->d3, src->rows3, src->cols3, src->bb3, src->tb3);
-	else if(src->kind3 == GPU_D2_5H_K64)
-		repackd25hsplit(dst + src->off3, src->d3, src->rows3, src->cols3, src->bb3, src->tb3);
-	else
-		memcpy(dst + src->off3, src->d3, (size_t)src->tb3);
-
-	if(src->kind2 == GPU_Z7_K128)
-		repackz7tile(dst + src->off2, src->d2, src->rows2, src->cols2, src->bb2, src->tb2);
-	else if(src->kind2 == GPU_D2_5H_K64)
-		repackd25hsplit(dst + src->off2, src->d2, src->rows2, src->cols2, src->bb2, src->tb2);
-	else
-		memcpy(dst + src->off2, src->d2, (size_t)src->tb2);
-}
-
-static void*
-moerepackworker(void *v)
-{
-	MoeRepackArg *a = (MoeRepackArg *)v;
-	int i;
-
-	for(i = a->i0; i < a->i1; i++){
-		if(a->batch[i].staged)
-			moerepackone(a->stage + a->batch[i].stageoff, a->batch[i].src);
-	}
-	return NULL;
-}
 
 static int
 moecachepromotebatch(int maxn)
 {
 	MoePromItem batch[MOEPROMBATCH];
-	static unsigned char *moestage;
-	static size_t moestagecap;
-	size_t stageused = 0;
-	int nbatch = 0, nstaged = 0, b, i, tot;
+	int nbatch = 0, b, i, tot;
 	cl_int err = CL_SUCCESS;
 
-	z7repacklutinit();
 	if(maxn > MOEPROMBATCH)
 		maxn = MOEPROMBATCH;
 	tot = moecache.nlayers * moecache.nexperts;
-	{
-		size_t maxexp = 0;
-		for(i = 0; i < tot; i++){
-			if(moecache.srcs[i].supported && moecache.srcs[i].totbytes > maxexp)
-				maxexp = moecache.srcs[i].totbytes;
-		}
-		if(maxexp > 0){
-			size_t needcap = (size_t)maxn * maxexp;
-			if(needcap > moestagecap){
-				unsigned char *nb = realloc(moestage, needcap);
-				if(nb == NULL)
-					return 0;
-				moestage = nb;
-				moestagecap = needcap;
-			}
-		}
-	}
 
 	for(b = 0; b < maxn; b++){
 		int bestidx = -1, bestslot = -1;
 		unsigned int besthit = 0;
 		int bestl = 0, beste = 0;
-		int oldslab = -1, newslab = -1, staged = 0;
-		size_t oldoff = 0, oldcap = 0, newoff = 0, newcap = 0, stageoff = 0;
+		int oldslab = -1, newslab = -1;
+		size_t oldoff = 0, oldcap = 0, newoff = 0, newcap = 0;
 		MoeExpSrc *src;
 
 		pthread_mutex_lock(&moecache.lock);
@@ -3521,28 +3381,11 @@ moecachepromotebatch(int maxn)
 			pthread_mutex_unlock(&moecache.lock);
 		}
 
-		if(moeneedrepack(src)){
-			size_t need = stageused + src->totbytes;
-			if(need > moestagecap){
-				pthread_mutex_lock(&moecache.lock);
-				moecache.slots[bestslot].state = MOESLOTEMPTY;
-				moecache.expslot[bestidx] = -1;
-				pthread_mutex_unlock(&moecache.lock);
-				break;
-			}
-			stageoff = stageused;
-			stageused = need;
-			staged = 1;
-			nstaged++;
-		}
-
 		batch[nbatch].bestidx = bestidx;
 		batch[nbatch].bestslot = bestslot;
 		batch[nbatch].slab = newslab;
 		batch[nbatch].slaboff = newoff;
 		batch[nbatch].capbytes = newcap;
-		batch[nbatch].stageoff = stageoff;
-		batch[nbatch].staged = staged;
 		batch[nbatch].src = src;
 		nbatch++;
 	}
@@ -3550,43 +3393,16 @@ moecachepromotebatch(int maxn)
 	if(nbatch == 0)
 		return 0;
 
-	if(nstaged > 0){
-		int nthr = nbatch >= 8 ? 8 : (nstaged >= 2 ? nbatch : 1);
-		if(nthr > 1){
-			pthread_t th[8];
-			MoeRepackArg args[8];
-			int t;
-			for(t = 0; t < nthr; t++){
-				args[t].batch = batch;
-				args[t].stage = moestage;
-				args[t].i0 = (t * nbatch) / nthr;
-				args[t].i1 = ((t + 1) * nbatch) / nthr;
-				if(t > 0)
-					pthread_create(&th[t], NULL, moerepackworker, &args[t]);
-			}
-			moerepackworker(&args[0]);
-			for(t = 1; t < nthr; t++)
-				pthread_join(th[t], NULL);
-		} else {
-			MoeRepackArg arg;
-			arg.batch = batch;
-			arg.stage = moestage;
-			arg.i0 = 0;
-			arg.i1 = nbatch;
-			moerepackworker(&arg);
-		}
-	}
-
 	for(b = 0; b < nbatch; b++){
 		MoeExpSrc *src = batch[b].src;
-		if(batch[b].staged){
-			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[batch[b].slab], CL_FALSE,
-				batch[b].slaboff, src->totbytes, moestage + batch[b].stageoff, 0, NULL, NULL);
-		} else {
-			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[batch[b].slab], CL_FALSE, batch[b].slaboff + src->off1, (size_t)src->tb1, src->d1, 0, NULL, NULL);
-			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[batch[b].slab], CL_FALSE, batch[b].slaboff + src->off3, (size_t)src->tb3, src->d3, 0, NULL, NULL);
-			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[batch[b].slab], CL_FALSE, batch[b].slaboff + src->off2, (size_t)src->tb2, src->d2, 0, NULL, NULL);
-		}
+		cl_mem slab = moeslabs[batch[b].slab];
+		size_t base = batch[b].slaboff;
+		err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off1, (size_t)src->tb1, src->d1, 0, NULL, NULL);
+		err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off3, (size_t)src->tb3, src->d3, 0, NULL, NULL);
+		err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off2, (size_t)src->tb2, src->d2, 0, NULL, NULL);
+		err |= moerepackgpu(slab, base + src->off1, src->kind1, src->rows1, src->cols1);
+		err |= moerepackgpu(slab, base + src->off3, src->kind3, src->rows3, src->cols3);
+		err |= moerepackgpu(slab, base + src->off2, src->kind2, src->rows2, src->cols2);
 	}
 
 	if(err == CL_SUCCESS)
