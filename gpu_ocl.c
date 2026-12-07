@@ -99,6 +99,8 @@ static cl_kernel kattncorereduce;
 static size_t attnflashmaxwg = 512;
 static cl_kernel kgatherq8all;
 static cl_kernel kscatteraddall;
+static cl_kernel kscatteraddcommit;
+static cl_kernel khcscatteraddcommit;
 static cl_kernel k_vec_add_scaled;
 static cl_kernel kgrz7ew13, kgrz7ew2, kgrd25hew13, kgrd25hew2;
 static cl_kernel kgrq4ew13, kgrq4ew2, kgrq8ew13, kgrq8ew2;
@@ -526,6 +528,8 @@ initkernels(void)
 		{ &kattncorereduce,        "attncorereduce", 0 },
 		{ &kgatherq8all,           "gatherq8all", 0 },
 		{ &kscatteraddall,         "scatteraddall", 0 },
+		{ &kscatteraddcommit,      "scatteraddcommit", 0 },
+		{ &khcscatteraddcommit,    "hcscatteraddcommit", 0 },
 		{ &k_vec_add_scaled,       "vec_add_scaled", 0 },
 		{ &kgrz7ew13,              "groupedz7ew13", 1 },
 		{ &kgrz7ew2,               "groupedz7ew2", 1 },
@@ -3942,7 +3946,19 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	if(mask2 & (1 << GPU_Q8_K64))
 		launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, nhot);
 
-	{
+	if(commit){
+		size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
+		size_t clsz[2] = { 256, 1 };
+		cl_mem shbuf = hasshared ? scratchshout.mem : buf_dummy;
+		gpuprof.bucket = GPROFMOECOMMIT;
+		if(m->hccount > 0){
+			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok), AINT(tottoks) };
+			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, cgsz, clsz, ca, 12, NULL);
+		} else {
+			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok), AINT(tottoks) };
+			cllaunch(kscatteraddcommit, "scatteraddcommit", 2, cgsz, clsz, ca, 10, NULL);
+		}
+	} else {
 		size_t agsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
 		size_t alsz[2] = { 256, 1 };
 		ClArg a[] = { AMEM(devhotmoe.mem), AMEM(devmoetmp.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AINT(dmodel), AINT(ntok), AINT(tottoks) };
@@ -3951,20 +3967,6 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	if(!gpuprof.active){
 		clEnqueueMarkerWithWaitList(gpuq, 0, NULL, &moeprof.ev1[moeprof.head]);
 		moeprof.head = (moeprof.head + 1) & (MOEPROFCAP - 1);
-	}
-	if(commit){
-		size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
-		size_t clsz[2] = { 256, 1 };
-		cl_mem shbuf = hasshared ? scratchshout.mem : buf_dummy;
-		int czero = 0, cone = 1;
-		gpuprof.bucket = GPROFMOECOMMIT;
-		if(m->hccount > 0){
-			ClArg ca[] = { AMEM(devx.mem), AMEM(buf_dummy), AMEM(devhotmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(czero), AINT(cone), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
-			cllaunch(k_hc_vec_add_moe_shared, "hc_vec_add_moe_shared", 2, cgsz, clsz, ca, 12, NULL);
-		} else {
-			ClArg ca[] = { AMEM(devx.mem), AMEM(buf_dummy), AMEM(devhotmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(czero), AINT(cone), AINT(dmodel), AINT(ntok) };
-			cllaunch(k_vec_add_moe_shared, "vec_add_moe_shared", 2, cgsz, clsz, ca, 10, NULL);
-		}
 	}
 
 	pthread_mutex_unlock(&gpulock);
