@@ -120,6 +120,7 @@ static cl_kernel k_hc_mix_reduce_quant;
 static cl_kernel k_hc_inject_add;
 static cl_kernel kq8hcinjt1;
 static cl_kernel kq8hcinjt8xmx;
+static cl_kernel kmoegatef32t16;
 static cl_kernel kq8pairskt1;
 static cl_kernel kq8pairskt8xmx;
 static cl_kernel k_hc_vec_add_moe_shared;
@@ -569,6 +570,7 @@ initkernels(void)
 		{ &k_hc_inject_add,          "hc_inject_add", 0 },
 		{ &kq8hcinjt1,               "q8hcinjt1", 0 },
 		{ &kq8hcinjt8xmx,            "q8hcinjt8xmx", 0 },
+		{ &kmoegatef32t16,           "moegatef32t16", 0 },
 		{ &kq8pairskt1,              "q8pairskt1", 0 },
 		{ &kq8pairskt8xmx,           "q8pairskt8xmx", 0 },
 		{ &k_hc_vec_add_moe_shared,  "hc_vec_add_moe_shared", 0 },
@@ -2329,7 +2331,16 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		devbufensure(&devmoelogits, lbytes, CL_MEM_READ_WRITE);
 		devbufensure(&devshgate, gbytes, CL_MEM_READ_WRITE);
 		gpuprof.bucket = GPROFMOECOMMIT;
-		{
+		if(ntok >= 8 && (m->dmodel & 63) == 0){
+			int nrows = m->nexperts + (hasshg ? 1 : 0);
+			size_t tgsz[2] = { (size_t)((nrows + 3) >> 2) * 16UL, 4UL * (size_t)((ntok + 15) >> 4) };
+			size_t tlsz[2] = { 16UL, 4UL };
+			ClArg a[] = {
+				AMEM(devmoelogits.mem), AMEM(devshgate.mem), AMEM(wg), AMEM(wsh), AMEM(devxb.mem),
+				AINT(m->nexperts), AINT(m->dmodel), AINT(hasshg), AINT(ntok),
+			};
+			cllaunch(kmoegatef32t16, "moegatef32t16", 2, tgsz, tlsz, a, 9, NULL);
+		} else {
 			ClArg a[] = {
 				AMEM(devmoelogits.mem), AMEM(devshgate.mem), AMEM(wg), AMEM(wsh), AMEM(devxb.mem),
 				AINT(m->nexperts), AINT(m->dmodel), AINT(hasshg),
