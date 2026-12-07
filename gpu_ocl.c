@@ -3360,37 +3360,259 @@ struct MoePromItem {
 	MoeExpSrc *src;
 };
 
+typedef struct MoePromCand MoePromCand;
+struct MoePromCand {
+	int idx;
+	unsigned int hits;
+};
+
+enum {
+	MOEPINBYTES = 32 * 1024 * 1024,
+	MOEPINBUFS = 2,
+};
+
+static struct {
+	cl_mem pinbuf[MOEPINBUFS];
+	unsigned char *pinptr[MOEPINBUFS];
+	int pininit;
+} moeprom;
+
+/*
+ * Persistently mapped CL_MEM_ALLOC_HOST_PTR staging buffers hit ~13.2 GB/s PCIe
+ * on Arc B580 vs ~8-11 GB/s for unpinned mmap pointers (NEO stages unpinned host
+ * pointers synchronously) and ~6.8 GB/s for CL_MEM_USE_HOST_PTR. Running gpuxferq
+ * concurrently with gpuq compute/reads was rejected: NEO contends the two queues
+ * on Arc B580 (promo slowed 608 -> 1434 ms and GPU phases regressed +414 ms).
+ */
 static int
-moecachepromotebatch(int maxn)
+moepininit(void)
 {
-	MoePromItem batch[MOEPROMBATCH];
-	int nbatch = 0, b, i, tot;
-	cl_int err = CL_SUCCESS;
+	int i;
+	cl_int err;
 
-	if(maxn > MOEPROMBATCH)
-		maxn = MOEPROMBATCH;
-	tot = moecache.nlayers * moecache.nexperts;
+	if(moeprom.pininit != 0)
+		return moeprom.pininit > 0;
+	for(i = 0; i < MOEPINBUFS; i++){
+		moeprom.pinbuf[i] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, MOEPINBYTES, NULL, &err);
+		if(err != CL_SUCCESS || moeprom.pinbuf[i] == NULL){
+			moeprom.pininit = -1;
+			return 0;
+		}
+		moeprom.pinptr[i] = clEnqueueMapBuffer(gpuxferq, moeprom.pinbuf[i], CL_TRUE, CL_MAP_WRITE, 0, MOEPINBYTES, 0, NULL, NULL, &err);
+		if(err != CL_SUCCESS || moeprom.pinptr[i] == NULL){
+			moeprom.pininit = -1;
+			return 0;
+		}
+	}
+	moeprom.pininit = 1;
+	return 1;
+}
 
-	for(b = 0; b < maxn; b++){
-		int bestidx = -1, bestslot = -1;
-		unsigned int besthit = 0;
-		int bestl = 0, beste = 0;
+static void
+moeprompublish(MoePromItem *items, int n, cl_int err)
+{
+	int b;
+
+	if(n <= 0)
+		return;
+	pthread_mutex_lock(&moecache.lock);
+	if(err != CL_SUCCESS){
+		for(b = 0; b < n; b++){
+			moecache.slots[items[b].bestslot].state = MOESLOTEMPTY;
+			moecache.expslot[items[b].bestidx] = -1;
+		}
+		pthread_mutex_unlock(&moecache.lock);
+		return;
+	}
+	for(b = 0; b < n; b++){
+		MoeCacheSlot *sl = &moecache.slots[items[b].bestslot];
+		MoeExpSrc *s = items[b].src;
+		sl->slab = items[b].slab;
+		sl->slaboff = items[b].slaboff;
+		sl->capbytes = items[b].capbytes;
+		sl->vrambytes = (long long)s->totbytes;
+		moetensorfill(&sl->ew1, s->kind1, s->rows1, s->cols1, s->g1, s->ng1, s->bb1);
+		moetensorfill(&sl->ew3, s->kind3, s->rows3, s->cols3, s->g3, s->ng3, s->bb3);
+		moetensorfill(&sl->ew2, s->kind2, s->rows2, s->cols2, s->g2, s->ng2, s->bb2);
+		sl->state = MOESLOTREADY;
+		moecache.expslot[items[b].bestidx] = items[b].bestslot;
+		moecache.statpromotes++;
+		moecache.turnpromotes++;
+	}
+	pthread_mutex_unlock(&moecache.lock);
+}
+
+static int
+moepromupload(MoePromItem *plan, int nplan)
+{
+	int usepin = moepininit();
+	int cur = 0, pos = 0, done = 0, i;
+	cl_event ev[MOEPINBUFS] = { NULL, NULL };
+	MoePromItem *pitems[MOEPINBUFS] = { NULL, NULL };
+	int pcnt[MOEPINBUFS] = { 0, 0 };
+	cl_int perr[MOEPINBUFS] = { CL_SUCCESS, CL_SUCCESS };
+
+	while(pos < nplan){
+		int start = pos;
+		cl_int err = CL_SUCCESS;
+
+		if(pcnt[cur] > 0){
+			cl_int werr = perr[cur];
+			if(ev[cur] != NULL){
+				if(werr == CL_SUCCESS)
+					werr = clWaitForEvents(1, &ev[cur]);
+				clReleaseEvent(ev[cur]);
+				ev[cur] = NULL;
+			}
+			moeprompublish(pitems[cur], pcnt[cur], werr);
+			if(werr == CL_SUCCESS)
+				done += pcnt[cur];
+			pcnt[cur] = 0;
+			perr[cur] = CL_SUCCESS;
+		}
+
+		if(usepin){
+			unsigned char *dst = moeprom.pinptr[cur];
+			int slabid = plan[start].slab;
+			size_t runbase = plan[start].slaboff;
+			size_t runend = runbase;
+			size_t nextoff = runbase;
+			int nburst = 0;
+
+			/* Coalesce strictly contiguous slab runs into one DMA transfer per burst. */
+			while(pos < nplan && nburst < 64){
+				MoePromItem *it = &plan[pos];
+				MoeExpSrc *src = it->src;
+				size_t endoff = it->slaboff + src->totbytes;
+				if(nburst > 0 && (it->slab != slabid || it->slaboff != nextoff || endoff - runbase > MOEPINBYTES))
+					break;
+				if(nburst == 0 && src->totbytes > MOEPINBYTES)
+					break;
+				{
+					size_t rel = it->slaboff - runbase;
+					memcpy(dst + rel + src->off1, src->d1, (size_t)src->tb1);
+					memcpy(dst + rel + src->off3, src->d3, (size_t)src->tb3);
+					memcpy(dst + rel + src->off2, src->d2, (size_t)src->tb2);
+				}
+				runend = endoff;
+				nextoff = it->slaboff + it->capbytes;
+				nburst++;
+				pos++;
+			}
+			if(nburst > 0){
+				cl_mem slab = moeslabs[slabid];
+				err = clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, runbase, runend - runbase, dst, 0, NULL, NULL);
+				for(i = 0; i < nburst; i++){
+					MoePromItem *it = &plan[start + i];
+					MoeExpSrc *src = it->src;
+					size_t base = it->slaboff;
+					err |= moerepackgpu(slab, base + src->off1, src->kind1, src->rows1, src->cols1);
+					err |= moerepackgpu(slab, base + src->off3, src->kind3, src->rows3, src->cols3);
+					err |= moerepackgpu(slab, base + src->off2, src->kind2, src->rows2, src->cols2);
+				}
+				if(err == CL_SUCCESS){
+					err = clEnqueueMarkerWithWaitList(gpuxferq, 0, NULL, &ev[cur]);
+					clFlush(gpuxferq);
+				}
+				pitems[cur] = &plan[start];
+				pcnt[cur] = nburst;
+				perr[cur] = err;
+				cur ^= 1;
+				continue;
+			}
+		}
+
+		{
+			MoePromItem *it = &plan[pos];
+			MoeExpSrc *src = it->src;
+			cl_mem slab = moeslabs[it->slab];
+			size_t base = it->slaboff;
+			err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off1, (size_t)src->tb1, src->d1, 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off3, (size_t)src->tb3, src->d3, 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off2, (size_t)src->tb2, src->d2, 0, NULL, NULL);
+			err |= moerepackgpu(slab, base + src->off1, src->kind1, src->rows1, src->cols1);
+			err |= moerepackgpu(slab, base + src->off3, src->kind3, src->rows3, src->cols3);
+			err |= moerepackgpu(slab, base + src->off2, src->kind2, src->rows2, src->cols2);
+			if(err == CL_SUCCESS)
+				err = clFinish(gpuxferq);
+			moeprompublish(it, 1, err);
+			if(err == CL_SUCCESS)
+				done++;
+			pos++;
+		}
+	}
+
+	for(i = 0; i < MOEPINBUFS; i++){
+		int s = (cur + i) & 1;
+		if(pcnt[s] > 0){
+			cl_int werr = perr[s];
+			if(ev[s] != NULL){
+				if(werr == CL_SUCCESS)
+					werr = clWaitForEvents(1, &ev[s]);
+				clReleaseEvent(ev[s]);
+				ev[s] = NULL;
+			}
+			moeprompublish(pitems[s], pcnt[s], werr);
+			if(werr == CL_SUCCESS)
+				done += pcnt[s];
+			pcnt[s] = 0;
+		}
+	}
+	return done;
+}
+
+static int
+moepromcmpcand(const void *a, const void *b)
+{
+	const MoePromCand *ca = (const MoePromCand*)a;
+	const MoePromCand *cb = (const MoePromCand*)b;
+	if(cb->hits > ca->hits) return 1;
+	if(cb->hits < ca->hits) return -1;
+	return ca->idx - cb->idx;
+}
+
+static int
+moecacheplan(MoePromItem *plan, int maxn)
+{
+	int tot = moecache.nlayers * moecache.nexperts;
+	MoePromCand *cands;
+	int ncands = 0, nplan = 0, i, ci, didfinish = 0;
+
+	if(maxn <= 0 || tot <= 0)
+		return 0;
+	cands = malloc((size_t)tot * sizeof(MoePromCand));
+	if(cands == NULL)
+		return 0;
+
+	pthread_mutex_lock(&moecache.lock);
+	for(i = 0; i < tot; i++){
+		if(!moecache.srcs[i].supported || moecache.expslot[i] != -1 || moecache.hits[i] == 0)
+			continue;
+		cands[ncands].idx = i;
+		cands[ncands].hits = moecache.hits[i];
+		ncands++;
+	}
+	pthread_mutex_unlock(&moecache.lock);
+
+	if(ncands == 0){
+		free(cands);
+		return 0;
+	}
+	qsort(cands, (size_t)ncands, sizeof(MoePromCand), moepromcmpcand);
+
+	for(ci = 0; ci < ncands && nplan < maxn; ci++){
+		int bestidx = cands[ci].idx, bestslot = -1;
+		unsigned int besthit = cands[ci].hits;
+		int bestl = bestidx / moecache.nexperts;
+		int beste = bestidx % moecache.nexperts;
 		int oldslab = -1, newslab = -1;
 		size_t oldoff = 0, oldcap = 0, newoff = 0, newcap = 0;
 		MoeExpSrc *src;
 
 		pthread_mutex_lock(&moecache.lock);
-		for(i = 0; i < tot; i++){
-			if(!moecache.srcs[i].supported || moecache.expslot[i] != -1)
-				continue;
-			if(moecache.hits[i] > besthit){
-				besthit = moecache.hits[i];
-				bestidx = i;
-			}
-		}
-		if(bestidx < 0){
+		if(moecache.expslot[bestidx] != -1){
 			pthread_mutex_unlock(&moecache.lock);
-			break;
+			continue;
 		}
 		for(i = 0; i < moecache.nslots; i++){
 			if(moecache.slots[i].state == MOESLOTEMPTY){
@@ -3414,8 +3636,6 @@ moecachepromotebatch(int maxn)
 				break;
 			}
 		}
-		bestl = bestidx / moecache.nexperts;
-		beste = bestidx % moecache.nexperts;
 		{
 			MoeCacheSlot *sl = &moecache.slots[bestslot];
 			if(sl->state == MOESLOTREADY){
@@ -3436,8 +3656,10 @@ moecachepromotebatch(int maxn)
 		pthread_mutex_unlock(&moecache.lock);
 
 		src = &moecache.srcs[bestidx];
-		if(oldslab >= 0)
+		if(oldslab >= 0 && !didfinish){
 			clFinish(gpuq);
+			didfinish = 1;
+		}
 		if(oldslab >= 0 && oldcap >= src->totbytes){
 			newslab = oldslab;
 			newoff = oldoff;
@@ -3458,66 +3680,25 @@ moecachepromotebatch(int maxn)
 			pthread_mutex_unlock(&moecache.lock);
 		}
 
-		batch[nbatch].bestidx = bestidx;
-		batch[nbatch].bestslot = bestslot;
-		batch[nbatch].slab = newslab;
-		batch[nbatch].slaboff = newoff;
-		batch[nbatch].capbytes = newcap;
-		batch[nbatch].src = src;
-		nbatch++;
+		plan[nplan].bestidx = bestidx;
+		plan[nplan].bestslot = bestslot;
+		plan[nplan].slab = newslab;
+		plan[nplan].slaboff = newoff;
+		plan[nplan].capbytes = newcap;
+		plan[nplan].src = src;
+		nplan++;
 	}
-
-	if(nbatch == 0)
-		return 0;
-
-	for(b = 0; b < nbatch; b++){
-		MoeExpSrc *src = batch[b].src;
-		cl_mem slab = moeslabs[batch[b].slab];
-		size_t base = batch[b].slaboff;
-		err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off1, (size_t)src->tb1, src->d1, 0, NULL, NULL);
-		err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off3, (size_t)src->tb3, src->d3, 0, NULL, NULL);
-		err |= clEnqueueWriteBuffer(gpuxferq, slab, CL_FALSE, base + src->off2, (size_t)src->tb2, src->d2, 0, NULL, NULL);
-		err |= moerepackgpu(slab, base + src->off1, src->kind1, src->rows1, src->cols1);
-		err |= moerepackgpu(slab, base + src->off3, src->kind3, src->rows3, src->cols3);
-		err |= moerepackgpu(slab, base + src->off2, src->kind2, src->rows2, src->cols2);
-	}
-
-	if(err == CL_SUCCESS)
-		err = clFinish(gpuxferq);
-	if(err != CL_SUCCESS){
-		for(b = 0; b < nbatch; b++){
-			pthread_mutex_lock(&moecache.lock);
-			moecache.slots[batch[b].bestslot].state = MOESLOTEMPTY;
-			moecache.expslot[batch[b].bestidx] = -1;
-			pthread_mutex_unlock(&moecache.lock);
-		}
-		return 0;
-	}
-
-	pthread_mutex_lock(&moecache.lock);
-	for(b = 0; b < nbatch; b++){
-		MoeCacheSlot *sl = &moecache.slots[batch[b].bestslot];
-		MoeExpSrc *s = batch[b].src;
-		sl->slab = batch[b].slab;
-		sl->slaboff = batch[b].slaboff;
-		sl->capbytes = batch[b].capbytes;
-		sl->vrambytes = (long long)s->totbytes;
-		moetensorfill(&sl->ew1, s->kind1, s->rows1, s->cols1, s->g1, s->ng1, s->bb1);
-		moetensorfill(&sl->ew3, s->kind3, s->rows3, s->cols3, s->g3, s->ng3, s->bb3);
-		moetensorfill(&sl->ew2, s->kind2, s->rows2, s->cols2, s->g2, s->ng2, s->bb2);
-		sl->state = MOESLOTREADY;
-		moecache.expslot[batch[b].bestidx] = batch[b].bestslot;
-		moecache.statpromotes++;
-	}
-	pthread_mutex_unlock(&moecache.lock);
-	return nbatch;
+	free(cands);
+	return nplan;
 }
 
 void
 gpumoepromesync(int isprefill)
 {
 	static unsigned int decstep;
-	int budget, done = 0;
+	int budget, nplan;
+	MoePromItem *plan;
+	struct timespec ts0, ts1;
 
 	if(!gpumoecacheactive())
 		return;
@@ -3535,23 +3716,27 @@ gpumoepromesync(int isprefill)
 			return;
 		}
 	}
-	{
-		struct timespec ts0, ts1;
-		clock_gettime(CLOCK_MONOTONIC, &ts0);
-		while(done < budget){
-			int got = moecachepromotebatch(budget - done);
-			if(got <= 0)
-				break;
-			done += got;
-		}
-		clock_gettime(CLOCK_MONOTONIC, &ts1);
-		if(done > 0){
-			unsigned long long dt = (unsigned long long)((ts1.tv_sec - ts0.tv_sec) * 1000000000LL + (ts1.tv_nsec - ts0.tv_nsec));
-			moecache.statpromns += dt;
-			moecache.turnpromotes += (unsigned long long)done;
-			moecache.turnpromns += dt;
-		}
+
+	plan = malloc((size_t)budget * sizeof(MoePromItem));
+	if(plan == NULL)
+		return;
+	nplan = moecacheplan(plan, budget);
+	if(nplan <= 0){
+		free(plan);
+		return;
 	}
+
+	clock_gettime(CLOCK_MONOTONIC, &ts0);
+	moepromupload(plan, nplan);
+	clock_gettime(CLOCK_MONOTONIC, &ts1);
+	{
+		unsigned long long dt = (unsigned long long)((ts1.tv_sec - ts0.tv_sec) * 1000000000LL + (ts1.tv_nsec - ts0.tv_nsec));
+		pthread_mutex_lock(&moecache.lock);
+		moecache.statpromns += dt;
+		moecache.turnpromns += dt;
+		pthread_mutex_unlock(&moecache.lock);
+	}
+	free(plan);
 }
 
 void
@@ -3594,6 +3779,7 @@ gpumoecacheinit(int nlayers, int nexperts, int dmodel, int moedff)
 		atexit(moecachestats);
 	}
 	pthread_mutex_unlock(&moecache.lock);
+	moepininit();
 }
 
 void
