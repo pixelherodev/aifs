@@ -9,6 +9,7 @@
 enum {
 	Qrootctl = 1,
 	Qrootmetrics,
+	Qrootlastmetrics,
 	Qclone,
 	Qctl,
 	Qprompt,
@@ -124,6 +125,7 @@ struct ServerState {
 	char *metricslog[METRICSLOG];
 	int metricshead;
 	int metricscount;
+	char *lastmetrics;
 };
 
 static AISessionConfig config;
@@ -141,7 +143,7 @@ int mainstacksize = 1024 * 1024;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-E plefile|none] [-s sysprompt] -m model\n");
+	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-T tau] [-E plefile|none] [-s sysprompt] -m model\n");
 	threadexitsall("usage");
 }
 
@@ -201,6 +203,9 @@ argparse(int argc, char **argv)
 		break;
 	case 'G':
 		usegpu = 1;
+		break;
+	case 'T':
+		config.moetau = (float)atof(EARGF(usage()));
 		break;
 	case 'E':
 		plepath = EARGF(usage());
@@ -701,6 +706,7 @@ fsopen(Req *r)
 	switch(ft->kind){
 	case Qrootctl:
 	case Qrootmetrics:
+	case Qrootlastmetrics:
 	case Qresp:
 	case Qmetrics:
 		respond(r, (mode == OREAD) ? nil : "permission denied");
@@ -775,6 +781,14 @@ fsread(Req *r)
 		break;
 	case Qrootmetrics:
 		fsreadrootmetrics(r);
+		break;
+	case Qrootlastmetrics:
+		qlock(&srvstate.lk);
+		mcopy = srvstate.lastmetrics != nil ? strdup(srvstate.lastmetrics) : nil;
+		qunlock(&srvstate.lk);
+		readstr(r, mcopy != nil ? mcopy : "");
+		free(mcopy);
+		respond(r, nil);
 		break;
 	case Qclone:
 		cf = r->fid->aux;
@@ -1378,6 +1392,8 @@ runturn(Session *s, char *pbuf)
 	if(mbuf != nil){
 		free(s->metricsbuf);
 		s->metricsbuf = mbuf;
+		free(srvstate.lastmetrics);
+		srvstate.lastmetrics = strdup(mbuf);
 	}
 	if(mline != nil)
 		metricslogappend(mline);
@@ -1446,6 +1462,7 @@ threadmain(int argc, char **argv)
 	aisrv.tree = alloctree(nil, nil, DMDIR|0555, destroyfile);
 	closefile(createfile(aisrv.tree->root, "ctl", nil, 0444, newtag(Qrootctl, nil)));
 	closefile(createfile(aisrv.tree->root, "metrics", nil, 0444, newtag(Qrootmetrics, nil)));
+	closefile(createfile(aisrv.tree->root, "lastmetrics", nil, 0444, newtag(Qrootlastmetrics, nil)));
 	closefile(createfile(aisrv.tree->root, "clone", nil, 0666, newtag(Qclone, nil)));
 
 	if(listenaddr != nil){

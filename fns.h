@@ -72,6 +72,9 @@ void matmuldispatch(Tensor *w, Tensor *out, int r0, vlong outstride, Tensor *in,
 	int actkind, void **acts);
 void moeroutedstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
 	int tid, int nactive, int *localsense, void (*afterrouter)(void*, int), void *hookctx);
+void moeroutercpudecode(AISession *s, int cnt);
+void moecoldstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
+	int tid, int nactive, int *localsense);
 void ffnstep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense);
 void attnstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int fidx, int ismtp, int tid, int nactive, int *localsense);
 void deltanetstep(AISession *s, LayerWeights *lw, int lidx, int tid, int nactive, int *localsense);
@@ -84,6 +87,8 @@ void grwrite(AISession *s, int ntokens, int tid, int nactive, int *localsense);
 vlong pleconvsize(AI *ai);
 vlong idxkrawsize(AI *ai, int nlayers);
 vlong idxkblksize(AI *ai, int nlayers);
+void plelookupwork(AISession *s, u32int *tokens, int ntokens, int tid, int nactive);
+void plehistupdate(AISession *s, u32int *tokens, int ntokens, int verify);
 void plelookup(AISession *s, u32int *tokens, int ntokens, int verify, int tid, int nactive, int *localsense);
 void plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense);
 void fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int fidx, int tid, int nactive, int *localsense);

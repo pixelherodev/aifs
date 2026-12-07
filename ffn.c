@@ -117,28 +117,7 @@ static void
 moetopk(float *logits, int nexp, int nused, int normtopk, int *idx, float *wt)
 {
 	float maxv, sum;
-	int e, k, best;
-
-	if(normtopk){
-		for(k = 0; k < nused; k++){
-			best = pickmax(logits, nexp, -1e30f);
-			idx[k] = best;
-			wt[k] = logits[best];
-			logits[best] = -1e30f;
-		}
-		maxv = wt[0];
-		sum = 0.0f;
-		for(k = 0; k < nused; k++){
-			wt[k] = fastexpf(wt[k] - maxv);
-			sum += wt[k];
-		}
-		if(sum > 0.0f){
-			float invsum = 1.0f / sum;
-			for(k = 0; k < nused; k++)
-				wt[k] *= invsum;
-		}
-		return;
-	}
+	int e, k, j, best;
 
 	maxv = logits[pickmax(logits, nexp, -1e30f)];
 	sum = 0.0f;
@@ -146,11 +125,41 @@ moetopk(float *logits, int nexp, int nused, int normtopk, int *idx, float *wt)
 		logits[e] = fastexpf(logits[e] - maxv);
 		sum += logits[e];
 	}
+	if(sum > 0.0f){
+		float invsum = 1.0f / sum;
+		for(e = 0; e < nexp; e++)
+			logits[e] *= invsum;
+	}
 	for(k = 0; k < nused; k++){
-		best = pickmax(logits, nexp, -1.0f);
+		float bestv = -1.0f;
+		best = 0;
+		for(e = 0; e < nexp; e++){
+			int used = 0;
+			if(logits[e] <= bestv)
+				continue;
+			for(j = 0; j < k; j++){
+				if(idx[j] == e){
+					used = 1;
+					break;
+				}
+			}
+			if(!used){
+				bestv = logits[e];
+				best = e;
+			}
+		}
 		idx[k] = best;
-		wt[k] = logits[best] / sum;
-		logits[best] = -1.0f;
+		wt[k] = logits[best];
+	}
+	if(normtopk){
+		sum = 0.0f;
+		for(k = 0; k < nused; k++)
+			sum += wt[k];
+		if(sum > 0.0f){
+			float invsum = 1.0f / sum;
+			for(k = 0; k < nused; k++)
+				wt[k] *= invsum;
+		}
 	}
 }
 
@@ -517,14 +526,16 @@ moechunk(MoeCtx *c, int prepinput, int zerodst, int routeraux, int waux, uchar *
 		if(c->tid == 0)
 			afterrouter(hookctx, 1);
 	}
-	moew13(c);
-	metricstep(c->tid, M_MOEW13, c->s, c->lw, &w0, waux);
-	if(zerodst && (afterrouter == nil || c->st->moe_nu > 0) && c->b->r1 > c->b->r0){
-		for(t = 0; t < c->cnt; t++)
-			memset(c->dst + ((vlong)(c->boff + t) * c->dim) + c->b->r0, 0, (ulong)(c->b->r1 - c->b->r0) * sizeof(float));
+	if(afterrouter == nil || c->st->moe_nu > 0){
+		moew13(c);
+		metricstep(c->tid, M_MOEW13, c->s, c->lw, &w0, waux);
+		if(zerodst && c->b->r1 > c->b->r0){
+			for(t = 0; t < c->cnt; t++)
+				memset(c->dst + ((vlong)(c->boff + t) * c->dim) + c->b->r0, 0, (ulong)(c->b->r1 - c->b->r0) * sizeof(float));
+		}
+		moew2(c);
+		metricstep(c->tid, M_MOEW2, c->s, c->lw, &w0, waux);
 	}
-	moew2(c);
-	metricstep(c->tid, M_MOEW2, c->s, c->lw, &w0, waux);
 }
 
 void
@@ -544,6 +555,53 @@ moeroutedstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float 
 		c.actstride = preq8str;
 	}
 	moechunk(&c, prepinput, 1, 1, 0, localq8, &locallut, afterrouter, hookctx);
+}
+
+void
+moeroutercpudecode(AISession *s, int cnt)
+{
+	AIRunState *st = &s->state;
+
+	st->moe_batch_cnt = cnt;
+	moeroutertopk(0, 1);
+	moeroutergroup();
+}
+
+void
+moecoldstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
+	int tid, int nactive, int *localsense)
+{
+	MoeCtx c;
+	uchar localq8[128 * sizeof(V3XAct) + 64];
+	V3ActLut locallut;
+	vlong w0;
+	int t;
+
+	moectxinit(&c, s, lw, dst, 0, tid, nactive, localsense);
+	c.cnt = pool.ntokens;
+	if(c.actkind == ACT_V3Q8){
+		c.actbuf = preq8;
+		c.actstride = preq8str;
+	} else if(c.actkind != ACT_NONE){
+		if(c.cnt == 1){
+			c.actbuf = (c.actkind == ACT_V3LUT) ? (uchar*)&locallut : align64(localq8);
+			actprep(c.actkind, c.actbuf, (float*)c.st->xb.data, (int)c.dim);
+		} else {
+			c.actbuf = (c.actkind == ACT_V3LUT) ? c.st->xblut : c.st->xbq8;
+			actprepbatch(c.actkind, c.actbuf, c.actstride,
+				(float*)c.st->xb.data, c.dim, (int)c.dim, c.cnt, tid, nactive);
+			barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncrouter);
+		}
+	}
+	w0 = wallstart(tid);
+	moew13(&c);
+	metricstep(tid, M_MOEW13, s, lw, &w0, 0);
+	if(c.b->r1 > c.b->r0){
+		for(t = 0; t < c.cnt; t++)
+			memset(c.dst + ((vlong)t * c.dim) + c.b->r0, 0, (ulong)(c.b->r1 - c.b->r0) * sizeof(float));
+	}
+	moew2(&c);
+	metricstep(tid, M_MOEW2, s, lw, &w0, 0);
 }
 
 static void

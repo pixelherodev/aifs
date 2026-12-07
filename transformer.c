@@ -425,54 +425,71 @@ pledequantrow(float *dst, uchar *src, int kind, u32int rowdim)
 }
 
 void
-plelookup(AISession *s, u32int *tokens, int ntokens, int verify, int tid, int nactive, int *localsense)
+plelookupwork(AISession *s, u32int *tokens, int ntokens, int tid, int nactive)
 {
 	AI *ai = s->ai;
 	int ctxlen = (int)ai->plengram - 1;
-	int t, p, ng, h, head;
+	int nheads = (int)ai->pleheads;
+	int totheads = ctxlen * nheads;
+	int total = ntokens * totheads;
+	int idx;
 	uchar raw[512];
 
 	assert(ai->plefd >= 0 && ai->plerowbytes <= sizeof(raw));
-	for(t = tid; t < ntokens; t += nactive){
-		u64int sh[8], mixed;
-		int saweos = 0;
+	for(idx = tid; idx < total; idx += nactive){
+		int t = idx / totheads;
+		int head = idx % totheads;
+		int ng = 2 + head / nheads;
+		int p, saweos = 0;
+		u64int sh[8], mixed, row;
+		vlong off;
 		float *out = (float*)s->state.pleemb.data + (vlong)t * ai->pleembeddim;
 
 		sh[0] = (u64int)tokens[t];
-		for(p = 1; p < (int)ai->plengram; p++){
+		for(p = 1; p < ng; p++){
 			u32int prev = (t >= p) ? tokens[t - p] : s->pletokhist[ctxlen - (p - t)];
 			if(prev == ai->eos)
 				saweos = 1;
 			sh[p] = saweos ? (u64int)ai->eos : (u64int)prev;
 		}
 		mixed = sh[0] * ai->plemult[0];
-		head = 0;
-		for(ng = 2; ng <= (int)ai->plengram; ng++){
-			mixed ^= sh[ng - 1] * ai->plemult[ng - 1];
-			for(h = 0; h < (int)ai->pleheads; h++, head++){
-				u64int row = (mixed % ai->plevocabs[head]) + ai->pleoffsets[head];
-				vlong off = (vlong)PLEHDRBYTES + (vlong)row * ai->plerowbytes;
-				if(preadfull(ai->plefd, raw, ai->plerowbytes, off) < 0)
-					sysfatal("plelookup: pread row %llud failed: %r", row);
-				pledequantrow(out + (vlong)head * ai->plerowdim, raw, ai->plekind, ai->plerowdim);
-			}
-		}
+		for(p = 1; p < ng; p++)
+			mixed ^= sh[p] * ai->plemult[p];
+		row = (mixed % ai->plevocabs[head]) + ai->pleoffsets[head];
+		off = (vlong)PLEHDRBYTES + (vlong)row * ai->plerowbytes;
+		if(preadfull(ai->plefd, raw, ai->plerowbytes, off) < 0)
+			sysfatal("plelookup: pread row %llud failed: %r", row);
+		pledequantrow(out + (vlong)head * ai->plerowdim, raw, ai->plekind, ai->plerowdim);
 	}
+}
+
+void
+plehistupdate(AISession *s, u32int *tokens, int ntokens, int verify)
+{
+	AI *ai = s->ai;
+	int ctxlen = (int)ai->plengram - 1;
+	u32int curhist[8];
+	int t, k;
+
+	memmove(curhist, s->pletokhist, sizeof(curhist));
+	for(t = 0; t < ntokens; t++){
+		for(k = 0; k < ctxlen - 1; k++)
+			curhist[k] = curhist[k + 1];
+		if(ctxlen > 0)
+			curhist[ctxlen - 1] = tokens[t];
+		if(verify && t < ntokens - 1)
+			memmove(s->plehistbak[t], curhist, sizeof(curhist));
+	}
+	memmove(s->pletokhist, curhist, sizeof(curhist));
+}
+
+void
+plelookup(AISession *s, u32int *tokens, int ntokens, int verify, int tid, int nactive, int *localsense)
+{
+	plelookupwork(s, tokens, ntokens, tid, nactive);
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
-	if(tid == 0){
-		u32int curhist[8];
-		int k;
-		memmove(curhist, s->pletokhist, sizeof(curhist));
-		for(t = 0; t < ntokens; t++){
-			for(k = 0; k < ctxlen - 1; k++)
-				curhist[k] = curhist[k + 1];
-			if(ctxlen > 0)
-				curhist[ctxlen - 1] = tokens[t];
-			if(verify && t < ntokens - 1)
-				memmove(s->plehistbak[t], curhist, sizeof(curhist));
-		}
-		memmove(s->pletokhist, curhist, sizeof(curhist));
-	}
+	if(tid == 0)
+		plehistupdate(s, tokens, ntokens, verify);
 }
 
 void
@@ -899,6 +916,7 @@ embedandrun(AISession *s, u32int *tokens, int ntokens, int startpos)
 	metricstep(0, M_EMBED, s, nil, &e0, ntokens);
 
 	poolsetgenerating(1);
+	pool.pledone = 0;
 	targetgen = ++pool.taskgen;
 	transformerstep(0, pool.nactive);
 	for(i = 1; i < pool.nactive; i++)

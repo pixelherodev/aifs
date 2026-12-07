@@ -12,6 +12,8 @@
 enum {
 	GPU_Q8_K64 = 5,
 	GPU_Q4_K128 = 6,
+	GPU_Z7_K128 = 7,
+	GPU_D2_5H_K64 = 8,
 	MAXGPUTENSORS = 8192,
 	MAXGPUSESSIONS = 16,
 	MTP_MAX_DRAFT_GPU = 8,
@@ -57,6 +59,7 @@ static cl_command_queue gpuq;
 static cl_command_queue gpuxferq;
 static size_t gpusubalign = 256;
 static cl_program gpuprog;
+static cl_program gpuprog128;
 
 static cl_kernel k_q8_t1;
 static cl_kernel k_q8_t1_nosk;
@@ -77,10 +80,13 @@ static cl_kernel k_q4_t1_nosk;
 static cl_kernel k_q4_tn;
 static cl_kernel kq4t4nosk;
 static cl_kernel k_q4_t8_nosk;
+static cl_kernel kz7t1, kz7t1nosk, kz7tn, kz7t4nosk, kz7t8nosk;
+static cl_kernel kd25ht1, kd25ht1nosk, kd25htn, kd25ht4nosk, kd25ht8nosk;
 static cl_kernel k_swiglu_quant;
 static cl_kernel k_rmsnorm_quant;
 static cl_kernel k_quant_v3;
 static cl_kernel k_gemv_f32_ab;
+static cl_kernel kmoegatef32;
 static cl_kernel k_gdn_conv1d;
 static cl_kernel k_gdn_rec_panel;
 static cl_kernel k_gdn_chunk_prep;
@@ -91,15 +97,20 @@ static cl_kernel kattncoresplit;
 static cl_kernel kattnflash;
 static cl_kernel kattncorereduce;
 static size_t attnflashmaxwg = 512;
-static cl_kernel k_gather_q8;
-static cl_kernel k_scatter_add_scaled;
+static cl_kernel kgatherq8all;
+static cl_kernel kscatteraddall;
 static cl_kernel k_vec_add_scaled;
+static cl_kernel kgrz7ew13, kgrz7ew2, kgrd25hew13, kgrd25hew2;
+static cl_kernel kgrq4ew13, kgrq4ew2, kgrq8ew13, kgrq8ew2;
 static cl_kernel k_vec_add_moe_shared;
 static cl_kernel k_logits_max;
+static cl_kernel klogitstopk;
 static cl_kernel k_logits_p1;
 static cl_kernel k_hc_expand;
 static cl_kernel k_hc_group_rmsnorm_quant;
 static cl_kernel k_hc_silu_scale_quant;
+static cl_kernel khcdownq8ksplit1;
+static cl_kernel khcdownq8ksplit4;
 static cl_kernel k_hc_inject_weights;
 static cl_kernel k_hc_mix_reduce_quant;
 static cl_kernel k_hc_inject_add;
@@ -113,6 +124,7 @@ static cl_kernel kqsatopk;
 static cl_kernel kattncoresparse;
 static cl_kernel kqsaunion;
 static cl_kernel kattnflashsparse;
+static cl_kernel kmtpfcadd;
 
 static cl_mem buf_q4lut;
 static cl_mem buf_q4pair;
@@ -142,7 +154,7 @@ typedef struct ClArg {
 
 static DevBuf scratchx, scratcho1, scratcho2, scratcho3;
 static DevBuf scratchhb1, scratchhb3, scratchhbq8, scratchshout;
-static DevBuf devx, devxb, devmoe, devmoetmp, devhotmoe, devhotxq8, devtokidx, devtokw, devshgate, devq, devga, devgb, devgy, devyq8;
+static DevBuf devx, devxb, devmoe, devmoetmp, devhotmoe, devhotxq8, devtokidx, devtokw, devmoejobs, devmoelogits, devshgate, devq, devga, devgb, devgy, devyq8;
 static DevBuf devattnml, devattnacc;
 static DevBuf devidxqk, devqsascores, devqsatopblk, devqsaublk, devqsaumask, devqsaucnt;
 static DevBuf devgdnw, devgdnu, devgdnqdec, devgdnkdec, devgdnqk, devgdnglast;
@@ -227,19 +239,143 @@ devbufensure(DevBuf *b, size_t need, cl_mem_flags flags)
 	return b->mem;
 }
 
+enum {
+	GPROFOTHER = 0,
+	GPROFHCAUX,
+	GPROFHCGEMM,
+	GPROFGDNNORM,
+	GPROFGDNINPROJ,
+	GPROFGDNCONV,
+	GPROFGDNREC,
+	GPROFGDNOUTPROJ,
+	GPROFATTNNORM,
+	GPROFATTNQKV,
+	GPROFATTNQSA,
+	GPROFATTNROPE,
+	GPROFATTNCORE,
+	GPROFATTNWO,
+	GPROFSHARED,
+	GPROFMOEEW13,
+	GPROFMOEEW2,
+	GPROFMOECOMMIT,
+	GPROFMTPFC,
+	GPROFCLS,
+	GPROFPLE,
+	GPROFXFER,
+	GPROFNBUCKETS,
+	GPROFCAP = 8192,
+};
+
+static const char *gprofnames[GPROFNBUCKETS] = {
+	"Other GPU",
+	"HC Norm/Aux",
+	"HC Down/Up GEMM",
+	"GDN Norm/HC",
+	"GDN InProj",
+	"GDN Conv1d",
+	"GDN Recurrence",
+	"GDN OutProj",
+	"Attn Norm/HC",
+	"Attn QKV",
+	"Attn QSA/Idx",
+	"Attn RoPE+KV",
+	"Attn Core",
+	"Attn Wo",
+	"Shared FFN",
+	"Hot MoE W13+Act",
+	"Hot MoE W2+Scat",
+	"MoE Commit+HC",
+	"MTP FC",
+	"Final+Wcls",
+	"PLE Layer",
+	"Host-GPU Xfer",
+};
+
+static struct {
+	int active;
+	int sampleon;
+	int fullprof;
+	int bucket;
+	int head, tail;
+	unsigned long long nsteps, nprofsteps;
+	cl_event ev[GPROFCAP];
+	unsigned char bkt[GPROFCAP];
+	unsigned long long hwns[GPROFNBUCKETS];
+	unsigned long long waitns[GPROFNBUCKETS];
+	unsigned long long calls[GPROFNBUCKETS];
+} gpuprof;
+
+static void
+gpuprofdrain(int waitall)
+{
+	while(gpuprof.tail != gpuprof.head){
+		int idx = gpuprof.tail;
+		cl_event ev = gpuprof.ev[idx];
+		if(ev != NULL){
+			cl_int st = CL_COMPLETE;
+			cl_ulong ts = 0, t0 = 0, t1 = 0;
+			if(!waitall){
+				if(clGetEventInfo(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(st), &st, NULL) != CL_SUCCESS || st != CL_COMPLETE)
+					break;
+			} else {
+				clWaitForEvents(1, &ev);
+			}
+			if(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, NULL) == CL_SUCCESS &&
+			   clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, NULL) == CL_SUCCESS &&
+			   t1 >= t0){
+				int b = gpuprof.bkt[idx];
+				gpuprof.hwns[b] += (unsigned long long)(t1 - t0);
+				gpuprof.calls[b]++;
+				if(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_SUBMIT, sizeof(ts), &ts, NULL) == CL_SUCCESS && t0 >= ts)
+					gpuprof.waitns[b] += (unsigned long long)(t0 - ts);
+			}
+			clReleaseEvent(ev);
+			gpuprof.ev[idx] = NULL;
+		}
+		gpuprof.tail = (idx + 1) & (GPROFCAP - 1);
+	}
+}
+
+static void
+gpuprofpush(cl_event ev, int bucket)
+{
+	int used, next;
+
+	if(!gpuprof.sampleon || ev == NULL)
+		return;
+	used = (gpuprof.head - gpuprof.tail) & (GPROFCAP - 1);
+	if(used > (GPROFCAP * 3) / 4)
+		gpuprofdrain(0);
+	next = (gpuprof.head + 1) & (GPROFCAP - 1);
+	if(next == gpuprof.tail)
+		gpuprofdrain(1);
+	clRetainEvent(ev);
+	gpuprof.ev[gpuprof.head] = ev;
+	gpuprof.bkt[gpuprof.head] = (unsigned char)bucket;
+	gpuprof.head = next;
+}
+
 static void
 cllaunch(cl_kernel k, const char *name, cl_uint dim, const size_t *gsz, const size_t *lsz, const ClArg *args, int nargs, cl_event *evout)
 {
 	cl_int err = CL_SUCCESS;
+	cl_event ev = NULL;
+	cl_event *evp = evout;
 	int i;
 
+	if(gpuprof.sampleon && evp == NULL)
+		evp = &ev;
 	for(i = 0; i < nargs; i++)
 		err |= clSetKernelArg(k, (cl_uint)i, args[i].sz, args[i].val);
 	if(err != CL_SUCCESS)
 		cldie(name, err);
-	err = clEnqueueNDRangeKernel(gpuq, k, dim, NULL, gsz, lsz, 0, NULL, evout);
+	err = clEnqueueNDRangeKernel(gpuq, k, dim, NULL, gsz, lsz, 0, NULL, evp);
 	if(err != CL_SUCCESS)
 		cldie(name, err);
+	if(gpuprof.sampleon && evp != NULL && *evp != NULL)
+		gpuprofpush(*evp, gpuprof.bucket);
+	if(ev != NULL)
+		clReleaseEvent(ev);
 }
 
 static void
@@ -324,6 +460,17 @@ buildprogram(void)
 		}
 		cldie("clBuildProgram failed", err);
 	}
+	gpuprog128 = clCreateProgramWithSource(gpuctx, 2, srcs, NULL, &err);
+	if(err == CL_SUCCESS){
+		err = clBuildProgram(gpuprog128, 1, &gpudev, "-cl-std=CL3.0 -cl-intel-128-GRF-per-thread", NULL, NULL);
+		if(err != CL_SUCCESS){
+			fprintf(stderr, "gpu_ocl: 128-GRF build failed (%d), falling back to default GRF\n", (int)err);
+			clReleaseProgram(gpuprog128);
+			gpuprog128 = NULL;
+		}
+	} else {
+		gpuprog128 = NULL;
+	}
 }
 
 static void
@@ -332,67 +479,92 @@ initkernels(void)
 	static struct {
 		cl_kernel *dst;
 		const char *name;
+		int use128;
 	} ktab[] = {
-		{ &k_q8_t1,                "gemv_q8_k64_t1" },
-		{ &k_q8_t1_nosk,           "gemv_q8_k64_t1_nosk" },
-		{ &k_q8_tn,                "gemm_q8_k64_tn" },
-		{ &k_q8_tn_nosk,           "gemm_q8_k64_tn_nosk" },
-		{ &k_q8_t8,                "gemm_q8_k64_t8" },
-		{ &k_q8_t8_nosk,           "gemm_q8_k64_t8_nosk" },
-		{ &k_q8_t8_xmx,            "gemm_q8_k64_t8_xmx" },
-		{ &k_q8_t8_nosk_xmx,       "gemm_q8_k64_t8_nosk_xmx" },
-		{ &k_q8_t32_xmx,           "gemm_q8_k64_t32_xmx" },
-		{ &k_q8_qkv_t1,            "gemv_q8_k64_qkv_t1" },
-		{ &k_q8_qkv_tn,            "gemm_q8_k64_qkv_tn" },
-		{ &k_q8_qkv_t8,            "gemm_q8_k64_qkv_t8" },
-		{ &k_q8_qkv_t8_xmx,        "gemm_q8_k64_qkv_t8_xmx" },
-		{ &k_q8_qkv_t32_xmx,       "gemm_q8_k64_qkv_t32_xmx" },
-		{ &k_q4_t1,                "gemv_q4_k128_t1" },
-		{ &k_q4_t1_nosk,           "gemv_q4_k128_t1_nosk" },
-		{ &k_q4_tn,                "gemm_q4_k128_tn" },
-		{ &kq4t4nosk,              "gemmq4k128t4nosk" },
-		{ &k_q4_t8_nosk,           "gemm_q4_k128_t8_nosk" },
-		{ &k_swiglu_quant,         "swiglu_rht32_quant" },
-		{ &k_rmsnorm_quant,        "rmsnorm_quant_v3" },
-		{ &k_quant_v3,             "quant_v3" },
-		{ &k_gemv_f32_ab,          "gemvf32ab" },
-		{ &k_gdn_conv1d,           "gdn_conv1d" },
-		{ &k_gdn_rec_panel,        "gdnrecpanel" },
-		{ &k_gdn_chunk_prep,       "gdn_chunk_prep" },
-		{ &k_gdn_chunk_state,      "gdn_chunk_state" },
-		{ &k_gdn_gated_norm_quant, "gdn_gated_norm_quant" },
-		{ &k_attn_norm_rope_kv,    "attn_norm_rope_kv" },
-		{ &kattncoresplit,         "attncoresplit" },
-		{ &kattnflash,             "attnflash" },
-		{ &kattncorereduce,        "attncorereduce" },
-		{ &k_gather_q8,            "gather_q8" },
-		{ &k_scatter_add_scaled,   "scatter_add_scaled" },
-		{ &k_vec_add_scaled,       "vec_add_scaled" },
-		{ &k_vec_add_moe_shared,   "vec_add_moe_shared" },
-		{ &k_logits_max,             "logits_reduce_max" },
-		{ &k_logits_p1,              "logits_reduce_p1" },
-		{ &k_hc_expand,              "hc_expand" },
-		{ &k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant" },
-		{ &k_hc_silu_scale_quant,    "hc_silu_scale_quant" },
-		{ &k_hc_inject_weights,      "hc_inject_weights" },
-		{ &k_hc_mix_reduce_quant,    "hc_mix_reduce_quant" },
-		{ &k_hc_inject_add,          "hc_inject_add" },
-		{ &k_hc_vec_add_moe_shared,  "hc_vec_add_moe_shared" },
-		{ &kplegatenorm,             "plegatenorm" },
-		{ &kpleconvadd,              "pleconvadd" },
-		{ &kqsaqnormrope,            "qsaqnormrope" },
-		{ &kqsakupdate,              "qsakupdate" },
-		{ &kqsascore,                "qsascore" },
-		{ &kqsatopk,                 "qsatopk" },
-		{ &kattncoresparse,          "attncoresparse" },
-		{ &kqsaunion,                "qsaunion" },
-		{ &kattnflashsparse,         "attnflashsparse" },
+		{ &k_q8_t1,                "gemv_q8_k64_t1", 0 },
+		{ &k_q8_t1_nosk,           "gemv_q8_k64_t1_nosk", 0 },
+		{ &k_q8_tn,                "gemm_q8_k64_tn", 0 },
+		{ &k_q8_tn_nosk,           "gemm_q8_k64_tn_nosk", 0 },
+		{ &k_q8_t8,                "gemm_q8_k64_t8", 0 },
+		{ &k_q8_t8_nosk,           "gemm_q8_k64_t8_nosk", 0 },
+		{ &k_q8_t8_xmx,            "gemm_q8_k64_t8_xmx", 0 },
+		{ &k_q8_t8_nosk_xmx,       "gemm_q8_k64_t8_nosk_xmx", 0 },
+		{ &k_q8_t32_xmx,           "gemm_q8_k64_t32_xmx", 0 },
+		{ &k_q8_qkv_t1,            "gemv_q8_k64_qkv_t1", 0 },
+		{ &k_q8_qkv_tn,            "gemm_q8_k64_qkv_tn", 0 },
+		{ &k_q8_qkv_t8,            "gemm_q8_k64_qkv_t8", 0 },
+		{ &k_q8_qkv_t8_xmx,        "gemm_q8_k64_qkv_t8_xmx", 0 },
+		{ &k_q8_qkv_t32_xmx,       "gemm_q8_k64_qkv_t32_xmx", 0 },
+		{ &k_q4_t1,                "gemv_q4_k128_t1", 0 },
+		{ &k_q4_t1_nosk,           "gemv_q4_k128_t1_nosk", 0 },
+		{ &k_q4_tn,                "gemm_q4_k128_tn", 0 },
+		{ &kq4t4nosk,              "gemmq4k128t4nosk", 0 },
+		{ &k_q4_t8_nosk,           "gemm_q4_k128_t8_nosk", 0 },
+		{ &kz7t1,                  "gemvz7k128t1", 0 },
+		{ &kz7t1nosk,              "gemvz7k128t1nosk", 0 },
+		{ &kz7tn,                  "gemmz7k128tn", 0 },
+		{ &kz7t4nosk,              "gemmz7k128t4nosk", 0 },
+		{ &kz7t8nosk,              "gemmz7k128t8nosk", 0 },
+		{ &kd25ht1,                "gemvd25hk64t1", 0 },
+		{ &kd25ht1nosk,            "gemvd25hk64t1nosk", 0 },
+		{ &kd25htn,                "gemmd25hk64tn", 0 },
+		{ &kd25ht4nosk,            "gemmd25hk64t4nosk", 0 },
+		{ &kd25ht8nosk,            "gemmd25hk64t8nosk", 0 },
+		{ &k_swiglu_quant,         "swiglu_rht32_quant", 0 },
+		{ &k_rmsnorm_quant,        "rmsnorm_quant_v3", 0 },
+		{ &k_quant_v3,             "quant_v3", 0 },
+		{ &k_gemv_f32_ab,          "gemvf32ab", 0 },
+		{ &kmoegatef32,            "moegatef32", 0 },
+		{ &k_gdn_conv1d,           "gdn_conv1d", 0 },
+		{ &k_gdn_rec_panel,        "gdnrecpanel", 0 },
+		{ &k_gdn_chunk_prep,       "gdn_chunk_prep", 0 },
+		{ &k_gdn_chunk_state,      "gdn_chunk_state", 0 },
+		{ &k_gdn_gated_norm_quant, "gdn_gated_norm_quant", 0 },
+		{ &k_attn_norm_rope_kv,    "attn_norm_rope_kv", 0 },
+		{ &kattncoresplit,         "attncoresplit", 0 },
+		{ &kattnflash,             "attnflash", 0 },
+		{ &kattncorereduce,        "attncorereduce", 0 },
+		{ &kgatherq8all,           "gatherq8all", 0 },
+		{ &kscatteraddall,         "scatteraddall", 0 },
+		{ &k_vec_add_scaled,       "vec_add_scaled", 0 },
+		{ &kgrz7ew13,              "groupedz7ew13", 1 },
+		{ &kgrz7ew2,               "groupedz7ew2", 1 },
+		{ &kgrd25hew13,            "groupedd25hew13", 1 },
+		{ &kgrd25hew2,             "groupedd25hew2", 1 },
+		{ &kgrq4ew13,              "groupedq4ew13", 1 },
+		{ &kgrq4ew2,               "groupedq4ew2", 1 },
+		{ &kgrq8ew13,              "groupedq8ew13", 1 },
+		{ &kgrq8ew2,               "groupedq8ew2", 1 },
+		{ &k_vec_add_moe_shared,   "vec_add_moe_shared", 0 },
+		{ &k_logits_max,             "logits_reduce_max", 0 },
+		{ &klogitstopk,              "logitsreducetopk", 0 },
+		{ &k_logits_p1,              "logits_reduce_p1", 0 },
+		{ &k_hc_expand,              "hc_expand", 0 },
+		{ &k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 0 },
+		{ &k_hc_silu_scale_quant,    "hc_silu_scale_quant", 0 },
+		{ &khcdownq8ksplit1,         "hcdownq8ksplit1", 0 },
+		{ &khcdownq8ksplit4,         "hcdownq8ksplit4", 0 },
+		{ &k_hc_inject_weights,      "hc_inject_weights", 0 },
+		{ &k_hc_mix_reduce_quant,    "hc_mix_reduce_quant", 0 },
+		{ &k_hc_inject_add,          "hc_inject_add", 0 },
+		{ &k_hc_vec_add_moe_shared,  "hc_vec_add_moe_shared", 0 },
+		{ &kplegatenorm,             "plegatenorm", 0 },
+		{ &kpleconvadd,              "pleconvadd", 0 },
+		{ &kqsaqnormrope,            "qsaqnormrope", 0 },
+		{ &kqsakupdate,              "qsakupdate", 0 },
+		{ &kqsascore,                "qsascore", 0 },
+		{ &kqsatopk,                 "qsatopk", 0 },
+		{ &kattncoresparse,          "attncoresparse", 0 },
+		{ &kqsaunion,                "qsaunion", 0 },
+		{ &kattnflashsparse,         "attnflashsparse", 0 },
+		{ &kmtpfcadd,                "mtpfcadd", 0 },
 	};
 	size_t ki;
 	cl_int err;
 
 	for(ki = 0; ki < sizeof(ktab) / sizeof(ktab[0]); ki++){
-		*ktab[ki].dst = clCreateKernel(gpuprog, ktab[ki].name, &err);
+		cl_program p = (ktab[ki].use128 && gpuprog128 != NULL) ? gpuprog128 : gpuprog;
+		*ktab[ki].dst = clCreateKernel(p, ktab[ki].name, &err);
 		if(err != CL_SUCCESS)
 			cldie(ktab[ki].name, err);
 	}
@@ -422,9 +594,9 @@ initluts(signed char *q4sub, float *log5e8)
 	if(err != CL_SUCCESS) cldie("clCreateBuffer buf_log5e8", err);
 	buf_dummy = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 64, NULL, &err);
 	if(err != CL_SUCCESS) cldie("clCreateBuffer buf_dummy", err);
-	dev_rmax = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 16 * 128 * sizeof(float), NULL, &err);
+	dev_rmax = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 16 * 256 * sizeof(float), NULL, &err);
 	if(err != CL_SUCCESS) cldie("clCreateBuffer dev_rmax", err);
-	dev_ridx = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 16 * 128 * sizeof(int), NULL, &err);
+	dev_ridx = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 16 * 256 * sizeof(int), NULL, &err);
 	if(err != CL_SUCCESS) cldie("clCreateBuffer dev_ridx", err);
 	dev_rsum = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 128 * sizeof(float), NULL, &err);
 	if(err != CL_SUCCESS) cldie("clCreateBuffer dev_rsum", err);
@@ -449,7 +621,10 @@ gpuinit(signed char *q4sub, float *log5e8)
 	gpuctx = clCreateContext(NULL, 1, &gpudev, NULL, NULL, &err);
 	if(err != CL_SUCCESS)
 		cldie("clCreateContext failed", err);
-	gpuq = clCreateCommandQueueWithProperties(gpuctx, gpudev, NULL, &err);
+	{
+		cl_queue_properties qprops[] = { CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0 };
+		gpuq = clCreateCommandQueueWithProperties(gpuctx, gpudev, qprops, &err);
+	}
 	if(err != CL_SUCCESS)
 		cldie("clCreateCommandQueueWithProperties failed", err);
 	gpuxferq = clCreateCommandQueueWithProperties(gpuctx, gpudev, NULL, &err);
@@ -485,6 +660,14 @@ gpulayerreg(int ismtp, int layer, GpuLayerCfg *cfg)
 	} else {
 		assert(layer >= 0 && layer < gpumodel.nlayers);
 		gpulayers[layer] = *cfg;
+		if(layer == 0 && gpumodel.hccount > 0 && cfg->attnhcdown > 0 && cfg->attnhcup > 0){
+			GpuTensor *dn = &gputensors[cfg->attnhcdown - 1];
+			GpuTensor *up = &gputensors[cfg->attnhcup - 1];
+			fprintf(stderr, "gpu_ocl: hc=%d lowrank=%d down=%dx%d(k=%d) up=%dx%d(k=%d) qsa=%d/%d nexp=%d gate=%d\n",
+				gpumodel.hccount, gpumodel.hclowrank, dn->rows, dn->cols, dn->kind,
+				up->rows, up->cols, up->kind, gpumodel.idxbudget, gpumodel.idxcompress,
+				gpumodel.nexperts, cfg->gate);
+		}
 	}
 }
 
@@ -501,8 +684,10 @@ gpusupports(int kind, int rows, int cols)
 		return 0;
 	if(kind == GPU_Q8_K64)
 		return ((rows & 15) == 0 && (cols & 63) == 0);
-	if(kind == GPU_Q4_K128)
+	if(kind == GPU_Q4_K128 || kind == GPU_Z7_K128)
 		return ((rows & 15) == 0 && (cols & 127) == 0);
+	if(kind == GPU_D2_5H_K64)
+		return ((rows & 15) == 0 && (cols & 63) == 0);
 	return 0;
 }
 
@@ -650,7 +835,7 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
 			cllaunch(k_q8_t32_xmx, "q8_t32_xmx", 3, gsz, lsz, a, 10, NULL);
 		} else {
-			int t8 = (ntok > 4);
+			int t8 = (ntok >= 2);
 			size_t gsz[3] = { gx, 4, (size_t)(t8 ? ((ntok + 7) / 8) : ((ntok + 3) / 4)) };
 			if(nosk){
 				ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
@@ -681,6 +866,50 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 			size_t gsz[3] = { gx, 4, (size_t)((ntok + 3) / 4) };
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_q4lut), AMEM(buf_log5e8), AINT(n128g), AINT(gt->ngroups), AINT(rg0), AINT(ntok) };
 			cllaunch(k_q4_tn, "q4_tn", 3, gsz, lsz, a, 11, NULL);
+		}
+	} else if(gt->kind == GPU_Z7_K128){
+		int n128g = gt->gsize >> 7;
+		cl_ulong doff = (cl_ulong)gt->doff;
+		if(ntok == 1){
+			size_t gsz[2] = { gx, 4 };
+			if(nosk){
+				ClArg a[] = { AMEM(outbuf), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_log5e8), AINT(n128g), AINT(gt->ngroups), AINT(rg0), AINT(nrg) };
+				cllaunch(kz7t1nosk, "gemvz7k128t1nosk", 2, gsz, lsz, a, 9, NULL);
+			} else {
+				ClArg a[] = { AMEM(outbuf), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_log5e8), AINT(n128g), AINT(gt->ngroups), AINT(rg0) };
+				cllaunch(kz7t1, "gemvz7k128t1", 2, gsz, lsz, a, 8, NULL);
+			}
+		} else if(nosk){
+			int t8 = (ntok > 4);
+			size_t gsz[3] = { gx, 4, (size_t)(t8 ? ((ntok + 7) / 8) : ((ntok + 3) / 4)) };
+			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_log5e8), AINT(n128g), AINT(gt->ngroups), AINT(rg0), AINT(nrg), AINT(ntok) };
+			cllaunch(t8 ? kz7t8nosk : kz7t4nosk, t8 ? "gemmz7k128t8nosk" : "gemmz7k128t4nosk", 3, gsz, lsz, a, 11, NULL);
+		} else {
+			size_t gsz[3] = { gx, 4, (size_t)((ntok + 3) / 4) };
+			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_log5e8), AINT(n128g), AINT(gt->ngroups), AINT(rg0), AINT(ntok) };
+			cllaunch(kz7tn, "gemmz7k128tn", 3, gsz, lsz, a, 10, NULL);
+		}
+	} else if(gt->kind == GPU_D2_5H_K64){
+		int n64g = gt->gsize >> 6;
+		cl_ulong doff = (cl_ulong)gt->doff;
+		if(ntok == 1){
+			size_t gsz[2] = { gx, 4 };
+			if(nosk){
+				ClArg a[] = { AMEM(outbuf), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_log5e8), AINT(n64g), AINT(gt->ngroups), AINT(rg0), AINT(nrg) };
+				cllaunch(kd25ht1nosk, "gemvd25hk64t1nosk", 2, gsz, lsz, a, 9, NULL);
+			} else {
+				ClArg a[] = { AMEM(outbuf), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_log5e8), AINT(n64g), AINT(gt->ngroups), AINT(rg0) };
+				cllaunch(kd25ht1, "gemvd25hk64t1", 2, gsz, lsz, a, 8, NULL);
+			}
+		} else if(nosk){
+			int t8 = (ntok > 4);
+			size_t gsz[3] = { gx, 4, (size_t)(t8 ? ((ntok + 7) / 8) : ((ntok + 3) / 4)) };
+			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_log5e8), AINT(n64g), AINT(gt->ngroups), AINT(rg0), AINT(nrg), AINT(ntok) };
+			cllaunch(t8 ? kd25ht8nosk : kd25ht4nosk, t8 ? "gemmd25hk64t8nosk" : "gemmd25hk64t4nosk", 3, gsz, lsz, a, 11, NULL);
+		} else {
+			size_t gsz[3] = { gx, 4, (size_t)((ntok + 3) / 4) };
+			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_log5e8), AINT(n64g), AINT(gt->ngroups), AINT(rg0), AINT(ntok) };
+			cllaunch(kd25htn, "gemmd25hk64tn", 3, gsz, lsz, a, 10, NULL);
 		}
 	} else {
 		cldie("enqueuegemm unsupported kind", gt->kind);
@@ -835,10 +1064,96 @@ gpugemv1(float *out, long long outstride, int gpuid, void *xq8, int xq8stride, i
 	size_t obytes = (size_t)ntok * (size_t)gt->rows * sizeof(float);
 
 	pthread_mutex_lock(&gpulock);
+	gpuprof.bucket = GPROFMTPFC;
 	devbufensure(&scratcho1, obytes, CL_MEM_WRITE_ONLY);
 	uploadx(xq8, xq8stride, gt->cols, ntok);
 	enqueuegemm(scratcho1.mem, gt->rows, gt, scratchx.mem, ntok, 0, gt->rows);
 	readout(out, outstride, scratcho1.mem, gt->rows, ntok, CL_TRUE);
+	gpuprof.bucket = GPROFOTHER;
+	pthread_mutex_unlock(&gpulock);
+}
+
+static void enqquantv3(cl_mem dstq8, cl_mem srcf32, int cols, int ntok);
+
+void
+gpumtpfcq4(int embid, int hidid, float *xb, float *hcnorm, int ntok)
+{
+	GpuModelCfg *m = &gpumodel;
+	GpuTensor *ge = &gputensors[embid - 1];
+	GpuTensor *gh = &gputensors[hidid - 1];
+	int dim = m->dmodel, hcc = m->hccount;
+	int nhrows = ntok * hcc;
+	int nsb = (dim + 127) >> 7;
+	size_t embbytes = (size_t)ntok * (size_t)dim * sizeof(float);
+	size_t hbytes = (size_t)nhrows * (size_t)dim * sizeof(float);
+	size_t gsz[2] = { ((size_t)dim + 255UL) & ~255UL, (size_t)ntok };
+	size_t lsz[2] = { 256UL, 1UL };
+	cl_int err;
+
+	pthread_mutex_lock(&gpulock);
+	if(gpuprof.active){
+		gpuprof.sampleon = (gpuprof.fullprof || (gpuprof.nsteps % 7ULL) == 0);
+		gpuprof.nsteps++;
+		if(gpuprof.sampleon)
+			gpuprof.nprofsteps++;
+	}
+	gpuprof.bucket = GPROFMTPFC;
+	devbufensure(&devxb, embbytes, CL_MEM_READ_WRITE);
+	devbufensure(&devx, hbytes, CL_MEM_READ_WRITE);
+	devbufensure(&devhcnorm, hbytes, CL_MEM_READ_WRITE);
+	devbufensure(&scratchx, (size_t)nhrows * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&scratcho1, embbytes, CL_MEM_READ_WRITE);
+
+	{
+		static float *mtpstgemb;
+		static size_t mtpstgembcap;
+		static float *mtpstgh;
+		static size_t mtpstghcap;
+		static cl_event mtpwrev;
+
+		if(mtpwrev != NULL){
+			clWaitForEvents(1, &mtpwrev);
+			clReleaseEvent(mtpwrev);
+			mtpwrev = NULL;
+		}
+		if(embbytes > mtpstgembcap){
+			float *p = realloc(mtpstgemb, embbytes);
+			if(p != NULL){
+				mtpstgemb = p;
+				mtpstgembcap = embbytes;
+			}
+		}
+		if(hbytes > mtpstghcap){
+			float *p = realloc(mtpstgh, hbytes);
+			if(p != NULL){
+				mtpstgh = p;
+				mtpstghcap = hbytes;
+			}
+		}
+		if(mtpstgemb != NULL && mtpstgh != NULL && mtpstgembcap >= embbytes && mtpstghcap >= hbytes){
+			memcpy(mtpstgemb, xb, embbytes);
+			memcpy(mtpstgh, hcnorm, hbytes);
+			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_FALSE, 0, embbytes, mtpstgemb, 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpuq, devhcnorm.mem, CL_FALSE, 0, hbytes, mtpstgh, 0, NULL, &mtpwrev);
+		} else {
+			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, embbytes, xb, 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpuq, devhcnorm.mem, CL_TRUE, 0, hbytes, hcnorm, 0, NULL, NULL);
+		}
+	}
+	if(err != CL_SUCCESS){
+		gpuwarn("gpumtpfcq4 write", err);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
+	enqquantv3(scratchx.mem, devxb.mem, dim, ntok);
+	enqueuegemm(scratcho1.mem, dim, ge, scratchx.mem, ntok, 0, dim);
+	enqquantv3(scratchx.mem, devhcnorm.mem, dim, nhrows);
+	enqueuegemm(devx.mem, dim, gh, scratchx.mem, nhrows, 0, dim);
+	{
+		ClArg a[] = { AMEM(devx.mem), AMEM(scratcho1.mem), AINT(dim), AINT(hcc), AINT(ntok) };
+		cllaunch(kmtpfcadd, "mtpfcadd", 2, gsz, lsz, a, 5, NULL);
+	}
+	gpuprof.bucket = GPROFOTHER;
 	pthread_mutex_unlock(&gpulock);
 }
 
@@ -1104,7 +1419,7 @@ static void
 evict_lru_locked(long long need, int exclude_sid)
 {
 	moecacheshrink(need);
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 85) / 100){
+	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 90) / 100){
 		int best = -1;
 		unsigned long long bestuse = ~0ULL;
 		int i;
@@ -1544,40 +1859,71 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 	int nsbd = (m->dmodel + 127) >> 7;
 	cl_mem wnorm = gpubuf(idnorm);
 
+	GpuTensor *gdn = &gputensors[iddown - 1];
+	GpuTensor *gup = &gputensors[idup - 1];
+	int ksplit = 1;
+	if(gdn->kind == GPU_Q8_K64 && ntok <= 8 && (gdn->rows >> 4) <= 32 && (gdn->cols >> 6) >= 32)
+		ksplit = 8;
+
 	assert(hcc > 0 && m->hclowrank > 0 && (m->dmodel & 127) == 0);
 	devbufensure(&devhcnorm, (size_t)ntok * (size_t)hcdim * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devhcq8, (size_t)ntok * (size_t)nsbhc * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&devhcmid, (size_t)ntok * (size_t)m->hclowrank * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devhcmid, (size_t)ksplit * (size_t)ntok * (size_t)m->hclowrank * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devhcgate, (size_t)ntok * (size_t)hcdim * sizeof(float), CL_MEM_READ_WRITE);
 	if(idinj > 0)
 		devbufensure(&devhcinj, (size_t)ntok * (size_t)hcc * sizeof(float), CL_MEM_READ_WRITE);
 
 	{
-		size_t gsz[2] = { 256, (size_t)ntok * (size_t)hcc };
-		size_t lsz[2] = { 256, 1 };
-		ClArg a[] = { AMEM(devhcnorm.mem), AMEM(devhcq8.mem), AMEM(inbuf), AMEM(wnorm), AINT(m->dmodel), AINT(hcc), AFLT(m->eps) };
-		cllaunch(k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 2, gsz, lsz, a, 7, NULL);
-	}
-	enqueuegemm(devhcmid.mem, m->hclowrank, &gputensors[iddown - 1], devhcq8.mem, ntok, 0, m->hclowrank);
-	if(idinj > 0){
-		cl_mem winj = gpubuf(idinj);
-		size_t gsz[2] = { (size_t)hcc * 256, (size_t)ntok };
-		size_t lsz[2] = { 256, 1 };
-		ClArg a[] = { AMEM(devhcinj.mem), AMEM(devhcnorm.mem), AMEM(winj), AINT(hcdim), AINT(hcc), AFLT(invhc) };
-		cllaunch(k_hc_inject_weights, "hc_inject_weights", 2, gsz, lsz, a, 6, NULL);
-	}
-	{
-		size_t gsz[2] = { (size_t)nsbmid * 32, (size_t)ntok };
-		size_t lsz[2] = { 32, 1 };
-		ClArg a[] = { AMEM(devhcq8.mem), AMEM(devhcmid.mem), AINT(m->hclowrank), AFLT(invhc) };
-		cllaunch(k_hc_silu_scale_quant, "hc_silu_scale_quant", 2, gsz, lsz, a, 4, NULL);
-	}
-	enqueuegemm(devhcgate.mem, hcdim, &gputensors[idup - 1], devhcq8.mem, ntok, 0, hcdim);
-	{
-		size_t gsz[2] = { (size_t)nsbd * 32, (size_t)ntok };
-		size_t lsz[2] = { 32, 1 };
-		ClArg a[] = { AMEM(outf32), AMEM(outq8), AMEM(devhcgate.mem), AMEM(devhcnorm.mem), AINT(m->dmodel), AINT(hcc), AFLT(invhc), AINT(writef32), AINT(writeq8) };
-		cllaunch(k_hc_mix_reduce_quant, "hc_mix_reduce_quant", 2, gsz, lsz, a, 9, NULL);
+		int prevb = gpuprof.bucket;
+		gpuprof.bucket = GPROFHCAUX;
+		{
+			size_t gsz[2] = { 256, (size_t)ntok * (size_t)hcc };
+			size_t lsz[2] = { 256, 1 };
+			ClArg a[] = { AMEM(devhcnorm.mem), AMEM(devhcq8.mem), AMEM(inbuf), AMEM(wnorm), AINT(m->dmodel), AINT(hcc), AFLT(m->eps) };
+			cllaunch(k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 2, gsz, lsz, a, 7, NULL);
+		}
+		gpuprof.bucket = GPROFHCGEMM;
+		if(ksplit > 1){
+			int nrg = gdn->rows >> 4;
+			int nblk = gdn->cols >> 6;
+			size_t lsz[3] = { 16, 4, 1 };
+			if(ntok == 1){
+				size_t gsz[3] = { (size_t)nrg * 16UL, 4UL, (size_t)ksplit };
+				ClArg a[] = { AMEM(devhcmid.mem), AMEM(gdn->buf), AMEM(devhcq8.mem), AINT(nblk), AINT(ksplit), AINT(m->hclowrank) };
+				cllaunch(khcdownq8ksplit1, "hcdownq8ksplit1", 3, gsz, lsz, a, 6, NULL);
+			} else {
+				size_t ntg = (size_t)((ntok + 7) >> 3);
+				size_t gsz[3] = { (size_t)nrg * 16UL, 4UL, (size_t)ksplit * ntg };
+				ClArg a[] = { AMEM(devhcmid.mem), AMEM(gdn->buf), AMEM(devhcq8.mem), AINT(nblk), AINT(nsbhc), AINT(ksplit), AINT(m->hclowrank), AINT(ntok) };
+				cllaunch(khcdownq8ksplit4, "hcdownq8ksplit4", 3, gsz, lsz, a, 8, NULL);
+			}
+		} else {
+			enqueuegemm(devhcmid.mem, m->hclowrank, gdn, devhcq8.mem, ntok, 0, m->hclowrank);
+		}
+		gpuprof.bucket = GPROFHCAUX;
+		if(idinj > 0){
+			cl_mem winj = gpubuf(idinj);
+			size_t gsz[2] = { (size_t)hcc * 256, (size_t)ntok };
+			size_t lsz[2] = { 256, 1 };
+			ClArg a[] = { AMEM(devhcinj.mem), AMEM(devhcnorm.mem), AMEM(winj), AINT(hcdim), AINT(hcc), AFLT(invhc) };
+			cllaunch(k_hc_inject_weights, "hc_inject_weights", 2, gsz, lsz, a, 6, NULL);
+		}
+		{
+			size_t gsz[2] = { (size_t)nsbmid * 32, (size_t)ntok };
+			size_t lsz[2] = { 32, 1 };
+			ClArg a[] = { AMEM(devhcq8.mem), AMEM(devhcmid.mem), AINT(m->hclowrank), AFLT(invhc), AINT(ksplit), AINT(ntok) };
+			cllaunch(k_hc_silu_scale_quant, "hc_silu_scale_quant", 2, gsz, lsz, a, 6, NULL);
+		}
+		gpuprof.bucket = GPROFHCGEMM;
+		enqueuegemm(devhcgate.mem, hcdim, gup, devhcq8.mem, ntok, 0, hcdim);
+		gpuprof.bucket = GPROFHCAUX;
+		{
+			size_t gsz[2] = { (size_t)nsbd * 32, (size_t)ntok };
+			size_t lsz[2] = { 32, 1 };
+			ClArg a[] = { AMEM(outf32), AMEM(outq8), AMEM(devhcgate.mem), AMEM(devhcnorm.mem), AINT(m->dmodel), AINT(hcc), AFLT(invhc), AINT(writef32), AINT(writeq8) };
+			cllaunch(k_hc_mix_reduce_quant, "hc_mix_reduce_quant", 2, gsz, lsz, a, 9, NULL);
+		}
+		gpuprof.bucket = prevb;
 	}
 }
 
@@ -1620,10 +1966,10 @@ attnspcount(int nseq, int nkvgroups, int ntok)
 {
 	int nsplits, want;
 
-	nsplits = (nseq + 127) / 128;
+	nsplits = (nseq + 63) / 64;
 	if(nsplits < 1)
 		nsplits = 1;
-	want = 120 / (nkvgroups * ntok);
+	want = 160 / (nkvgroups * ntok);
 	if(want < 1)
 		want = 1;
 	if(nsplits > want)
@@ -1763,13 +2109,21 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 		int useflash = (cur >= 2 && comp <= 4 && maxnblk <= 65536 && (size_t)(32 * nwgq * 2) <= attnflashmaxwg);
 		int ngrp = (cur + 3) >> 2;
 		int nvis = (maxnblk < kblk ? maxnblk : kblk) * comp + (comp - 1);
-		int nsplits = attnspcount(useflash ? ((nvis + comp - 1) / comp) : nvis, nkvgroups, useflash ? ngrp : cur);
+		int nsplits = attnspcount(nvis, nkvgroups, useflash ? ngrp : cur);
+		if(useflash){
+			int maxblksplits = ((nvis / comp) + 3) / 4;
+			if(maxblksplits < 1)
+				maxblksplits = 1;
+			if(nsplits > maxblksplits)
+				nsplits = maxblksplits;
+		}
 		cl_event *curev = (tokoff + cur == ntok) ? evout : NULL;
 		cl_mem pml = buf_dummy, pacc = buf_dummy;
 
 		devbufensure(&devqsascores, (size_t)cur * (size_t)(maxnblk > 0 ? maxnblk : 1) * sizeof(float), CL_MEM_READ_WRITE);
 		devbufensure(&devqsatopblk, (size_t)cur * (size_t)kblk * sizeof(int), CL_MEM_READ_WRITE);
 
+		gpuprof.bucket = GPROFATTNQSA;
 		if(maxnblk > kblk){
 			size_t nbg = ((size_t)maxnblk + 7UL) / 8UL;
 			size_t sgsz[3] = { nbg * 32UL, 8UL, (size_t)cur };
@@ -1812,6 +2166,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				};
 				cllaunch(kqsaunion, "qsaunion", 2, ugsz, ulsz, ua, 10, NULL);
 			}
+			gpuprof.bucket = GPROFATTNCORE;
 			{
 				ClArg a[] = {
 					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
@@ -1823,6 +2178,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				cllaunch(kattnflashsparse, "attnflashsparse", 3, gsz, lsz, a, 23, (nsplits == 1) ? curev : NULL);
 			}
 		} else {
+			gpuprof.bucket = GPROFATTNCORE;
 			size_t gsz[3] = { (size_t)nsplits * 32UL, (size_t)nkvgroups * (size_t)nwgq, (size_t)cur };
 			size_t lsz[3] = { 32UL, (size_t)nwgq, 1UL };
 			ClArg a[] = {
@@ -1867,6 +2223,7 @@ enqsharedasync(GpuLayerCfg *lc, cl_mem xq8buf, int ntok)
 	devbufensure(&scratchhbq8, hbq8bytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchshout, outbytes, CL_MEM_WRITE_ONLY);
 
+	gpuprof.bucket = GPROFSHARED;
 	enqueuegemm(scratchhb1.mem, sdim, gw1, xq8buf, ntok, 0, sdim);
 	enqueuegemm(scratchhb3.mem, sdim, gw3, xq8buf, ntok, 0, sdim);
 	{
@@ -1874,10 +2231,11 @@ enqsharedasync(GpuLayerCfg *lc, cl_mem xq8buf, int ntok)
 		cllaunch(k_swiglu_quant, "swiglu_rht32_quant", 2, gsz, lsz, a, 4, NULL);
 	}
 	enqueuegemm(scratchshout.mem, gw2->rows, gw2, scratchhbq8.mem, ntok, 0, gw2->rows);
+	gpuprof.bucket = GPROFOTHER;
 }
 
 static void
-finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8stride)
+finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
 {
 	GpuModelCfg *m = &gpumodel;
 	int nsb = (m->dmodel + 127) >> 7;
@@ -1890,12 +2248,60 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 	devbufensure(&devxb, xbbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, q8tot, CL_MEM_READ_WRITE);
 
+	gpuprof.bucket = lc->islinear ? GPROFGDNNORM : GPROFATTNNORM;
 	if(m->hccount > 0)
 		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->mlphcnorm, lc->mlphcdown, lc->mlphcup, lc->mlphcinj, ntok, 1, 1);
 	else
 		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsffn, m->dmodel, m->eps, ntok, 1, 1);
 
-	err = clEnqueueReadBuffer(gpuq, devxb.mem, CL_FALSE, 0, xbbytes, xbout, 0, NULL, NULL);
+	if(logitsout != NULL && lc->gate > 0 && m->nexperts > 0){
+		size_t lbytes = (size_t)ntok * (size_t)m->nexperts * sizeof(float);
+		size_t gbytes = (size_t)ntok * sizeof(float);
+		int hasshg = (lc->shgate > 0);
+		cl_mem wg = gpubuf(lc->gate);
+		cl_mem wsh = hasshg ? gpubuf(lc->shgate) : buf_dummy;
+		size_t gsz[2] = { (size_t)(m->nexperts + (hasshg ? 1 : 0)) * 32UL, (size_t)ntok };
+		size_t lsz[2] = { 32UL, 1UL };
+
+		devbufensure(&devmoelogits, lbytes, CL_MEM_READ_WRITE);
+		devbufensure(&devshgate, gbytes, CL_MEM_READ_WRITE);
+		gpuprof.bucket = GPROFMOECOMMIT;
+		{
+			ClArg a[] = {
+				AMEM(devmoelogits.mem), AMEM(devshgate.mem), AMEM(wg), AMEM(wsh), AMEM(devxb.mem),
+				AINT(m->nexperts), AINT(m->dmodel), AINT(hasshg),
+			};
+			cllaunch(kmoegatef32, "moegatef32", 2, gsz, lsz, a, 8, NULL);
+		}
+		err = clEnqueueReadBuffer(gpuq, devmoelogits.mem, CL_FALSE, 0, lbytes, logitsout, 0, NULL, &evread);
+		if(err != CL_SUCCESS){
+			gpuwarn("finishffnprep read moelogits", err);
+			pthread_mutex_unlock(&gpulock);
+			return;
+		}
+		if(gpuprof.active && evread != NULL)
+			gpuprofpush(evread, GPROFXFER);
+		gpuflush("finishffnprep router flush");
+		if(lc->shw1 > 0 && lc->shw3 > 0 && lc->shw2 > 0){
+			enqsharedasync(lc, scratchx.mem, ntok);
+			gpuflush("finishffnprep shared flush");
+		}
+		pthread_mutex_unlock(&gpulock);
+		err = clWaitForEvents(1, &evread);
+		clReleaseEvent(evread);
+		if(err != CL_SUCCESS)
+			gpuwarn("finishffnprep router wait", err);
+		return;
+	}
+
+	{
+		cl_event evxb = NULL;
+		err = clEnqueueReadBuffer(gpuq, devxb.mem, CL_FALSE, 0, xbbytes, xbout, 0, NULL, gpuprof.active ? &evxb : NULL);
+		if(evxb != NULL){
+			gpuprofpush(evxb, GPROFXFER);
+			clReleaseEvent(evxb);
+		}
+	}
 	if(err != CL_SUCCESS){
 		gpuwarn("finishffnprep read xb", err);
 		pthread_mutex_unlock(&gpulock);
@@ -1917,6 +2323,8 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 			return;
 		}
 	}
+	if(gpuprof.active && evread != NULL)
+		gpuprofpush(evread, GPROFXFER);
 	/* Flush readback batch before enqueuing shared_expert so evread completes immediately. */
 	gpuflush("finishffnprep read flush");
 
@@ -1941,6 +2349,54 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 }
 
 void
+gpureadffnin(float *xbout, void *xbq8out, int xbq8stride, int ntok)
+{
+	GpuModelCfg *m = &gpumodel;
+	int nsb = (m->dmodel + 127) >> 7;
+	size_t xbbytes = (size_t)ntok * (size_t)m->dmodel * sizeof(float);
+	size_t q8row = (size_t)nsb * V3XACTSZ;
+	size_t q8tot = (size_t)ntok * q8row;
+	cl_event evread = NULL;
+	cl_int err;
+
+	pthread_mutex_lock(&gpulock);
+	if(xbout != NULL){
+		err = clEnqueueReadBuffer(gpuq, devxb.mem, CL_FALSE, 0, xbbytes, xbout, 0, NULL, NULL);
+		if(err != CL_SUCCESS){
+			gpuwarn("gpureadffnin read xb", err);
+			pthread_mutex_unlock(&gpulock);
+			return;
+		}
+	}
+	if(ntok == 1 || (size_t)xbq8stride == q8row){
+		err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, 0, q8tot, xbq8out, 0, NULL, &evread);
+	} else {
+		ensurehostx(q8tot);
+		err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, 0, q8tot, host_xbuf, 0, NULL, &evread);
+	}
+	if(err != CL_SUCCESS){
+		gpuwarn("gpureadffnin read xbq8", err);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
+	if(gpuprof.active && evread != NULL)
+		gpuprofpush(evread, GPROFXFER);
+	gpuflush("gpureadffnin flush");
+	pthread_mutex_unlock(&gpulock);
+	err = clWaitForEvents(1, &evread);
+	clReleaseEvent(evread);
+	if(err != CL_SUCCESS){
+		gpuwarn("gpureadffnin wait", err);
+		return;
+	}
+	if(ntok > 1 && (size_t)xbq8stride != q8row){
+		int t;
+		for(t = 0; t < ntok; t++)
+			memcpy((unsigned char*)xbq8out + (size_t)t * (size_t)xbq8stride, host_xbuf + (size_t)t * q8row, q8row);
+	}
+}
+
+void
 gpuxupload(float *x, int width, int ntok, int expand)
 {
 	GpuModelCfg *m = &gpumodel;
@@ -1948,6 +2404,12 @@ gpuxupload(float *x, int width, int ntok, int expand)
 	cl_int err;
 
 	pthread_mutex_lock(&gpulock);
+	if(gpuprof.active){
+		gpuprof.sampleon = (gpuprof.fullprof || (gpuprof.nsteps % 7ULL) == 0);
+		gpuprof.nsteps++;
+		if(gpuprof.sampleon)
+			gpuprof.nprofsteps++;
+	}
 	if(m->hccount > 0 && expand){
 		size_t gsz[2] = { ((size_t)width + 255) & ~255UL, (size_t)ntok };
 		size_t lsz[2] = { 256, 1 };
@@ -1996,12 +2458,32 @@ gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify)
 	devbufensure(&devhcgate, hcbytes, CL_MEM_READ_WRITE);
 	devbufensure(&devhcnorm, hcbytes, CL_MEM_READ_WRITE);
 
-	err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, embbytes, pleemb, 0, NULL, NULL);
+	{
+		/* Staging buffer per layer so clEnqueueWriteBuffer can be non-blocking without
+		 * draining the previous layer's async Shared FFN + Hot MoE + MoE Commit. */
+		static unsigned char *plestage[128];
+		static size_t plestagecap[128];
+		int slot = layer & 127;
+		if(plestagecap[slot] < embbytes){
+			unsigned char *nb = realloc(plestage[slot], embbytes);
+			if(nb != NULL){
+				plestage[slot] = nb;
+				plestagecap[slot] = embbytes;
+			}
+		}
+		if(plestagecap[slot] >= embbytes){
+			memcpy(plestage[slot], pleemb, embbytes);
+			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_FALSE, 0, embbytes, plestage[slot], 0, NULL, NULL);
+		} else {
+			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, embbytes, pleemb, 0, NULL, NULL);
+		}
+	}
 	if(err != CL_SUCCESS){
 		pthread_mutex_unlock(&gpulock);
 		gpuwarn("gpuplelayer write pleemb", err);
 		return;
 	}
+	gpuprof.bucket = GPROFPLE;
 	enqquantv3(scratchx.mem, devxb.mem, edim, ntok);
 	enqueuegemm_qkv(devhcgate.mem, hcdim, &gputensors[lc->plekey - 1],
 		devxb.mem, dim, &gputensors[lc->pleval - 1],
@@ -2037,7 +2519,7 @@ gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify)
 }
 
 void
-gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride)
+gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
 {
 	GpuSession *gs;
 	GpuModelCfg *m = &gpumodel;
@@ -2058,17 +2540,20 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 	devbufensure(&devyq8, (size_t)ntok * (size_t)nsbv * V3XACTSZ, CL_MEM_READ_WRITE);
 	devbufensure(&scratcho3, (size_t)ntok * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 
+	gpuprof.bucket = GPROFGDNNORM;
 	if(m->hccount > 0)
 		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->attnhcnorm, lc->attnhcdown, lc->attnhcup, lc->attnhcinj, ntok, 1, 1);
 	else
 		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, ntok, 1, 1);
 
+	gpuprof.bucket = GPROFGDNINPROJ;
 	enqueuegemm_qkv(scratcho1.mem, m->convdim, &gputensors[lc->qkv - 1],
 		scratcho2.mem, m->valdim, &gputensors[lc->z - 1],
 		buf_dummy, 0, NULL, scratchx.mem, ntok);
 	enqgemvab(devga.mem, devgb.mem, lc->a, lc->b, devxb.mem, m->nvheads, m->dmodel, ntok);
 
 	assert(!verify || ntok - 1 <= MTP_MAX_DRAFT_GPU);
+	gpuprof.bucket = GPROFGDNCONV;
 	{
 		cl_mem cwbuf = gpubuf(lc->convw);
 		cl_mem cbak = (gs->has_bak && gdnconvbak.mem != NULL) ? gdnconvbak.mem : buf_dummy;
@@ -2085,6 +2570,7 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 	}
 
 	assert(m->dk <= 128 && (m->dk & 15) == 0);
+	gpuprof.bucket = GPROFGDNREC;
 	{
 		cl_mem sbak = (gs->has_bak && gdnstatebak.mem != NULL) ? gdnstatebak.mem : buf_dummy;
 		cl_mem dtbuf = gpubuf(lc->dtbias);
@@ -2126,8 +2612,8 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 				cllaunch(k_gdn_chunk_state, "gdn_chunk_state", 2, sgsz, slsz, sa, 14, NULL);
 			}
 		} else {
-			size_t gsz[2] = { (size_t)m->dv, (size_t)m->nvheads };
-			size_t lsz[2] = { 16, 1 };
+			size_t gsz[2] = { (size_t)((m->dv + 15) >> 4) * 16, (size_t)m->nvheads * 8 };
+			size_t lsz[2] = { 16, 8 };
 			ClArg a[] = {
 				AMEM(gs->gdn_state), AMEM(sbak), AMEM(scratcho1.mem), AMEM(devga.mem), AMEM(devgb.mem),
 				AMEM(dtbuf), AMEM(albuf), AMEM(devgy.mem),
@@ -2145,6 +2631,7 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 		}
 	}
 
+	gpuprof.bucket = GPROFGDNOUTPROJ;
 	if(m->hccount > 0){
 		enqueuegemm_ex(scratcho3.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, ntok, 0, m->dmodel, 0);
 		enqhcadd(devx.mem, scratcho3.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
@@ -2152,11 +2639,11 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
 	}
 
-	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride);
+	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride, logitsout);
 }
 
 void
-gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride)
+gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
 {
 	GpuSession *gs;
 	GpuModelCfg *m = &gpumodel;
@@ -2189,16 +2676,19 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 	devbufensure(&devgy, (size_t)ntok * (size_t)qdim * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devyq8, (size_t)ntok * (size_t)nsbq * V3XACTSZ, CL_MEM_READ_WRITE);
 
+	gpuprof.bucket = GPROFATTNNORM;
 	if(m->hccount > 0)
 		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->attnhcnorm, lc->attnhcdown, lc->attnhcup, lc->attnhcinj, ntok, 0, 1);
 	else
 		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, ntok, 0, 1);
 
+	gpuprof.bucket = GPROFATTNQKV;
 	enqueuegemm_qkv(scratcho1.mem, qindim, &gputensors[lc->wq - 1],
 		scratcho2.mem, kvdim, &gputensors[lc->wk - 1],
 		scratcho3.mem, kvdim, &gputensors[lc->wv - 1], scratchx.mem, ntok);
 
 	if(hasidx){
+		gpuprof.bucket = GPROFATTNQSA;
 		int idxqkdim = (m->idxnheads + m->idxkvheads) * m->idxheaddim;
 		int maxblks = gs->capseq / m->idxcompress;
 		cl_mem qnbuf = gpubuf(lc->idxqnorm), knbuf = gpubuf(lc->idxknorm);
@@ -2234,6 +2724,7 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 		}
 	}
 
+	gpuprof.bucket = GPROFATTNROPE;
 	{
 		cl_mem qnbuf = gpubuf(lc->qnorm), knbuf = gpubuf(lc->knorm);
 		cl_mem bqbuf = gpubuf(lc->bq), bkbuf = gpubuf(lc->bk), bvbuf = gpubuf(lc->bv);
@@ -2250,11 +2741,13 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 		cllaunch(k_attn_norm_rope_kv, "attn_norm_rope_kv", 2, gsz, lsz, a, 23, NULL);
 	}
 
+	gpuprof.bucket = GPROFATTNCORE;
 	if(hasidx && (startpos + ntok) / m->idxcompress > m->idxbudget / m->idxcompress)
 		attncoresparserun(kc, vc, ismtp ? gs->mtpidxkblk : gs->idxkblk, fidx, gs->capseq, startpos, ntok, NULL);
 	else
 		attncorerun(kc, vc, fidx, gs->capseq, startpos, ntok, NULL);
 
+	gpuprof.bucket = GPROFATTNWO;
 	enqquantv3(devyq8.mem, devgy.mem, qdim, ntok);
 	if(m->hccount > 0){
 		enqueuegemm_ex(devxb.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, ntok, 0, m->dmodel, 0);
@@ -2263,30 +2756,36 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
 	}
 
-	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride);
+	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride, logitsout);
 }
 
 enum {
 	MOESLOTEMPTY = 0,
 	MOESLOTLOADING = 1,
 	MOESLOTREADY = 2,
-	MOEMAXSLOTS = 4096,
+	MOEMAXSLOTS = 7168,
 	MOEMAXHOT = 64,
 	MOEMAXTOKS = 2048,
-	MOEKVHEADROOM = 512LL * 1024 * 1024,
+	MOEPROMBATCH = 32,
+	MOEPROFCAP = 128,
+	MOEMAXSLABS = 8,
+	MOEKVHEADROOM = 256LL * 1024 * 1024,
 };
+
+#define MOESLABSZ (1024ULL * 1024 * 1024)
 
 typedef struct MoeExpSrc MoeExpSrc;
 struct MoeExpSrc {
 	int supported;
+	int okind1, okind3, okind2;
 	int kind1, rows1, cols1, g1, ng1;
-	long long bb1, tb1;
+	long long obb1, bb1, tb1;
 	void *d1;
 	int kind3, rows3, cols3, g3, ng3;
-	long long bb3, tb3;
+	long long obb3, bb3, tb3;
 	void *d3;
 	int kind2, rows2, cols2, g2, ng2;
-	long long bb2, tb2;
+	long long obb2, bb2, tb2;
 	void *d2;
 	size_t off1, off3, off2, totbytes;
 };
@@ -2294,30 +2793,58 @@ struct MoeExpSrc {
 typedef struct MoeCacheSlot MoeCacheSlot;
 struct MoeCacheSlot {
 	int state;
-	int pinned;
 	int layer;
 	int expert;
+	int slab;
 	unsigned int score;
 	long long vrambytes;
-	cl_mem mem;
+	size_t slaboff;
+	size_t capbytes;
 	GpuTensor ew1, ew3, ew2;
-	cl_event useev;
 };
 
 typedef struct MoeHotJob MoeHotJob;
 struct MoeHotJob {
 	int slot;
+	int slab;
 	int nitems;
 	int tokoff;
 	float weight;
+	size_t slaboff;
+	size_t off1, off3, off2;
 	GpuTensor ew1, ew3, ew2;
 };
+
+typedef struct MoeJobMeta MoeJobMeta;
+struct MoeJobMeta {
+	cl_ulong w1;
+	cl_ulong doff1;
+	cl_ulong w3;
+	cl_ulong doff3;
+	cl_ulong w2;
+	cl_ulong doff2;
+	int kind1;
+	int kind3;
+	int kind2;
+	int n128g1;
+	int ng1;
+	int n128g2;
+	int ng2;
+	int tokoff;
+	int m;
+	int slab;
+};
+
+static cl_mem moeslabs[MOEMAXSLABS];
+static size_t moeslabused[MOEMAXSLABS];
+static size_t moeslabcap[MOEMAXSLABS];
 
 static struct {
 	int enabled, nlayers, nexperts, dmodel, moedff;
 	int nsupported, nslots, running, stop, wake, bulkfill, statreg;
 	unsigned int tokcount;
-	unsigned long long stathits, statmisses, statpromotes, statshrinks;
+	unsigned long long stathits, statmisses, statpromotes, statshrinks, statpromns;
+	unsigned long long turnhits, turnmisses, turnpromotes, turnpromns;
 	int nhot, tottoks, maxitems;
 	MoeHotJob hot[MOEMAXHOT];
 	int hottoks[MOEMAXTOKS];
@@ -2339,8 +2866,8 @@ gpumoecachestats(char *buf, int sz)
 {
 	int used = 0, i;
 	long long vb = 0;
-	unsigned long long tot;
-	double pct = 0.0;
+	unsigned long long tot, ttot;
+	double pct = 0.0, tpct = 0.0;
 
 	if(buf == NULL || sz <= 0)
 		return;
@@ -2357,12 +2884,111 @@ gpumoecachestats(char *buf, int sz)
 	tot = moecache.stathits + moecache.statmisses;
 	if(tot > 0)
 		pct = 100.0 * (double)moecache.stathits / (double)tot;
+	ttot = moecache.turnhits + moecache.turnmisses;
+	if(ttot > 0)
+		tpct = 100.0 * (double)moecache.turnhits / (double)ttot;
 	snprintf(buf, (size_t)sz,
-		"GPU MoE Hot Cache             : %llu/%llu hits (%.1f%%) | slots=%d/%d (%.2f GiB) | prom=%llu shrink=%llu\n",
+		"GPU MoE Hot Cache             : turn %llu/%llu (%.1f%%) | total %llu/%llu (%.1f%%) | slots=%d/%d (%.2f GiB) | turnprom=%llu (%.1f ms) totprom=%llu (%.1f ms) shrink=%llu\n",
+		moecache.turnhits, ttot, tpct,
 		moecache.stathits, tot, pct, used, moecache.nslots,
 		(double)vb / (1024.0 * 1024.0 * 1024.0),
-		moecache.statpromotes, moecache.statshrinks);
+		moecache.turnpromotes, (double)moecache.turnpromns * 1e-6,
+		moecache.statpromotes, (double)moecache.statpromns * 1e-6, moecache.statshrinks);
 	pthread_mutex_unlock(&moecache.lock);
+}
+
+void
+gpuprofreset(void)
+{
+	if(!gpuenabled)
+		return;
+	pthread_mutex_lock(&gpulock);
+	gpuprofdrain(1);
+	memset(gpuprof.hwns, 0, sizeof(gpuprof.hwns));
+	memset(gpuprof.waitns, 0, sizeof(gpuprof.waitns));
+	memset(gpuprof.calls, 0, sizeof(gpuprof.calls));
+	gpuprof.bucket = GPROFOTHER;
+	gpuprof.fullprof = (getenv("AIGPU_FULLPROF") != NULL);
+	gpuprof.nsteps = 0;
+	gpuprof.nprofsteps = 0;
+	gpuprof.active = 1;
+	gpuprof.sampleon = 1;
+	pthread_mutex_unlock(&gpulock);
+
+	pthread_mutex_lock(&moecache.lock);
+	moecache.turnhits = 0;
+	moecache.turnmisses = 0;
+	moecache.turnpromotes = 0;
+	moecache.turnpromns = 0;
+	pthread_mutex_unlock(&moecache.lock);
+}
+
+void
+gpuprofformat(char *buf, int sz, long long ngen, double genms)
+{
+	unsigned long long hw[GPROFNBUCKETS], wt[GPROFNBUCKETS], cnt[GPROFNBUCKETS];
+	unsigned long long tothw = 0, totcalls = 0, ns, nps;
+	double scale = 1.0;
+	int i, n = 0;
+
+	if(buf == NULL || sz <= 0)
+		return;
+	buf[0] = '\0';
+	if(!gpuenabled || ngen <= 0 || genms <= 0.0)
+		return;
+	pthread_mutex_lock(&gpulock);
+	gpuprofdrain(1);
+	memcpy(hw, gpuprof.hwns, sizeof(hw));
+	memcpy(wt, gpuprof.waitns, sizeof(wt));
+	memcpy(cnt, gpuprof.calls, sizeof(cnt));
+	ns = gpuprof.nsteps;
+	nps = gpuprof.nprofsteps;
+	gpuprof.active = 0;
+	gpuprof.sampleon = 0;
+	pthread_mutex_unlock(&gpulock);
+
+	if(nps > 0 && ns > nps)
+		scale = (double)ns / (double)nps;
+	for(i = 0; i < GPROFNBUCKETS; i++){
+		tothw += hw[i];
+		totcalls += cnt[i];
+	}
+	if(totcalls == 0)
+		return;
+	n += snprintf(buf + n, (size_t)(sz - n),
+		"-------------------------------------------------------------------------\n"
+		"GPU HW KERNEL BREAKDOWN (OpenCL Profiling, %llu/%llu steps sampled):\n"
+		"Kernel Group             HW (ms)   ms/token     %% Wall    Calls  Avg(us) QWait(ms)\n"
+		"-------------------------------------------------------------------------\n",
+		nps, ns);
+	for(i = 1; i < GPROFNBUCKETS && n < sz - 128; i++){
+		double ms, mpt, pct, avgus, qms;
+		if(cnt[i] == 0)
+			continue;
+		ms = (double)hw[i] * 1e-6 * scale;
+		mpt = ms / (double)ngen;
+		pct = 100.0 * ms / genms;
+		avgus = ((double)hw[i] * 1e-3) / (double)cnt[i];
+		qms = (double)wt[i] * 1e-6 * scale;
+		n += snprintf(buf + n, (size_t)(sz - n),
+			"%-22s : %8.2f %9.3f   %6.2f%%  %7llu %8.1f %9.2f\n",
+			gprofnames[i], ms, mpt, pct, (unsigned long long)((double)cnt[i] * scale + 0.5), avgus, qms);
+	}
+	if(cnt[0] > 0 && n < sz - 128){
+		double ms = (double)hw[0] * 1e-6 * scale;
+		n += snprintf(buf + n, (size_t)(sz - n),
+			"%-22s : %8.2f %9.3f   %6.2f%%  %7llu %8.1f %9.2f\n",
+			gprofnames[0], ms, ms / (double)ngen, 100.0 * ms / genms,
+			(unsigned long long)((double)cnt[0] * scale + 0.5), ((double)hw[0] * 1e-3) / (double)cnt[0], (double)wt[0] * 1e-6 * scale);
+	}
+	if(n < sz - 128){
+		double totms = (double)tothw * 1e-6 * scale;
+		n += snprintf(buf + n, (size_t)(sz - n),
+			"-------------------------------------------------------------------------\n"
+			"%-22s : %8.2f %9.3f   %6.2f%%  %7llu\n",
+			"Total GPU HW Active", totms, totms / (double)ngen, 100.0 * totms / genms,
+			(unsigned long long)((double)totcalls * scale + 0.5));
+	}
 }
 
 static void
@@ -2381,7 +3007,88 @@ alignupsz(size_t v, size_t a)
 }
 
 static void
-moetensorfill(GpuTensor *gt, int kind, int rows, int cols, int gsize, int ngroups, long long blkbytes, cl_mem buf)
+repackz7tile(unsigned char *dst, const unsigned char *src, int rows, int cols, long long z7bb, long long z7tb)
+{
+	long long nblk = (long long)(rows >> 4) * (long long)(cols >> 7);
+	long long z7doff = (z7bb + 63) & ~63LL;
+	long long dbytes = z7tb - z7doff;
+	long long b;
+
+	for(b = 0; b < nblk; b++){
+		const unsigned char *zp = src + b * 808LL;
+		unsigned char *dp = dst + b * 808LL;
+		uint32_t p0[16][4], p1[16][4], p2[16][4];
+		int tile, s, pr, c, r;
+
+		memcpy(dp, zp, 40);
+		memset(p0, 0, sizeof(p0));
+		memset(p1, 0, sizeof(p1));
+		memset(p2, 0, sizeof(p2));
+		for(tile = 0; tile < 4; tile++){
+			for(s = 0; s < 8; s++){
+				const unsigned char *zsp = zp + 40 + (tile * 8 + s) * 24;
+				for(pr = 0; pr < 8; pr++){
+					uint32_t v24 = (uint32_t)zsp[pr * 3] | ((uint32_t)zsp[pr * 3 + 1] << 8) | ((uint32_t)zsp[pr * 3 + 2] << 16);
+					uint32_t lo = v24 & 0xFFFU, hi = (v24 >> 12) & 0xFFFU;
+					int r0 = pr * 2, r1 = r0 + 1;
+					for(c = 0; c < 4; c++){
+						int bit = s * 4 + c;
+						uint32_t q0 = (lo >> (c * 3)) & 7U;
+						uint32_t q1 = (hi >> (c * 3)) & 7U;
+						if(q0 & 1U) p0[r0][tile] |= (1U << bit);
+						if(q0 & 2U) p1[r0][tile] |= (1U << bit);
+						if(q0 & 4U) p2[r0][tile] |= (1U << bit);
+						if(q1 & 1U) p0[r1][tile] |= (1U << bit);
+						if(q1 & 2U) p1[r1][tile] |= (1U << bit);
+						if(q1 & 4U) p2[r1][tile] |= (1U << bit);
+					}
+				}
+			}
+		}
+		for(tile = 0; tile < 4; tile++){
+			for(r = 0; r < 16; r++){
+				memcpy(dp + 40 + tile * 64 + r * 4, &p0[r][tile], 4);
+				memcpy(dp + 296 + tile * 64 + r * 4, &p1[r][tile], 4);
+				memcpy(dp + 552 + tile * 64 + r * 4, &p2[r][tile], 4);
+			}
+		}
+	}
+	if(z7doff > z7bb)
+		memset(dst + z7bb, 0, (size_t)(z7doff - z7bb));
+	if(dbytes > 0)
+		memcpy(dst + z7doff, src + z7doff, (size_t)dbytes);
+}
+
+static void
+repackd25hsplit(unsigned char *dst, const unsigned char *src, int rows, int cols, long long bb, long long tb)
+{
+	long long nblk = (long long)(rows >> 4) * (long long)(cols >> 6);
+	long long doff = (bb + 63) & ~63LL;
+	long long dbytes = tb - doff;
+	long long b;
+
+	for(b = 0; b < nblk; b++){
+		const unsigned char *sp = src + b * 336LL;
+		unsigned char *dp = dst + b * 336LL;
+		uint32_t *sgdst = (uint32_t *)(dp + 16);
+		unsigned char *idxdst = dp + 80;
+		int s;
+
+		memcpy(dp, sp, 16);
+		for(s = 0; s < 16; s++){
+			const unsigned char *step = sp + 16 + s * 20;
+			memcpy(idxdst + s * 16, step, 16);
+			memcpy(sgdst + s, step + 16, 4);
+		}
+	}
+	if(doff > bb)
+		memset(dst + bb, 0, (size_t)(doff - bb));
+	if(dbytes > 0)
+		memcpy(dst + doff, src + doff, (size_t)dbytes);
+}
+
+static void
+moetensorfill(GpuTensor *gt, int kind, int rows, int cols, int gsize, int ngroups, long long blkbytes)
 {
 	memset(gt, 0, sizeof(*gt));
 	gt->kind = kind;
@@ -2391,260 +3098,436 @@ moetensorfill(GpuTensor *gt, int kind, int rows, int cols, int gsize, int ngroup
 	gt->ngroups = ngroups;
 	gt->blkbytes = blkbytes;
 	gt->doff = (blkbytes + 63) & ~63LL;
-	gt->buf = buf;
 }
 
-static void
-moeslotrelease(cl_mem mem, cl_mem b1, cl_mem b3, cl_mem b2, cl_event ev)
+static int
+moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 {
-	if(ev != NULL){
-		clWaitForEvents(1, &ev);
-		clReleaseEvent(ev);
+	size_t aligned = alignupsz(bytes, 256);
+	int k;
+
+	pthread_mutex_lock(&gpulock);
+	for(k = 0; k < MOEMAXSLABS; k++){
+		if(moeslabs[k] != NULL && moeslabused[k] + aligned <= moeslabcap[k]){
+			*slabp = k;
+			*offp = moeslabused[k];
+			moeslabused[k] += aligned;
+			pthread_mutex_unlock(&gpulock);
+			return 0;
+		}
 	}
-	if(b1 != NULL)
-		clReleaseMemObject(b1);
-	if(b3 != NULL)
-		clReleaseMemObject(b3);
-	if(b2 != NULL)
-		clReleaseMemObject(b2);
-	if(mem != NULL)
-		clReleaseMemObject(mem);
+	for(k = 0; k < MOEMAXSLABS; k++){
+		if(moeslabs[k] == NULL){
+			cl_int err = CL_SUCCESS;
+			cl_mem m;
+			size_t slabsz = MOESLABSZ;
+			if(gpuvramtotal > 0){
+				long long cap = (gpuvramtotal * 90) / 100 - gpuvrambytes - MOEKVHEADROOM;
+				if(cap < (long long)aligned || cap < 64LL * 1024 * 1024){
+					pthread_mutex_unlock(&gpulock);
+					return -1;
+				}
+				if((size_t)cap < slabsz)
+					slabsz = (size_t)cap & ~255ULL;
+			}
+			m = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, slabsz, NULL, &err);
+			if(m == NULL || err != CL_SUCCESS){
+				if(m != NULL)
+					clReleaseMemObject(m);
+				pthread_mutex_unlock(&gpulock);
+				return -1;
+			}
+			moeslabs[k] = m;
+			moeslabcap[k] = slabsz;
+			moeslabused[k] = aligned;
+			gpuvrambytes += (long long)slabsz;
+			*slabp = k;
+			*offp = 0;
+			pthread_mutex_unlock(&gpulock);
+			return 0;
+		}
+	}
+	pthread_mutex_unlock(&gpulock);
+	return -1;
 }
 
 static void
 moecacheshrink(long long need)
 {
+	int k;
+
 	if(!moecache.enabled || moecache.nslots <= 0)
 		return;
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 85) / 100){
-		int best = -1;
-		unsigned int bestscore = ~0U;
-		int i;
-		cl_mem mem = NULL, b1 = NULL, b3 = NULL, b2 = NULL;
-		cl_event ev = NULL;
-		long long vb = 0;
+	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 90) / 100){
+		int dropk = -1, busy = 0, i;
+		cl_mem mem;
 
 		pthread_mutex_lock(&moecache.lock);
 		for(i = 0; i < moecache.nslots; i++){
-			MoeCacheSlot *sl = &moecache.slots[i];
-			if(sl->state != MOESLOTREADY || sl->pinned || sl->mem == NULL)
-				continue;
-			if(sl->score <= bestscore){
-				bestscore = sl->score;
-				best = i;
+			if(moecache.slots[i].state == MOESLOTLOADING){
+				busy = 1;
+				break;
 			}
 		}
-		if(best >= 0){
-			MoeCacheSlot *sl = &moecache.slots[best];
-			int idx = sl->layer * moecache.nexperts + sl->expert;
-			if(idx >= 0 && idx < moecache.nlayers * moecache.nexperts)
-				moecache.expslot[idx] = -1;
-			mem = sl->mem;
-			b1 = sl->ew1.buf;
-			b3 = sl->ew3.buf;
-			b2 = sl->ew2.buf;
-			ev = sl->useev;
-			vb = sl->vrambytes;
-			memset(sl, 0, sizeof(*sl));
-			sl->state = MOESLOTEMPTY;
+		if(!busy){
+			for(k = MOEMAXSLABS - 1; k >= 0; k--){
+				if(moeslabs[k] != NULL){
+					dropk = k;
+					break;
+				}
+			}
+			if(dropk >= 0){
+				for(i = 0; i < moecache.nslots; i++){
+					MoeCacheSlot *sl = &moecache.slots[i];
+					if(sl->slab != dropk)
+						continue;
+					if(sl->state == MOESLOTREADY){
+						int idx = sl->layer * moecache.nexperts + sl->expert;
+						if(idx >= 0 && idx < moecache.nlayers * moecache.nexperts)
+							moecache.expslot[idx] = -1;
+					}
+					memset(sl, 0, sizeof(*sl));
+					sl->state = MOESLOTEMPTY;
+					sl->slab = -1;
+				}
+			}
 		}
 		pthread_mutex_unlock(&moecache.lock);
-		if(best < 0)
+		if(dropk < 0)
 			break;
-		moeslotrelease(mem, b1, b3, b2, ev);
-		gpuvrambytes -= vb;
+		clFinish(gpuq);
+		mem = moeslabs[dropk];
+		moeslabs[dropk] = NULL;
+		gpuvrambytes -= (long long)moeslabcap[dropk];
+		moeslabused[dropk] = 0;
+		moeslabcap[dropk] = 0;
+		clReleaseMemObject(mem);
 		moecache.statshrinks++;
 	}
 }
 
-static int
-moecachepromoteone(void)
-{
-	int bestidx = -1, bestslot = -1, i, tot;
-	unsigned int besthit = 0;
-	int bestl = 0, beste = 0;
-	cl_mem oldmem = NULL, oldb1 = NULL, oldb3 = NULL, oldb2 = NULL;
-	cl_event oldev = NULL;
-	long long oldvb = 0;
-	MoeExpSrc *src;
-	cl_mem newmem = NULL, nb1 = NULL, nb3 = NULL, nb2 = NULL;
-	cl_int err;
-	int reused = 0;
+static struct {
+	cl_event ev0[MOEPROFCAP];
+	cl_event ev1[MOEPROFCAP];
+	int head, tail;
+	unsigned long long hwns;
+} moeprof;
 
-	tot = moecache.nlayers * moecache.nexperts;
-	pthread_mutex_lock(&moecache.lock);
-	for(i = 0; i < tot; i++){
-		if(!moecache.srcs[i].supported || moecache.expslot[i] >= 0)
-			continue;
-		if(moecache.hits[i] > besthit){
-			besthit = moecache.hits[i];
-			bestidx = i;
-		}
-	}
-	if(bestidx < 0){
-		pthread_mutex_unlock(&moecache.lock);
-		return 0;
-	}
-	for(i = 0; i < moecache.nslots; i++){
-		if(moecache.slots[i].state == MOESLOTEMPTY){
-			bestslot = i;
-			break;
-		}
-	}
-	if(bestslot < 0){
-		unsigned int minscore = ~0U;
-		for(i = 0; i < moecache.nslots; i++){
-			MoeCacheSlot *sl = &moecache.slots[i];
-			if(sl->state != MOESLOTREADY || sl->pinned)
-				continue;
-			if(sl->score < minscore){
-				minscore = sl->score;
-				bestslot = i;
+static void
+moeprofdrain(int waitall)
+{
+	while(moeprof.tail != moeprof.head){
+		int idx = moeprof.tail;
+		cl_event e0 = moeprof.ev0[idx];
+		cl_event e1 = moeprof.ev1[idx];
+		cl_int st = CL_QUEUED;
+		cl_ulong t0 = 0, t1 = 0;
+
+		if(e1 != NULL){
+			if(clGetEventInfo(e1, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(st), &st, NULL) != CL_SUCCESS)
+				st = CL_COMPLETE;
+			if(st != CL_COMPLETE){
+				if(!waitall)
+					break;
+				clWaitForEvents(1, &e1);
+			}
+			if(e0 != NULL &&
+			   clGetEventProfilingInfo(e0, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, NULL) == CL_SUCCESS &&
+			   clGetEventProfilingInfo(e1, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, NULL) == CL_SUCCESS &&
+			   t1 > t0){
+				moeprof.hwns += (unsigned long long)(t1 - t0);
 			}
 		}
-		if(bestslot < 0 || minscore * 2 >= besthit){
-			pthread_mutex_unlock(&moecache.lock);
-			return 0;
-		}
+		if(e0 != NULL)
+			clReleaseEvent(e0);
+		if(e1 != NULL)
+			clReleaseEvent(e1);
+		moeprof.ev0[idx] = NULL;
+		moeprof.ev1[idx] = NULL;
+		moeprof.tail = (idx + 1) & (MOEPROFCAP - 1);
 	}
-	bestl = bestidx / moecache.nexperts;
-	beste = bestidx % moecache.nexperts;
-	{
-		MoeCacheSlot *sl = &moecache.slots[bestslot];
-		if(sl->state == MOESLOTREADY){
-			int oldidx = sl->layer * moecache.nexperts + sl->expert;
-			if(oldidx >= 0 && oldidx < tot)
-				moecache.expslot[oldidx] = -1;
-		}
-		oldmem = sl->mem;
-		oldb1 = sl->ew1.buf;
-		oldb3 = sl->ew3.buf;
-		oldb2 = sl->ew2.buf;
-		oldev = sl->useev;
-		oldvb = sl->vrambytes;
-		sl->mem = NULL;
-		sl->ew1.buf = NULL;
-		sl->ew3.buf = NULL;
-		sl->ew2.buf = NULL;
-		sl->useev = NULL;
-		sl->vrambytes = 0;
-		sl->state = MOESLOTLOADING;
-		sl->layer = bestl;
-		sl->expert = beste;
-		sl->score = besthit;
-	}
-	pthread_mutex_unlock(&moecache.lock);
+}
 
-	src = &moecache.srcs[bestidx];
-	if(oldev != NULL){
-		clWaitForEvents(1, &oldev);
-		clReleaseEvent(oldev);
-		oldev = NULL;
-	}
-	if(oldmem != NULL && oldvb == (long long)src->totbytes){
-		newmem = oldmem;
-		nb1 = oldb1;
-		nb3 = oldb3;
-		nb2 = oldb2;
-		reused = 1;
+long long
+gpumoehwns(int reset)
+{
+	unsigned long long ns;
+
+	if(!gpuenabled)
+		return 0;
+	pthread_mutex_lock(&gpulock);
+	if(gpuprof.active){
+		double scale = (gpuprof.nprofsteps > 0 && gpuprof.nsteps > gpuprof.nprofsteps) ? ((double)gpuprof.nsteps / (double)gpuprof.nprofsteps) : 1.0;
+		gpuprofdrain(1);
+		ns = (unsigned long long)((double)(gpuprof.hwns[GPROFMOEEW13] + gpuprof.hwns[GPROFMOEEW2]) * scale);
 	} else {
-		if(oldmem != NULL){
-			moeslotrelease(oldmem, oldb1, oldb3, oldb2, NULL);
-			pthread_mutex_lock(&gpulock);
-			gpuvrambytes -= oldvb;
-			pthread_mutex_unlock(&gpulock);
-		}
-		pthread_mutex_lock(&gpulock);
-		if(gpuvramtotal > 0 && gpuvrambytes + (long long)src->totbytes + MOEKVHEADROOM > (gpuvramtotal * 85) / 100){
-			pthread_mutex_unlock(&gpulock);
-			goto fail;
-		}
-		pthread_mutex_unlock(&gpulock);
+		moeprofdrain(1);
+		ns = moeprof.hwns;
+		if(reset)
+			moeprof.hwns = 0;
+	}
+	pthread_mutex_unlock(&gpulock);
+	return (long long)ns;
+}
 
-		newmem = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, src->totbytes, NULL, &err);
-		if(err != CL_SUCCESS || newmem == NULL)
-			goto fail;
-		{
-			cl_buffer_region r1 = { src->off1, (size_t)src->tb1 };
-			cl_buffer_region r3 = { src->off3, (size_t)src->tb3 };
-			cl_buffer_region r2 = { src->off2, (size_t)src->tb2 };
-			nb1 = clCreateSubBuffer(newmem, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &r1, &err);
-			if(err != CL_SUCCESS) goto fail;
-			nb3 = clCreateSubBuffer(newmem, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &r3, &err);
-			if(err != CL_SUCCESS) goto fail;
-			nb2 = clCreateSubBuffer(newmem, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &r2, &err);
-			if(err != CL_SUCCESS) goto fail;
+typedef struct MoePromItem MoePromItem;
+struct MoePromItem {
+	int bestidx;
+	int bestslot;
+	int slab;
+	size_t slaboff;
+	size_t capbytes;
+	MoeExpSrc *src;
+};
+
+static int
+moecachepromotebatch(int maxn)
+{
+	MoePromItem batch[MOEPROMBATCH];
+	static unsigned char *moestage;
+	static size_t moestagecap;
+	size_t stageused = 0;
+	int nbatch = 0, b, i, tot;
+	cl_int err = CL_SUCCESS;
+
+	if(maxn > MOEPROMBATCH)
+		maxn = MOEPROMBATCH;
+	tot = moecache.nlayers * moecache.nexperts;
+	{
+		size_t maxexp = 0;
+		for(i = 0; i < tot; i++){
+			if(moecache.srcs[i].supported && moecache.srcs[i].totbytes > maxexp)
+				maxexp = moecache.srcs[i].totbytes;
+		}
+		if(maxexp > 0){
+			size_t needcap = (size_t)maxn * maxexp;
+			if(needcap > moestagecap){
+				unsigned char *nb = realloc(moestage, needcap);
+				if(nb == NULL)
+					return 0;
+				moestage = nb;
+				moestagecap = needcap;
+			}
 		}
 	}
 
-	err = clEnqueueWriteBuffer(gpuxferq, newmem, CL_FALSE, src->off1, (size_t)src->tb1, src->d1, 0, NULL, NULL);
-	err |= clEnqueueWriteBuffer(gpuxferq, newmem, CL_FALSE, src->off3, (size_t)src->tb3, src->d3, 0, NULL, NULL);
-	err |= clEnqueueWriteBuffer(gpuxferq, newmem, CL_FALSE, src->off2, (size_t)src->tb2, src->d2, 0, NULL, NULL);
-	if(err != CL_SUCCESS)
-		goto fail;
-	err = clFinish(gpuxferq);
-	if(err != CL_SUCCESS)
-		goto fail;
+	for(b = 0; b < maxn; b++){
+		int bestidx = -1, bestslot = -1;
+		unsigned int besthit = 0;
+		int bestl = 0, beste = 0;
+		int oldslab = -1, newslab = -1;
+		size_t oldoff = 0, oldcap = 0, newoff = 0, newcap = 0;
+		MoeExpSrc *src;
 
-	if(!reused){
-		pthread_mutex_lock(&gpulock);
-		gpuvrambytes += (long long)src->totbytes;
-		pthread_mutex_unlock(&gpulock);
+		pthread_mutex_lock(&moecache.lock);
+		for(i = 0; i < tot; i++){
+			if(!moecache.srcs[i].supported || moecache.expslot[i] != -1)
+				continue;
+			if(moecache.hits[i] > besthit){
+				besthit = moecache.hits[i];
+				bestidx = i;
+			}
+		}
+		if(bestidx < 0){
+			pthread_mutex_unlock(&moecache.lock);
+			break;
+		}
+		for(i = 0; i < moecache.nslots; i++){
+			if(moecache.slots[i].state == MOESLOTEMPTY){
+				bestslot = i;
+				break;
+			}
+		}
+		if(bestslot < 0){
+			unsigned int minscore = ~0U;
+			for(i = 0; i < moecache.nslots; i++){
+				MoeCacheSlot *sl = &moecache.slots[i];
+				if(sl->state != MOESLOTREADY)
+					continue;
+				if(sl->score < minscore){
+					minscore = sl->score;
+					bestslot = i;
+				}
+			}
+			if(bestslot < 0 || minscore * 4 >= besthit){
+				pthread_mutex_unlock(&moecache.lock);
+				break;
+			}
+		}
+		bestl = bestidx / moecache.nexperts;
+		beste = bestidx % moecache.nexperts;
+		{
+			MoeCacheSlot *sl = &moecache.slots[bestslot];
+			if(sl->state == MOESLOTREADY){
+				int oldidx = sl->layer * moecache.nexperts + sl->expert;
+				if(oldidx >= 0 && oldidx < tot)
+					moecache.expslot[oldidx] = -1;
+			}
+			oldslab = sl->slab;
+			oldoff = sl->slaboff;
+			oldcap = sl->capbytes;
+			sl->vrambytes = 0;
+			sl->state = MOESLOTLOADING;
+			sl->layer = bestl;
+			sl->expert = beste;
+			sl->score = besthit;
+			moecache.expslot[bestidx] = -2;
+		}
+		pthread_mutex_unlock(&moecache.lock);
+
+		src = &moecache.srcs[bestidx];
+		if(oldslab >= 0)
+			clFinish(gpuq);
+		if(oldslab >= 0 && oldcap >= src->totbytes){
+			newslab = oldslab;
+			newoff = oldoff;
+			newcap = oldcap;
+		} else {
+			if(moeslaballoc(src->totbytes, &newslab, &newoff) < 0){
+				pthread_mutex_lock(&moecache.lock);
+				moecache.slots[bestslot].state = MOESLOTEMPTY;
+				moecache.expslot[bestidx] = -1;
+				pthread_mutex_unlock(&moecache.lock);
+				break;
+			}
+			newcap = alignupsz(src->totbytes, 256);
+			pthread_mutex_lock(&moecache.lock);
+			moecache.slots[bestslot].slab = newslab;
+			moecache.slots[bestslot].slaboff = newoff;
+			moecache.slots[bestslot].capbytes = newcap;
+			pthread_mutex_unlock(&moecache.lock);
+		}
+
+		{
+			const void *p1 = src->d1, *p3 = src->d3, *p2 = src->d2;
+			if(src->kind1 == GPU_Z7_K128 || src->kind3 == GPU_Z7_K128 || src->kind2 == GPU_Z7_K128
+			|| src->kind1 == GPU_D2_5H_K64 || src->kind3 == GPU_D2_5H_K64 || src->kind2 == GPU_D2_5H_K64){
+				size_t need = stageused + src->totbytes;
+				if(need > moestagecap){
+					pthread_mutex_lock(&moecache.lock);
+					moecache.slots[bestslot].state = MOESLOTEMPTY;
+					moecache.expslot[bestidx] = -1;
+					pthread_mutex_unlock(&moecache.lock);
+					break;
+				}
+				if(src->kind1 == GPU_Z7_K128){
+					repackz7tile(moestage + stageused + src->off1, src->d1, src->rows1, src->cols1, src->bb1, src->tb1);
+					p1 = moestage + stageused + src->off1;
+				}else if(src->kind1 == GPU_D2_5H_K64){
+					repackd25hsplit(moestage + stageused + src->off1, src->d1, src->rows1, src->cols1, src->bb1, src->tb1);
+					p1 = moestage + stageused + src->off1;
+				}
+				if(src->kind3 == GPU_Z7_K128){
+					repackz7tile(moestage + stageused + src->off3, src->d3, src->rows3, src->cols3, src->bb3, src->tb3);
+					p3 = moestage + stageused + src->off3;
+				}else if(src->kind3 == GPU_D2_5H_K64){
+					repackd25hsplit(moestage + stageused + src->off3, src->d3, src->rows3, src->cols3, src->bb3, src->tb3);
+					p3 = moestage + stageused + src->off3;
+				}
+				if(src->kind2 == GPU_Z7_K128){
+					repackz7tile(moestage + stageused + src->off2, src->d2, src->rows2, src->cols2, src->bb2, src->tb2);
+					p2 = moestage + stageused + src->off2;
+				}else if(src->kind2 == GPU_D2_5H_K64){
+					repackd25hsplit(moestage + stageused + src->off2, src->d2, src->rows2, src->cols2, src->bb2, src->tb2);
+					p2 = moestage + stageused + src->off2;
+				}
+				stageused = need;
+			}
+			err = clEnqueueWriteBuffer(gpuxferq, moeslabs[newslab], CL_FALSE, newoff + src->off1, (size_t)src->tb1, p1, 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[newslab], CL_FALSE, newoff + src->off3, (size_t)src->tb3, p3, 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpuxferq, moeslabs[newslab], CL_FALSE, newoff + src->off2, (size_t)src->tb2, p2, 0, NULL, NULL);
+			if(err != CL_SUCCESS){
+				pthread_mutex_lock(&moecache.lock);
+				moecache.slots[bestslot].state = MOESLOTEMPTY;
+				moecache.expslot[bestidx] = -1;
+				pthread_mutex_unlock(&moecache.lock);
+				break;
+			}
+		}
+
+		batch[nbatch].bestidx = bestidx;
+		batch[nbatch].bestslot = bestslot;
+		batch[nbatch].slab = newslab;
+		batch[nbatch].slaboff = newoff;
+		batch[nbatch].capbytes = newcap;
+		batch[nbatch].src = src;
+		nbatch++;
+	}
+
+	if(nbatch == 0)
+		return 0;
+
+	err = clFinish(gpuxferq);
+	if(err != CL_SUCCESS){
+		for(b = 0; b < nbatch; b++){
+			pthread_mutex_lock(&moecache.lock);
+			moecache.slots[batch[b].bestslot].state = MOESLOTEMPTY;
+			moecache.expslot[batch[b].bestidx] = -1;
+			pthread_mutex_unlock(&moecache.lock);
+		}
+		return 0;
 	}
 
 	pthread_mutex_lock(&moecache.lock);
-	{
-		MoeCacheSlot *sl = &moecache.slots[bestslot];
-		sl->mem = newmem;
-		sl->vrambytes = (long long)src->totbytes;
-		moetensorfill(&sl->ew1, src->kind1, src->rows1, src->cols1, src->g1, src->ng1, src->bb1, nb1);
-		moetensorfill(&sl->ew3, src->kind3, src->rows3, src->cols3, src->g3, src->ng3, src->bb3, nb3);
-		moetensorfill(&sl->ew2, src->kind2, src->rows2, src->cols2, src->g2, src->ng2, src->bb2, nb2);
+	for(b = 0; b < nbatch; b++){
+		MoeCacheSlot *sl = &moecache.slots[batch[b].bestslot];
+		MoeExpSrc *s = batch[b].src;
+		sl->slab = batch[b].slab;
+		sl->slaboff = batch[b].slaboff;
+		sl->capbytes = batch[b].capbytes;
+		sl->vrambytes = (long long)s->totbytes;
+		moetensorfill(&sl->ew1, s->kind1, s->rows1, s->cols1, s->g1, s->ng1, s->bb1);
+		moetensorfill(&sl->ew3, s->kind3, s->rows3, s->cols3, s->g3, s->ng3, s->bb3);
+		moetensorfill(&sl->ew2, s->kind2, s->rows2, s->cols2, s->g2, s->ng2, s->bb2);
 		sl->state = MOESLOTREADY;
-		moecache.expslot[bestidx] = bestslot;
+		moecache.expslot[batch[b].bestidx] = batch[b].bestslot;
 		moecache.statpromotes++;
 	}
 	pthread_mutex_unlock(&moecache.lock);
-	return 1;
-
-fail:
-	moeslotrelease(newmem, nb1, nb3, nb2, NULL);
-	if(reused){
-		pthread_mutex_lock(&gpulock);
-		gpuvrambytes -= oldvb;
-		pthread_mutex_unlock(&gpulock);
-	}
-	pthread_mutex_lock(&moecache.lock);
-	moecache.slots[bestslot].state = MOESLOTEMPTY;
-	pthread_mutex_unlock(&moecache.lock);
-	return 0;
+	return nbatch;
 }
 
-static void *
-moecacheworker(void *arg)
+void
+gpumoepromesync(int isprefill)
 {
-	(void)arg;
-	for(;;){
-		int budget, k;
+	static unsigned int decstep;
+	int budget, done = 0;
 
-		pthread_mutex_lock(&moecache.lock);
-		while(!moecache.wake && !moecache.stop)
-			pthread_cond_wait(&moecache.cond, &moecache.lock);
-		if(moecache.stop){
-			pthread_mutex_unlock(&moecache.lock);
-			break;
-		}
-		budget = moecache.bulkfill ? 16 : 1;
-		moecache.wake = 0;
-		moecache.bulkfill = 0;
-		pthread_mutex_unlock(&moecache.lock);
-
-		for(k = 0; k < budget; k++){
-			if(moecachepromoteone() == 0)
-				break;
+	if(!gpumoecacheactive())
+		return;
+	if(isprefill){
+		budget = 2048;
+	} else {
+		decstep++;
+		if(moecache.statpromotes < (unsigned long long)moecache.nslots){
+			if((decstep & 15U) != 0)
+				return;
+			budget = 4;
+		} else if((decstep & 31U) == 0){
+			budget = 1;
+		} else {
+			return;
 		}
 	}
-	return NULL;
+	{
+		struct timespec ts0, ts1;
+		clock_gettime(CLOCK_MONOTONIC, &ts0);
+		while(done < budget){
+			int got = moecachepromotebatch(budget - done);
+			if(got <= 0)
+				break;
+			done += got;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &ts1);
+		if(done > 0){
+			unsigned long long dt = (unsigned long long)((ts1.tv_sec - ts0.tv_sec) * 1000000000LL + (ts1.tv_nsec - ts0.tv_nsec));
+			moecache.statpromns += dt;
+			if(!isprefill){
+				moecache.turnpromotes += (unsigned long long)done;
+				moecache.turnpromns += dt;
+			}
+		}
+	}
 }
 
 void
@@ -2652,7 +3535,7 @@ gpumoecacheinit(int nlayers, int nexperts, int dmodel, int moedff)
 {
 	int tot, maxs, i;
 
-	if(!gpuenabled || nlayers <= 0 || nexperts <= 0 || moedff <= 0)
+	if(!gpuenabled || nlayers <= 0 || nexperts <= 0 || moedff <= 0 || getenv("AIGPU_NOMOE") != NULL)
 		return;
 	tot = nlayers * nexperts;
 	maxs = tot < MOEMAXSLOTS ? tot : MOEMAXSLOTS;
@@ -2679,14 +3562,12 @@ gpumoecacheinit(int nlayers, int nexperts, int dmodel, int moedff)
 	}
 	for(i = 0; i < tot; i++)
 		moecache.expslot[i] = -1;
+	for(i = 0; i < maxs; i++)
+		moecache.slots[i].slab = -1;
 	moecache.enabled = 1;
 	if(!moecache.statreg){
 		moecache.statreg = 1;
 		atexit(moecachestats);
-	}
-	if(!moecache.running){
-		moecache.running = 1;
-		pthread_create(&moecache.tid, NULL, moecacheworker, NULL);
 	}
 	pthread_mutex_unlock(&moecache.lock);
 }
@@ -2726,9 +3607,9 @@ gpumoecacheactive(void)
 }
 
 void
-gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake)
+gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake, int isprefill)
 {
-	int u, tot, i, bulk = 0;
+	int u, tot, i;
 
 	if(!gpumoecacheactive() || layer < 0 || layer >= moecache.nlayers || nu <= 0)
 		return;
@@ -2736,11 +3617,8 @@ gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake)
 	for(u = 0; u < nu; u++){
 		int e = uexp[u];
 		int c = (ucnt != NULL && ucnt[u] > 0) ? ucnt[u] : 1;
-		if(e >= 0 && e < moecache.nexperts){
+		if(e >= 0 && e < moecache.nexperts)
 			moecache.hits[layer * moecache.nexperts + e] += (unsigned int)c;
-			if(c > 1)
-				bulk = 1;
-		}
 	}
 	if((++moecache.tokcount & 1023U) == 0){
 		tot = moecache.nlayers * moecache.nexperts;
@@ -2749,13 +3627,88 @@ gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake)
 		for(i = 0; i < moecache.nslots; i++)
 			moecache.slots[i].score >>= 1;
 	}
-	if(wake){
-		moecache.wake = 1;
-		if(bulk)
-			moecache.bulkfill = 1;
-		pthread_cond_signal(&moecache.cond);
+	(void)wake;
+	(void)isprefill;
+	pthread_mutex_unlock(&moecache.lock);
+}
+
+int
+gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, int *idx, float *w)
+{
+	int changed = 0, t, k, e;
+	unsigned char sel[512];
+
+	if(tau <= 0.0f || !gpumoecacheactive() || ntok <= 0 || nexp <= 0 || nexp > 512 || layer < 0 || layer >= moecache.nlayers)
+		return 0;
+
+	pthread_mutex_lock(&moecache.lock);
+	for(t = 0; t < ntok; t++){
+		float *tp = probs + t * nexp;
+		int *tidx = idx + t * nused;
+		float *tw = w + t * nused;
+		float sumtrue = 0.0f;
+		int tchg = 0, hasmiss = 0;
+
+		for(k = 0; k < nused; k++){
+			int ce = tidx[k];
+			int cidx = (ce >= 0 && ce < moecache.nexperts) ? (layer * moecache.nexperts + ce) : -1;
+			int csi = (cidx >= 0) ? moecache.expslot[cidx] : -1;
+			if(csi < 0 || moecache.slots[csi].state != MOESLOTREADY){
+				hasmiss = 1;
+				break;
+			}
+		}
+		if(!hasmiss)
+			continue;
+		memset(sel, 0, (size_t)nexp);
+		for(k = 0; k < nused; k++){
+			sumtrue += tw[k];
+			if(tidx[k] >= 0 && tidx[k] < nexp)
+				sel[tidx[k]] = 1;
+		}
+		for(k = 0; k < nused; k++){
+			int ce = tidx[k];
+			int cidx = (ce >= 0 && ce < moecache.nexperts) ? (layer * moecache.nexperts + ce) : -1;
+			int csi = (cidx >= 0) ? moecache.expslot[cidx] : -1;
+			int bestres = -1;
+			float bestp = -1.0f;
+
+			if(csi >= 0 && moecache.slots[csi].state == MOESLOTREADY)
+				continue;
+			for(e = 0; e < nexp; e++){
+				int eidx, esi;
+				if(sel[e] || tp[e] <= bestp)
+					continue;
+				eidx = layer * moecache.nexperts + e;
+				esi = moecache.expslot[eidx];
+				if(esi >= 0 && moecache.slots[esi].state == MOESLOTREADY){
+					bestp = tp[e];
+					bestres = e;
+				}
+			}
+			if(bestres >= 0 && (tp[ce] - bestp) <= tau){
+				sel[ce] = 0;
+				sel[bestres] = 1;
+				tidx[k] = bestres;
+				tchg = 1;
+			}
+		}
+		if(tchg){
+			float cursum = 0.0f;
+			for(k = 0; k < nused; k++){
+				tw[k] = tp[tidx[k]];
+				cursum += tw[k];
+			}
+			if(cursum > 0.0f){
+				float sc = sumtrue / cursum;
+				for(k = 0; k < nused; k++)
+					tw[k] *= sc;
+			}
+			changed = 1;
+		}
 	}
 	pthread_mutex_unlock(&moecache.lock);
+	return changed;
 }
 
 int
@@ -2775,13 +3728,20 @@ gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int 
 		int si = (e >= 0 && e < moecache.nexperts) ? moecache.expslot[idx] : -1;
 		if(si >= 0 && moecache.slots[si].state == MOESLOTREADY && nhot < MOEMAXHOT && tottoks + cnt <= MOEMAXTOKS){
 			MoeCacheSlot *sl = &moecache.slots[si];
-			sl->pinned = 1;
+			MoeExpSrc *src = &moecache.srcs[idx];
 			sl->score = moecache.hits[idx];
 			moecache.hot[nhot].slot = si;
+			moecache.hot[nhot].slab = sl->slab;
 			moecache.hot[nhot].nitems = cnt;
 			moecache.hot[nhot].tokoff = tottoks;
+			moecache.hot[nhot].slaboff = sl->slaboff;
+			moecache.hot[nhot].off1 = src->off1;
+			moecache.hot[nhot].off3 = src->off3;
+			moecache.hot[nhot].off2 = src->off2;
 			if(ntok == 1){
 				moecache.hot[nhot].weight = w[uslot[u * chunkstride]];
+				moecache.hottoks[tottoks] = 0;
+				moecache.hotwts[tottoks] = moecache.hot[nhot].weight;
 				tottoks += 1;
 			} else {
 				for(j = 0; j < cnt; j++){
@@ -2798,9 +3758,11 @@ gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int 
 			moecache.hot[nhot].ew3 = sl->ew3;
 			moecache.hot[nhot].ew2 = sl->ew2;
 			moecache.stathits += (unsigned long long)cnt;
+			moecache.turnhits += (unsigned long long)cnt;
 			nhot++;
 		} else {
 			moecache.statmisses += (unsigned long long)cnt;
+			moecache.turnmisses += (unsigned long long)cnt;
 			if(ncold != u){
 				uexp[ncold] = e;
 				ucnt[ncold] = cnt;
@@ -2820,80 +3782,191 @@ gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int 
 	return nhot;
 }
 
-void
-gpumoeenqueue(int ntok, int nhot)
+static void
+launchew13kind(cl_kernel k, const char *name, int kind, int ntok1, int outstride, int nrg, int cols, int nhot)
 {
-	int dmodel = moecache.dmodel, moedff = moecache.moedff;
-	int maxitems = moecache.maxitems, tottoks = moecache.tottoks;
-	int nsb, insb, j;
-	size_t outbytes;
+	size_t gsz[3] = { (size_t)((nrg + 3) / 4) * 16, 4 * (size_t)nhot, 2 };
+	size_t lsz[3] = { 16, 4, 1 };
+	cl_mem xbuf = ntok1 ? scratchx.mem : devhotxq8.mem;
+	cl_mem s0 = moeslabs[0] ? moeslabs[0] : buf_dummy;
+	cl_mem s1 = moeslabs[1] ? moeslabs[1] : buf_dummy;
+	cl_mem s2 = moeslabs[2] ? moeslabs[2] : buf_dummy;
+	cl_mem s3 = moeslabs[3] ? moeslabs[3] : buf_dummy;
+	cl_mem s4 = moeslabs[4] ? moeslabs[4] : buf_dummy;
+	cl_mem s5 = moeslabs[5] ? moeslabs[5] : buf_dummy;
+	cl_mem s6 = moeslabs[6] ? moeslabs[6] : buf_dummy;
+	cl_mem s7 = moeslabs[7] ? moeslabs[7] : buf_dummy;
 
-	if(nhot <= 0)
+	if(kind == GPU_Q4_K128){
+		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(xbuf), AINT(ntok1), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(s1), AMEM(s2), AMEM(s3), AMEM(s4), AMEM(s5), AMEM(s6), AMEM(s7), AMEM(buf_q4pair), AMEM(buf_log5e8) };
+		cllaunch(k, name, 3, gsz, lsz, a, 18, NULL);
+	} else if(kind == GPU_Z7_K128 || kind == GPU_D2_5H_K64){
+		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(xbuf), AINT(ntok1), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(s1), AMEM(s2), AMEM(s3), AMEM(s4), AMEM(s5), AMEM(s6), AMEM(s7), AMEM(buf_log5e8) };
+		cllaunch(k, name, 3, gsz, lsz, a, 17, NULL);
+	} else {
+		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(xbuf), AINT(ntok1), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(s1), AMEM(s2), AMEM(s3), AMEM(s4), AMEM(s5), AMEM(s6), AMEM(s7) };
+		cllaunch(k, name, 3, gsz, lsz, a, 16, NULL);
+	}
+}
+
+static void
+launchew2kind(cl_kernel k, const char *name, int kind, int outstride, int nrg, int cols, int nhot)
+{
+	size_t gsz[3] = { (size_t)((nrg + 3) / 4) * 16, 4, (size_t)nhot };
+	size_t lsz[3] = { 16, 4, 1 };
+	cl_mem s0 = moeslabs[0] ? moeslabs[0] : buf_dummy;
+	cl_mem s1 = moeslabs[1] ? moeslabs[1] : buf_dummy;
+	cl_mem s2 = moeslabs[2] ? moeslabs[2] : buf_dummy;
+	cl_mem s3 = moeslabs[3] ? moeslabs[3] : buf_dummy;
+	cl_mem s4 = moeslabs[4] ? moeslabs[4] : buf_dummy;
+	cl_mem s5 = moeslabs[5] ? moeslabs[5] : buf_dummy;
+	cl_mem s6 = moeslabs[6] ? moeslabs[6] : buf_dummy;
+	cl_mem s7 = moeslabs[7] ? moeslabs[7] : buf_dummy;
+
+	if(kind == GPU_Q4_K128){
+		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(s1), AMEM(s2), AMEM(s3), AMEM(s4), AMEM(s5), AMEM(s6), AMEM(s7), AMEM(buf_q4pair), AMEM(buf_log5e8) };
+		cllaunch(k, name, 3, gsz, lsz, a, 16, NULL);
+	} else if(kind == GPU_Z7_K128 || kind == GPU_D2_5H_K64){
+		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(s1), AMEM(s2), AMEM(s3), AMEM(s4), AMEM(s5), AMEM(s6), AMEM(s7), AMEM(buf_log5e8) };
+		cllaunch(k, name, 3, gsz, lsz, a, 15, NULL);
+	} else {
+		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(s1), AMEM(s2), AMEM(s3), AMEM(s4), AMEM(s5), AMEM(s6), AMEM(s7) };
+		cllaunch(k, name, 3, gsz, lsz, a, 14, NULL);
+	}
+}
+
+void
+gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
+{
+	static MoeJobMeta jobs[MOEMAXHOT];
+	GpuModelCfg *m = &gpumodel;
+	int dmodel = moecache.dmodel, moedff = moecache.moedff;
+	int tottoks = moecache.tottoks;
+	int nsb, insb, j, mask13 = 0, mask2 = 0;
+	int nrg13 = moedff >> 4, nrg2 = dmodel >> 4;
+	size_t outbytes;
+	cl_int err;
+
+	if(nhot <= 0 || tottoks <= 0)
 		return;
+
+	for(j = 0; j < nhot; j++){
+		MoeHotJob *hj = &moecache.hot[j];
+		jobs[j].w1 = (cl_ulong)(hj->slaboff + hj->off1);
+		jobs[j].doff1 = (cl_ulong)hj->ew1.doff;
+		jobs[j].w3 = (cl_ulong)(hj->slaboff + hj->off3);
+		jobs[j].doff3 = (cl_ulong)hj->ew3.doff;
+		jobs[j].w2 = (cl_ulong)(hj->slaboff + hj->off2);
+		jobs[j].doff2 = (cl_ulong)hj->ew2.doff;
+		jobs[j].kind1 = hj->ew1.kind;
+		jobs[j].kind3 = hj->ew3.kind;
+		jobs[j].kind2 = hj->ew2.kind;
+		jobs[j].n128g1 = (hj->ew1.kind == GPU_D2_5H_K64) ? (hj->ew1.gsize >> 6) : (hj->ew1.gsize >> 7);
+		jobs[j].ng1 = hj->ew1.ngroups;
+		jobs[j].n128g2 = (hj->ew2.kind == GPU_D2_5H_K64) ? (hj->ew2.gsize >> 6) : (hj->ew2.gsize >> 7);
+		jobs[j].ng2 = hj->ew2.ngroups;
+		jobs[j].tokoff = hj->tokoff;
+		jobs[j].m = hj->nitems;
+		jobs[j].slab = hj->slab;
+		mask13 |= (1 << hj->ew1.kind) | (1 << hj->ew3.kind);
+		mask2 |= (1 << hj->ew2.kind);
+	}
 
 	nsb = (moedff + 127) >> 7;
 	insb = (dmodel + 127) >> 7;
 	outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 
 	pthread_mutex_lock(&gpulock);
-	devbufensure(&scratchhb1, (size_t)maxitems * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratchhb3, (size_t)maxitems * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratchhbq8, (size_t)maxitems * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&devmoetmp, (size_t)maxitems * (size_t)dmodel * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&scratchhb1, (size_t)tottoks * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&scratchhb3, (size_t)tottoks * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&scratchhbq8, (size_t)tottoks * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&devmoetmp, (size_t)tottoks * (size_t)dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devhotmoe, outbytes, CL_MEM_READ_WRITE);
+	devbufensure(&devmoejobs, (size_t)nhot * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
+	devbufensure(&devtokidx, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
+	devbufensure(&devtokw, (size_t)tottoks * sizeof(float), CL_MEM_READ_WRITE);
+
+	err = clEnqueueWriteBuffer(gpuq, devmoejobs.mem, CL_FALSE, 0, (size_t)nhot * sizeof(MoeJobMeta), jobs, 0, NULL, NULL);
+	err |= clEnqueueWriteBuffer(gpuq, devtokidx.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(int), moecache.hottoks, 0, NULL, NULL);
+	err |= clEnqueueWriteBuffer(gpuq, devtokw.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(float), moecache.hotwts, 0, NULL, NULL);
+	if(err != CL_SUCCESS){
+		gpuwarn("gpumoeenqueue write", err);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
+	if(!gpuprof.active){
+		moeprofdrain(0);
+		{
+			int next = (moeprof.head + 1) & (MOEPROFCAP - 1);
+			if(next == moeprof.tail)
+				moeprofdrain(1);
+			clEnqueueMarkerWithWaitList(gpuq, 0, NULL, &moeprof.ev0[moeprof.head]);
+		}
+	}
 
 	if(ntok > 1){
-		float zero = 0.0f;
-		cl_int err;
-		devbufensure(&devhotxq8, (size_t)maxitems * (size_t)insb * V3XACTSZ, CL_MEM_READ_WRITE);
-		devbufensure(&devtokidx, (size_t)tottoks * sizeof(int), CL_MEM_READ_ONLY);
-		devbufensure(&devtokw, (size_t)tottoks * sizeof(float), CL_MEM_READ_ONLY);
-		err = clEnqueueWriteBuffer(gpuq, devtokidx.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(int), moecache.hottoks, 0, NULL, NULL);
-		err |= clEnqueueWriteBuffer(gpuq, devtokw.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(float), moecache.hotwts, 0, NULL, NULL);
-		err |= clEnqueueFillBuffer(gpuq, devhotmoe.mem, &zero, sizeof(zero), 0, outbytes, 0, NULL, NULL);
-		if(err != CL_SUCCESS){
-			gpuwarn("gpumoeenqueue prep", err);
-			pthread_mutex_unlock(&gpulock);
-			return;
-		}
-	}
-
-	for(j = 0; j < nhot; j++){
-		int m = moecache.hot[j].nitems;
-		size_t sgsz[2] = { (size_t)nsb * 32, (size_t)m };
-		size_t slsz[2] = { 32, 1 };
-		cl_mem xq8buf = scratchx.mem;
-
-		if(ntok > 1){
-			int rowu32 = insb * (V3XACTSZ >> 2);
-			size_t ggsz[2] = { ((size_t)rowu32 + 63) & ~63UL, (size_t)m };
-			size_t glsz[2] = { 64, 1 };
-			ClArg ga[] = { AMEM(devhotxq8.mem), AMEM(scratchx.mem), AMEM(devtokidx.mem), AINT(moecache.hot[j].tokoff), AINT(rowu32), AINT(m) };
-			cllaunch(k_gather_q8, "gather_q8", 2, ggsz, glsz, ga, 6, NULL);
-			xq8buf = devhotxq8.mem;
-		}
-
-		enqueuegemm(scratchhb1.mem, moedff, &moecache.hot[j].ew1, xq8buf, m, 0, moedff);
-		enqueuegemm(scratchhb3.mem, moedff, &moecache.hot[j].ew3, xq8buf, m, 0, moedff);
+		int rowu32 = insb * (V3XACTSZ >> 2);
+		size_t ggsz[2] = { ((size_t)rowu32 + 63) & ~63UL, (size_t)tottoks };
+		size_t glsz[2] = { 64, 1 };
+		devbufensure(&devhotxq8, (size_t)tottoks * (size_t)insb * V3XACTSZ, CL_MEM_READ_WRITE);
 		{
-			ClArg a[] = { AMEM(scratchhbq8.mem), AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AINT(moedff) };
-			cllaunch(k_swiglu_quant, "swiglu_rht32_quant", 2, sgsz, slsz, a, 4, NULL);
-		}
-		enqueuegemm(devmoetmp.mem, dmodel, &moecache.hot[j].ew2, scratchhbq8.mem, m, 0, dmodel);
-		if(ntok == 1){
-			size_t vgsz = ((size_t)dmodel + 255) & ~255UL;
-			size_t vlsz = 256;
-			int first = (j == 0);
-			ClArg a[] = { AMEM(devhotmoe.mem), AMEM(devmoetmp.mem), AFLT(moecache.hot[j].weight), AINT(dmodel), AINT(first) };
-			cllaunch(k_vec_add_scaled, "vec_add_scaled", 1, &vgsz, &vlsz, a, 5, NULL);
-		} else {
-			size_t agsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)m };
-			size_t alsz[2] = { 256, 1 };
-			ClArg a[] = { AMEM(devhotmoe.mem), AMEM(devmoetmp.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AINT(moecache.hot[j].tokoff), AINT(dmodel), AINT(m) };
-			cllaunch(k_scatter_add_scaled, "scatter_add_scaled", 2, agsz, alsz, a, 7, NULL);
+			ClArg ga[] = { AMEM(devhotxq8.mem), AMEM(scratchx.mem), AMEM(devtokidx.mem), AINT(rowu32), AINT(tottoks) };
+			cllaunch(kgatherq8all, "gatherq8all", 2, ggsz, glsz, ga, 5, NULL);
 		}
 	}
-	gpuflush("gpumoeenqueue");
+
+	gpuprof.bucket = GPROFMOEEW13;
+	if(mask13 & (1 << GPU_Z7_K128))
+		launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, ntok == 1, moedff, nrg13, dmodel, nhot);
+	if(mask13 & (1 << GPU_D2_5H_K64))
+		launchew13kind(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, ntok == 1, moedff, nrg13, dmodel, nhot);
+	if(mask13 & (1 << GPU_Q4_K128))
+		launchew13kind(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, ntok == 1, moedff, nrg13, dmodel, nhot);
+	if(mask13 & (1 << GPU_Q8_K64))
+		launchew13kind(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, ntok == 1, moedff, nrg13, dmodel, nhot);
+
+	{
+		size_t sgsz[2] = { (size_t)nsb * 32, (size_t)tottoks };
+		size_t slsz[2] = { 32, 1 };
+		ClArg a[] = { AMEM(scratchhbq8.mem), AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AINT(moedff) };
+		cllaunch(k_swiglu_quant, "swiglu_rht32_quant", 2, sgsz, slsz, a, 4, NULL);
+	}
+
+	gpuprof.bucket = GPROFMOEEW2;
+	if(mask2 & (1 << GPU_Z7_K128))
+		launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, nhot);
+	if(mask2 & (1 << GPU_D2_5H_K64))
+		launchew2kind(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, nhot);
+	if(mask2 & (1 << GPU_Q4_K128))
+		launchew2kind(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, nhot);
+	if(mask2 & (1 << GPU_Q8_K64))
+		launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, nhot);
+
+	{
+		size_t agsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
+		size_t alsz[2] = { 256, 1 };
+		ClArg a[] = { AMEM(devhotmoe.mem), AMEM(devmoetmp.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AINT(dmodel), AINT(ntok), AINT(tottoks) };
+		cllaunch(kscatteraddall, "scatteraddall", 2, agsz, alsz, a, 7, NULL);
+	}
+	if(!gpuprof.active){
+		clEnqueueMarkerWithWaitList(gpuq, 0, NULL, &moeprof.ev1[moeprof.head]);
+		moeprof.head = (moeprof.head + 1) & (MOEPROFCAP - 1);
+	}
+	if(commit){
+		size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
+		size_t clsz[2] = { 256, 1 };
+		cl_mem shbuf = hasshared ? scratchshout.mem : buf_dummy;
+		int czero = 0, cone = 1;
+		gpuprof.bucket = GPROFMOECOMMIT;
+		if(m->hccount > 0){
+			ClArg ca[] = { AMEM(devx.mem), AMEM(buf_dummy), AMEM(devhotmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(czero), AINT(cone), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
+			cllaunch(k_hc_vec_add_moe_shared, "hc_vec_add_moe_shared", 2, cgsz, clsz, ca, 12, NULL);
+		} else {
+			ClArg ca[] = { AMEM(devx.mem), AMEM(buf_dummy), AMEM(devhotmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(czero), AINT(cone), AINT(dmodel), AINT(ntok) };
+			cllaunch(k_vec_add_moe_shared, "vec_add_moe_shared", 2, cgsz, clsz, ca, 10, NULL);
+		}
+	}
+
 	pthread_mutex_unlock(&gpulock);
 }
 
@@ -2909,6 +3982,7 @@ gpumoecommit(float *moedelta, float *shgate, int hasshared, int hascold, int has
 	cl_int err;
 
 	pthread_mutex_lock(&gpulock);
+	gpuprof.bucket = GPROFMOECOMMIT;
 	shbuf = hasshared ? scratchshout.mem : buf_dummy;
 	hotbuf = hashot ? devhotmoe.mem : buf_dummy;
 	if(hascold){
@@ -2923,8 +3997,8 @@ gpumoecommit(float *moedelta, float *shgate, int hasshared, int hascold, int has
 	} else {
 		moebuf = buf_dummy;
 	}
-	devbufensure(&devshgate, gbytes, CL_MEM_READ_ONLY);
-	if(hasshared){
+	devbufensure(&devshgate, gbytes, CL_MEM_READ_WRITE);
+	if(hasshared && shgate != NULL){
 		err = clEnqueueWriteBuffer(gpuq, devshgate.mem, CL_FALSE, 0, gbytes, shgate, 0, NULL, NULL);
 		if(err != CL_SUCCESS){
 			gpuwarn("gpumoecommit write shgate", err);
@@ -2938,30 +4012,6 @@ gpumoecommit(float *moedelta, float *shgate, int hasshared, int hascold, int has
 	} else {
 		ClArg a[] = { AMEM(devx.mem), AMEM(moebuf), AMEM(hotbuf), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(hascold), AINT(hashot), AINT(dmodel), AINT(ntok) };
 		cllaunch(k_vec_add_moe_shared, "vec_add_moe_shared", 2, gsz, lsz, a, 10, NULL);
-	}
-	if(hashot){
-		cl_event ev = NULL;
-		int i;
-		if(clEnqueueMarkerWithWaitList(gpuq, 0, NULL, &ev) != CL_SUCCESS)
-			ev = NULL;
-		pthread_mutex_lock(&moecache.lock);
-		for(i = 0; i < moecache.nslots; i++){
-			MoeCacheSlot *sl = &moecache.slots[i];
-			if(!sl->pinned)
-				continue;
-			sl->pinned = 0;
-			if(sl->useev != NULL)
-				clReleaseEvent(sl->useev);
-			if(ev != NULL){
-				clRetainEvent(ev);
-				sl->useev = ev;
-			} else {
-				sl->useev = NULL;
-			}
-		}
-		pthread_mutex_unlock(&moecache.lock);
-		if(ev != NULL)
-			clReleaseEvent(ev);
 	}
 	pthread_mutex_unlock(&gpulock);
 }
@@ -3017,8 +4067,27 @@ clsargmaxreduce(int na, int nb, int r0b, int ntok, int wantp1, int *argmaxout, f
 	}
 }
 
+static void
+clstopkreduce(int na, int nb, int r0b, int ntok, float *topkv, int *topki)
+{
+	int nparts = 64, r0a = 0;
+	cl_mem o1 = (na > 0) ? scratcho1.mem : buf_dummy;
+	cl_mem o2 = (nb > 0) ? scratcho2.mem : buf_dummy;
+	size_t gsz[2] = { (size_t)nparts * 256, (size_t)ntok };
+	size_t lsz[2] = { 256, 1 };
+	size_t ncand = (size_t)ntok * (size_t)nparts * 4;
+	ClArg ma[] = { AMEM(o1), AINT(na), AINT(r0a), AMEM(o2), AINT(nb), AINT(r0b), AMEM(dev_rmax), AMEM(dev_ridx) };
+	cl_int err;
+
+	cllaunch(klogitstopk, "logitsreducetopk", 2, gsz, lsz, ma, 8, NULL);
+	err = clEnqueueReadBuffer(gpuq, dev_rmax, CL_FALSE, 0, ncand * sizeof(float), topkv, 0, NULL, NULL);
+	err |= clEnqueueReadBuffer(gpuq, dev_ridx, CL_TRUE, 0, ncand * sizeof(int), topki, 0, NULL, NULL);
+	if(err != CL_SUCCESS)
+		gpuwarn("clstopkreduce read", err);
+}
+
 void
-gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int wantp1, float *xbout, float *hcxout, float *logitsout, int *argmaxout, float *p1out)
+gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int wantp1, float *xbout, float *hcxout, float *logitsout, int *argmaxout, float *p1out, float *topkv, int *topki)
 {
 	GpuModelCfg *m = &gpumodel;
 	int rmsid = ismtp ? m->mtpnorm : m->rmsfinal;
@@ -3027,12 +4096,14 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 	int hcup = ismtp ? m->mtphcmixup : m->hcmixup;
 	int nsb = (m->dmodel + 127) >> 7;
 	size_t xbbytes = (size_t)ntok * (size_t)m->dmodel * sizeof(float);
-	int wantcls = (m->wcls > 0 && (r1a > 0 || r1b > r0b) && (argmax ? argmaxout != NULL : logitsout != NULL));
+	int wantcls = (m->wcls > 0 && (r1a > 0 || r1b > r0b) &&
+		(argmax == 1 ? argmaxout != NULL : argmax == 2 ? (topkv != NULL && topki != NULL) : logitsout != NULL));
 	GpuTensor *gt;
 	int na, nb;
 	cl_mem_flags oflags;
 
 	pthread_mutex_lock(&gpulock);
+	gpuprof.bucket = GPROFCLS;
 	devbufensure(&devxb, xbbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)ntok * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
 
@@ -3057,8 +4128,13 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 	nb = r1b - r0b;
 	oflags = argmax ? CL_MEM_READ_WRITE : CL_MEM_WRITE_ONLY;
 	clsgemmsplit(gt, ntok, 0, r1a, r0b, r1b, oflags);
-	if(argmax){
+	if(argmax == 1){
 		clsargmaxreduce(na, nb, r0b, ntok, wantp1, argmaxout, p1out);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
+	if(argmax == 2){
+		clstopkreduce(na, nb, r0b, ntok, topkv, topki);
 		pthread_mutex_unlock(&gpulock);
 		return;
 	}

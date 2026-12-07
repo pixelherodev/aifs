@@ -194,6 +194,44 @@ samplelogits(AISession *s, float *logits)
 }
 
 static u32int
+samplegputopk(AISession *s, const float *vals, const int *ids, int ncand)
+{
+	int i, j, k = s->config.topk;
+	float temp = s->config.°;
+	SampleCand heap[256], tmp;
+
+	if(k <= 0 || k > ncand)
+		k = ncand;
+	if(k > nelem(heap))
+		k = nelem(heap);
+	for(i = 0; i < k; i++){
+		heap[i].v = vals[i];
+		heap[i].id = (u32int)ids[i];
+	}
+	for(i = k / 2 - 1; i >= 0; i--)
+		heapsiftdown(heap, k, i);
+	for(i = k; i < ncand; i++){
+		if(vals[i] > heap[0].v){
+			heap[0].v = vals[i];
+			heap[0].id = (u32int)ids[i];
+			heapsiftdown(heap, k, 0);
+		}
+	}
+	for(i = 1; i < k; i++){
+		tmp = heap[i];
+		j = i - 1;
+		while(j >= 0 && heap[j].v < tmp.v){
+			heap[j + 1] = heap[j];
+			j--;
+		}
+		heap[j + 1] = tmp;
+	}
+	if(temp <= 0.0f || k == 1)
+		return heap[0].id;
+	return toppsample(s, heap, k, temp);
+}
+
+static u32int
 aisample(AISession *s)
 {
 	assert(s != nil && s->state.logits.data != nil);
@@ -578,12 +616,13 @@ mtpverifycommit(AISession *s, u32int *tok, int ndraft)
 	int d, nacc = 0, hiteos = 0, ncommit;
 	int nextbypass = indraftgap(ai, s->draftvocab, tok[0]);
 	int usegpuarg = (s->config.° <= 0.0f && s->config.reppen <= 1.0f && gpu.spineready != nil && gpu.spineready(s));
+	int usegputopk = (!usegpuarg && s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64 && gpu.spineready != nil && gpu.spineready(s));
 	u32int target;
 	float *href, *hsrc;
 
 	pool.verify_mode = 1;
 	pool.verify_logits = s->verify_logits;
-	pool.gpuargmax = usegpuarg;
+	pool.gpuargmax = usegpuarg ? 1 : usegputopk ? 2 : 0;
 	pool.gpuwantp1 = 0;
 	if(aiforward(s, tok, 1 + ndraft, s->pos) == nil){
 		pool.verify_mode = 0;
@@ -596,7 +635,12 @@ mtpverifycommit(AISession *s, u32int *tok, int ndraft)
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;
 	for(d = 0; d < ndraft; d++){
-		target = usegpuarg ? (u32int)pool.gpuargmaxout[d] : samplelogits(s, s->verify_logits + (vlong)d * ai->nvocab);
+		if(usegpuarg)
+			target = (u32int)pool.gpuargmaxout[d];
+		else if(usegputopk)
+			target = samplegputopk(s, pool.gputopkv + d * 256, pool.gputopki + d * 256, 256);
+		else
+			target = samplelogits(s, s->verify_logits + (vlong)d * ai->nvocab);
 		if(indraftgap(ai, s->draftvocab, target))
 			nextbypass = 1;
 		if(target == tok[1 + d]){
@@ -634,6 +678,11 @@ mtpverifycommit(AISession *s, u32int *tok, int ndraft)
 	if(usegpuarg){
 		if(!hiteos && !s->mtp_has_pending){
 			s->mtp_pending_tok = (u32int)pool.gpuargmaxout[ncommit];
+			s->mtp_has_pending = 1;
+		}
+	} else if(usegputopk){
+		if(!hiteos && !s->mtp_has_pending){
+			s->mtp_pending_tok = samplegputopk(s, pool.gputopkv + ncommit * 256, pool.gputopki + ncommit * 256, 256);
 			s->mtp_has_pending = 1;
 		}
 	} else {

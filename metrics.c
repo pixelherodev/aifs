@@ -206,6 +206,10 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 		else
 			pool.wall.bytesgpumtpfc += (vlong)((cnt + 3) / 4) * tbytes(&ai->mtp_fc);
 		break;
+	case M_GPUMOE:
+		pool.wall.gpuhotmoe += dt;
+		pool.wall.bytesgpuhotmoe += (vlong)aux * (tbytes(&lw->ew1[0]) + tbytes(&lw->ew3[0]) + tbytes(&lw->ew2[0]));
+		break;
 	}
 }
 
@@ -217,6 +221,10 @@ metricsreset(void)
 	for(i = 0; i < MAXTHREADS; i++)
 		memset(&pool.metrics[i], 0, sizeof(ThreadMetric));
 	memset(&pool.wall, 0, sizeof(WallMetric));
+	if(gpu.moehwns != nil)
+		gpu.moehwns(1);
+	if(gpu.profreset != nil)
+		gpu.profreset();
 }
 
 void
@@ -349,7 +357,7 @@ metricsweightbytes(AI *model, vlong ngen, vlong *matmulout, vlong *otherout, vlo
 		pool.wall.bytes_gdn_out + pool.wall.bytes_router + pool.wall.bytes_w13 +
 		pool.wall.bytes_w2 + pool.wall.bytes_cls + pool.wall.bytes_mtp_fc +
 		pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpushared +
-		pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc;
+		pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc + pool.wall.bytesgpuhotmoe;
 	if(matmulweightbytes == 0)
 		matmulweightbytes = mmest * ngen;
 	otherweightbytes = pool.wall.bytes_embed + pool.wall.bytes_norm +
@@ -469,20 +477,29 @@ fmtgpuphases(char *p, char *e, vlong ngen, double genms, vlong routerbytes,
 	double gpuwallms, double cpuwallms, double phasewallms,
 	vlong gpuvrambytes, vlong gpustatebytes, vlong cpuweightbytes, double bwoverall)
 {
+	double gpuhwmoems = (gpu.moehwns != nil) ? ((double)gpu.moehwns(1) / 1e6) : 0.0;
 	PhaseRow rows[] = {
 		{ "RMSNorm (CPU)",     (double)pool.wall.norm / 1e6,     pool.wall.bytes_norm,                                 pool.wall.norm > 0, 1 },
 		{ "GPU Attn Spine",    (double)pool.wall.gpuattn / 1e6,  pool.wall.bytesgpuattn + pool.wall.bytesgpukv,        pool.wall.gpuattn > 0, 1 },
 		{ "GPU GDN Spine",     (double)pool.wall.gpugdn / 1e6,   pool.wall.bytesgpugdn + pool.wall.bytesgpugdnstate,   pool.wall.gpugdn > 0, 1 },
 		{ "MoE Router (CPU)",  (double)pool.wall.router / 1e6,   pool.wall.bytes_router,                               routerbytes > 0, 1 },
-		{ "W13+SwiGLU (CPU)",  (double)pool.wall.w13 / 1e6,      pool.wall.bytes_w13,                                  1, 1 },
-		{ "W2+Res (CPU)",      (double)pool.wall.w2 / 1e6,       pool.wall.bytes_w2,                                   1, 1 },
-		{ "GPU MTP FC",        (double)pool.wall.gpumtpfc / 1e6, pool.wall.bytesgpumtpfc,                              pool.wall.gpumtpfc > 0, 1 },
+		{ "MoE Hook (CPU)",    (double)pool.wall.moehook / 1e6,  0,                                                    pool.wall.moehook > 0, 0 },
+		{ "W13+SwiGLU (CPU)",  (double)pool.wall.w13 / 1e6,       pool.wall.bytes_w13,                                  1, 1 },
+		{ "W2+Res (CPU)",      (double)pool.wall.w2 / 1e6,        pool.wall.bytes_w2,                                   1, 1 },
+		{ "MoE Commit (CPU)",  (double)pool.wall.moecommit / 1e6, 0,                                                   pool.wall.moecommit > 0, 0 },
+		{ "MoE Promo (Sync)",  (double)pool.wall.moepromo / 1e6,  0,                                                   pool.wall.moepromo > 0, 0 },
+		{ "PLE (CPU+GPU)",     (double)pool.wall.ple / 1e6,       0,                                                   pool.wall.ple > 0, 0 },
+		{ "GPU Hot MoE (HW)",  gpuhwmoems > 0.0 ? gpuhwmoems : ((double)pool.wall.gpuhotmoe / 1e6), pool.wall.bytesgpuhotmoe, pool.wall.bytesgpuhotmoe > 0, gpuhwmoems > 0.0 },
+		{ "GPU MTP FC",        (double)pool.wall.gpumtpfc / 1e6,  pool.wall.bytesgpumtpfc,                              pool.wall.gpumtpfc > 0, 1 },
 		{ "MTP FC Proj (CPU)", (double)pool.wall.mtp_fc / 1e6,   pool.wall.bytes_mtp_fc,                               pool.wall.gpumtpfc <= 0 && pool.wall.mtp_fc > 0, 1 },
 		{ "GPU Final+Wcls",    (double)pool.wall.gpucls / 1e6,   pool.wall.bytesgpucls,                                pool.wall.gpucls > 0, 1 },
 		{ "Wcls (CPU)",        (double)pool.wall.cls / 1e6,      pool.wall.bytes_cls,                                  pool.wall.gpucls <= 0 && pool.wall.cls > 0, 1 },
 	};
+	double unphasedms = genms - phasewallms;
 
 	p = fmtphaserows(p, e, rows, nelem(rows), ngen, genms);
+	if(unphasedms > 0.0)
+		p = fmtphaserow(p, e, "Unphased/Sampling", unphasedms, ngen, genms, 0.0, 0);
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
 	p = fmtphaserow(p, e, "Total GPU Phases", gpuwallms, ngen, genms, phasebw(gpuvrambytes + gpustatebytes, gpuwallms), 1);
 	p = fmtphaserow(p, e, "Total CPU Phases", cpuwallms, ngen, genms, phasebw(cpuweightbytes, cpuwallms), 1);
@@ -647,16 +664,17 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 	metricscollect(&cs, nactive, nbars);
 
 	embedms = (double)pool.wall.embed / 1e6;
-	gpuwallms = (double)(pool.wall.gpuattn + pool.wall.gpugdn + pool.wall.gpucls + pool.wall.gpumtpfc) / 1e6;
+	gpuwallms = (double)(pool.wall.gpuattn + pool.wall.gpugdn + pool.wall.gpucls + pool.wall.gpumtpfc + pool.wall.gpuhotmoe) / 1e6;
 	cpuwallms = (double)(pool.wall.embed + pool.wall.norm + pool.wall.qkv + pool.wall.ropenorm +
 		pool.wall.attn + pool.wall.wo + pool.wall.gdn_proj + pool.wall.gdn_conv +
-		pool.wall.gdn_rec + pool.wall.gdn_out + pool.wall.router + pool.wall.w13 +
-		pool.wall.w2 + pool.wall.mtp_fc + pool.wall.cls) / 1e6;
+		pool.wall.gdn_rec + pool.wall.gdn_out + pool.wall.router + pool.wall.moehook +
+		pool.wall.w13 + pool.wall.w2 + pool.wall.moecommit + pool.wall.moepromo + pool.wall.ple +
+		pool.wall.mtp_fc + pool.wall.cls) / 1e6;
 	hasgpu = (gpuwallms > 0.0);
 	phasewallms = cpuwallms + gpuwallms;
 
 	gpusharedbytes = pool.wall.bytesgpushared;
-	gpuvrambytes = pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc;
+	gpuvrambytes = pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc + pool.wall.bytesgpuhotmoe;
 	cpuweightbytes = mt.totalbytes - gpuvrambytes - gpusharedbytes;
 	if(cpuweightbytes < 0)
 		cpuweightbytes = 0;
@@ -687,11 +705,20 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 	p = fmtbarriers(p, e, &cs, nactive, nbars, hasgpu, mt.genms);
 	p = fmtskew(p, e, &cs, nactive, mt.genms);
 	p = fmtmtp(p, e, session);
+	if(pool.wall.stepverify > 0 || pool.wall.stepdecode > 0 || pool.wall.stepmtp > 0)
+		p = seprint(p, e, "Forward Steps                 : verify=%lld, decode1=%lld, mtp=%lld\n",
+			pool.wall.stepverify, pool.wall.stepdecode, pool.wall.stepmtp);
 	if(gpu.moecachestats != nil){
-		char mbuf[256];
+		char mbuf[512];
 		gpu.moecachestats(mbuf, sizeof(mbuf));
 		if(mbuf[0] != '\0')
 			p = seprint(p, e, "%s", mbuf);
+	}
+	if(gpu.profformat != nil && hasgpu){
+		char pbuf[4096];
+		gpu.profformat(pbuf, sizeof(pbuf), ngen, mt.genms);
+		if(pbuf[0] != '\0')
+			p = seprint(p, e, "%s", pbuf);
 	}
 	return (int)(p - buf);
 }

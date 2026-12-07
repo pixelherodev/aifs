@@ -214,7 +214,7 @@ struct AIRunState {
 };
 
 struct AISessionConfig {
-	float °, topp, reppen;
+	float °, topp, reppen, moetau;
 	int topk, nthreads, maxsteps;
 	int nothink;
 	char *model, *sysprompt;
@@ -413,6 +413,14 @@ struct WallMetric {
 	vlong gpugdn;
 	vlong gpucls;
 	vlong gpumtpfc;
+	vlong gpuhotmoe;
+	vlong moehook;
+	vlong moecommit;
+	vlong moepromo;
+	vlong ple;
+	vlong stepdecode;
+	vlong stepverify;
+	vlong stepmtp;
 	vlong bytes_embed;
 	vlong bytes_norm;
 	vlong bytes_qkv;
@@ -435,6 +443,7 @@ struct WallMetric {
 	vlong bytesgpushared;
 	vlong bytesgpucls;
 	vlong bytesgpumtpfc;
+	vlong bytesgpuhotmoe;
 	vlong bytesgpukv;
 	vlong bytesgpugdnstate;
 };
@@ -490,8 +499,12 @@ struct ParallelPool {
 	int draftvocab;
 	int gpuargmax;
 	int gpuwantp1;
+	volatile int gpucpulayer;
+	int pledone;
 	int gpuargmaxout[MTP_MAX_DRAFT + 1];
 	float gpup1out;
+	float gputopkv[(MTP_MAX_DRAFT + 1) * 256];
+	int gputopki[(MTP_MAX_DRAFT + 1) * 256];
 	float *mtp_h_in;
 	float *mtp_h_out;
 	float *verify_logits;
@@ -535,6 +548,7 @@ enum {
 	M_GPUCLS,
 	M_GPUMTPCLS,
 	M_GPUMTPFC,
+	M_GPUMOE,
 };
 
 struct Kernels {
@@ -566,6 +580,9 @@ struct GpuOps {
 	int  (*uploadfd)(int kind, int rows, int cols, int gsize, int ngroups, int fd, vlong foff, vlong blkbytes, vlong totbytes, void *buf, vlong bufsz);
 	void (*stats)(vlong *vrambytes, int *ntensors);
 	void (*moecachestats)(char *buf, int sz);
+	vlong (*moehwns)(int reset);
+	void (*profreset)(void);
+	void (*profformat)(char *buf, int sz, vlong ngen, double genms);
 	void (*loadaux)(AI *ai);
 	void (*sessinit)(AISession *s, int nfull, int nlinear);
 	void (*sessreset)(AISession *s);

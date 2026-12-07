@@ -620,7 +620,7 @@ layerread(AI *ai, int layer, int ismtp, int type, int is_moe, int hasbias, int h
 	lw->is_moe = is_moe;
 	if(lw->is_moe){
 		int e;
-		if(streamreadtensor(&lw->gate, SHARD_GATE) < 0)
+		if(streamreadtensor(&lw->gate, (gpu.active != nil && gpu.active()) ? SHARD_NONE : SHARD_GATE) < 0)
 			return -1;
 		lw->ew1 = sbrk64((vlong)ai->nexperts * sizeof(Tensor));
 		lw->ew3 = sbrk64((vlong)ai->nexperts * sizeof(Tensor));
