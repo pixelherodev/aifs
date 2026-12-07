@@ -116,6 +116,8 @@ static cl_kernel khcdownq8ksplit4;
 static cl_kernel k_hc_inject_weights;
 static cl_kernel k_hc_mix_reduce_quant;
 static cl_kernel k_hc_inject_add;
+static cl_kernel kq8hcinjt1;
+static cl_kernel kq8hcinjt8xmx;
 static cl_kernel k_hc_vec_add_moe_shared;
 static cl_kernel kplegatenorm;
 static cl_kernel kpleconvadd;
@@ -555,6 +557,8 @@ initkernels(void)
 		{ &k_hc_inject_weights,      "hc_inject_weights", 0 },
 		{ &k_hc_mix_reduce_quant,    "hc_mix_reduce_quant", 0 },
 		{ &k_hc_inject_add,          "hc_inject_add", 0 },
+		{ &kq8hcinjt1,               "q8hcinjt1", 0 },
+		{ &kq8hcinjt8xmx,            "q8hcinjt8xmx", 0 },
 		{ &k_hc_vec_add_moe_shared,  "hc_vec_add_moe_shared", 0 },
 		{ &kplegatenorm,             "plegatenorm", 0 },
 		{ &kpleconvadd,              "pleconvadd", 0 },
@@ -1946,6 +1950,29 @@ enqhcadd(cl_mem xbuf, cl_mem ybuf, cl_mem injbuf, int dim, int hccount, int ntok
 }
 
 static void
+enqgemmhcinj(cl_mem xbuf, cl_mem tmpbuf, GpuTensor *gt, cl_mem xq8buf, cl_mem injbuf, int dim, int hccount, int ntok)
+{
+	int nrg = dim >> 4;
+	if(gt->kind == GPU_Q8_K64 && ntok <= 15 && nrg < 256){
+		int nblk = gt->cols >> 6;
+		int nsb = (gt->cols + 127) >> 7;
+		size_t lsz[3] = { 16, 4, 1 };
+		if(ntok == 1){
+			size_t gsz[2] = { (size_t)nrg * 16UL, 4UL };
+			ClArg a[] = { AMEM(xbuf), AMEM(gt->buf), AMEM(xq8buf), AMEM(injbuf), AINT(nblk), AINT(dim), AINT(hccount) };
+			cllaunch(kq8hcinjt1, "q8hcinjt1", 2, gsz, lsz, a, 7, NULL);
+		} else {
+			size_t gsz[3] = { (size_t)nrg * 16UL, 4UL, (size_t)((ntok + 7) >> 3) };
+			ClArg a[] = { AMEM(xbuf), AMEM(gt->buf), AMEM(xq8buf), AMEM(injbuf), AINT(nblk), AINT(nsb), AINT(dim), AINT(hccount), AINT(ntok) };
+			cllaunch(kq8hcinjt8xmx, "q8hcinjt8xmx", 3, gsz, lsz, a, 9, NULL);
+		}
+		return;
+	}
+	enqueuegemm_ex(tmpbuf, dim, gt, xq8buf, ntok, 0, dim, 0);
+	enqhcadd(xbuf, tmpbuf, injbuf, dim, hccount, ntok);
+}
+
+static void
 enqquantv3(cl_mem dstq8, cl_mem srcf32, int cols, int ntok)
 {
 	int nsb = (cols + 127) >> 7;
@@ -2640,12 +2667,10 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 	}
 
 	gpuprof.bucket = GPROFGDNOUTPROJ;
-	if(m->hccount > 0){
-		enqueuegemm_ex(scratcho3.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, ntok, 0, m->dmodel, 0);
-		enqhcadd(devx.mem, scratcho3.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
-	} else {
+	if(m->hccount > 0)
+		enqgemmhcinj(devx.mem, scratcho3.mem, &gputensors[lc->outproj - 1], devyq8.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
+	else
 		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
-	}
 
 	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride, logitsout);
 }
@@ -2757,12 +2782,10 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 
 	gpuprof.bucket = GPROFATTNWO;
 	enqquantv3(devyq8.mem, devgy.mem, qdim, ntok);
-	if(m->hccount > 0){
-		enqueuegemm_ex(devxb.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, ntok, 0, m->dmodel, 0);
-		enqhcadd(devx.mem, devxb.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
-	} else {
+	if(m->hccount > 0)
+		enqgemmhcinj(devx.mem, devxb.mem, &gputensors[lc->wo - 1], devyq8.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
+	else
 		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
-	}
 
 	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride, logitsout);
 }
