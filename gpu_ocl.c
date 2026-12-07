@@ -121,6 +121,7 @@ static cl_kernel k_hc_inject_add;
 static cl_kernel kq8hcinjt1;
 static cl_kernel kq8hcinjt8xmx;
 static cl_kernel kmoegatef32t16;
+static cl_kernel kgemvf32abt16;
 static cl_kernel kq8pairskt1;
 static cl_kernel kq8pairskt8xmx;
 static cl_kernel k_hc_vec_add_moe_shared;
@@ -571,6 +572,7 @@ initkernels(void)
 		{ &kq8hcinjt1,               "q8hcinjt1", 0 },
 		{ &kq8hcinjt8xmx,            "q8hcinjt8xmx", 0 },
 		{ &kmoegatef32t16,           "moegatef32t16", 0 },
+		{ &kgemvf32abt16,            "gemvf32abt16", 0 },
 		{ &kq8pairskt1,              "q8pairskt1", 0 },
 		{ &kq8pairskt8xmx,           "q8pairskt8xmx", 0 },
 		{ &k_hc_vec_add_moe_shared,  "hc_vec_add_moe_shared", 0 },
@@ -2007,6 +2009,13 @@ enqgemvab(cl_mem outa, cl_mem outb, int idwa, int idwb, cl_mem xbuf, int rows, i
 	ClArg a[] = { AMEM(outa), AMEM(outb), AMEM(wabuf), AMEM(wbbuf), AMEM(xbuf), AINT(rows), AINT(cols) };
 
 	assert((cols & 3) == 0);
+	if(ntok >= 8 && (cols & 63) == 0){
+		size_t tgsz[2] = { (size_t)((rows * 2 + 3) >> 2) * 16UL, 4UL * (size_t)((ntok + 15) >> 4) };
+		size_t tlsz[2] = { 16UL, 4UL };
+		ClArg ta[] = { AMEM(outa), AMEM(outb), AMEM(wabuf), AMEM(wbbuf), AMEM(xbuf), AINT(rows), AINT(cols), AINT(ntok) };
+		cllaunch(kgemvf32abt16, "gemvf32abt16", 2, tgsz, tlsz, ta, 8, NULL);
+		return;
+	}
 	cllaunch(k_gemv_f32_ab, "gemvf32ab", 2, gsz, lsz, a, 7, NULL);
 }
 
@@ -2135,7 +2144,7 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 static void
 attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, int startpos, int ntok, cl_event *evout)
 {
-	enum { QSASLICE = 32 };
+	enum { QSASLICE = 256 };
 	GpuModelCfg *m = &gpumodel;
 	int gqa = m->nheads / m->nkvheads;
 	int nwgq = attnnwgq(gqa);
