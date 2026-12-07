@@ -910,6 +910,12 @@ gdngatednorm(float *yh, float *zh, float *gnorm, vlong dv, float eps, int usesig
 	oscale = 1.0f / (float)sqrt((double)(oss / (float)dv + eps));
 	rmsnorm(&yt, &yt, &nt, oscale);
 	if(usesigmoid){
+#ifdef ARCH6
+		if(kernels.avx2 && (dv & 7) == 0){
+			vecsigmoidmul_avx2(yh, zh, (int)dv);
+			return;
+		}
+#endif
 		for(i = 0; i < dv; i++)
 			yh[i] *= fastsigmoidf(zh[i]);
 		return;

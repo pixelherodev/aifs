@@ -33,6 +33,12 @@ quantizev3act(void *dst, float *src, int cols)
 			rht32(xr + i, src + (b << 7) + i);
 		for(i = len; i < 128; i++)
 			xr[i] = 0.0f;
+#ifdef ARCH6
+		if(kernels.avx2){
+			v3q8pack_avx2(&xb[b], xr, len);
+			continue;
+		}
+#endif
 		for(i = 0; i < len; i++){
 			float a = (xr[i] < 0.0f) ? -xr[i] : xr[i];
 			if(a > m) m = a;
@@ -70,6 +76,12 @@ buildactlut2d5h(void *dst, float *src, int cols)
 		schar *outb = al->lut + b * 512;
 		rht32(xr, src + (b << 6));
 		rht32(xr + 32, src + (b << 6) + 32);
+#ifdef ARCH6
+		if(kernels.avx2){
+			v3d25hpack_avx2(outb, &al->d[b], xr, v3d25hcx, v3d25hcy);
+			continue;
+		}
+#endif
 		for(p = 0; p < 32; p++){
 			float x0 = xr[p * 2], x1 = xr[p * 2 + 1];
 			for(j = 0; j < 16; j++){

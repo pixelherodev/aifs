@@ -378,6 +378,12 @@ grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nact
 			if(ai->hccount == 4){
 				float *g0 = gp, *g1 = gp + dim, *g2 = gp + 2 * dim, *g3 = gp + 3 * dim;
 				float *n0 = np, *n1 = np + dim, *n2 = np + 2 * dim, *n3 = np + 3 * dim;
+#ifdef ARCH6
+				if(kernels.avx2 && (dim & 7) == 0){
+					hcmix4_avx2(xp, gp, np, (int)dim, (int)dim, invhc);
+					continue;
+				}
+#endif
 				for(i = 0; i < (int)dim; i++){
 					float s0 = fastsigmoidf(g0[i]) * n0[i] + fastsigmoidf(g1[i]) * n1[i];
 					float s1 = fastsigmoidf(g2[i]) * n2[i] + fastsigmoidf(g3[i]) * n3[i];
@@ -395,10 +401,17 @@ grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nact
 			}
 		}
 	} else if(b->r1 > b->r0){
+		int rn = (int)(b->r1 - b->r0);
 		for(t = 0; t < ntokens; t++){
 			float *xp = (float*)st->xb.data + (vlong)t * dim;
 			float *gp = (float*)st->hcgate.data + (vlong)t * hcdim;
 			float *np = (float*)st->hcnormed.data + (vlong)t * hcdim;
+#ifdef ARCH6
+			if(kernels.avx2 && ai->hccount == 4 && (rn & 7) == 0){
+				hcmix4_avx2(xp + b->r0, gp + b->r0, np + b->r0, rn, (int)dim, invhc);
+				continue;
+			}
+#endif
 			for(i = b->r0; i < b->r1; i++){
 				float sum = 0.0f;
 				for(c = 0; c < (int)ai->hccount; c++){
@@ -576,6 +589,7 @@ plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense)
 		float *kp, *qp, *vp, *gvp, *nkw, *nqw, *ncw;
 		double ssk = 0.0, ssq = 0.0, dot = 0.0, ssgv = 0.0;
 		float invk, invq, invgv, g, ag, gs, sig;
+		Tensor kt, qt, gvt, ncwt;
 
 		t = u / (int)ai->hccount;
 		c = u % (int)ai->hccount;
@@ -587,10 +601,12 @@ plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense)
 		nqw = (float*)lw->plenormquery.data + (vlong)c * dim;
 		ncw = (float*)lw->plenormconv.data + (vlong)c * dim;
 
-		for(i = 0; i < dim; i++){
-			ssk += (double)kp[i] * (double)kp[i];
-			ssq += (double)qp[i] * (double)qp[i];
-		}
+		kt = tensorvec(kp, F32, (int)dim);
+		qt = tensorvec(qp, F32, (int)dim);
+		gvt = tensorvec(gvp, F32, (int)dim);
+		ncwt = tensorvec(ncw, F32, (int)dim);
+		ssk = (double)vecsumsq(&kt);
+		ssq = (double)vecsumsq(&qt);
 		invk = 1.0f / (float)sqrt(ssk / (double)dim + (double)ai->rmsnormε);
 		invq = 1.0f / (float)sqrt(ssq / (double)dim + (double)ai->rmsnormε);
 		for(i = 0; i < dim; i++)
@@ -607,8 +623,7 @@ plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense)
 			ssgv += (double)v * (double)v;
 		}
 		invgv = 1.0f / (float)sqrt(ssgv / (double)dim + (double)ai->rmsnormε);
-		for(i = 0; i < dim; i++)
-			kp[i] = gvp[i] * invgv * ncw[i];
+		rmsnorm(&kt, &gvt, &ncwt, invgv);
 	}
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 
