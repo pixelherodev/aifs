@@ -95,6 +95,7 @@ static cl_kernel k_gdn_gated_norm_quant;
 static cl_kernel k_attn_norm_rope_kv;
 static cl_kernel kattncoresplit;
 static cl_kernel kattnflash;
+static cl_kernel kattnflashxmx;
 static cl_kernel kattncorereduce;
 static size_t attnflashmaxwg = 512;
 static cl_kernel kgatherq8all;
@@ -134,6 +135,7 @@ static cl_kernel kqsatopk;
 static cl_kernel kattncoresparse;
 static cl_kernel kqsaunion;
 static cl_kernel kattnflashsparse;
+static cl_kernel kattnflashsparsexmx;
 static cl_kernel kmtpfcadd;
 
 static cl_mem buf_q4lut;
@@ -537,6 +539,7 @@ initkernels(void)
 		{ &k_attn_norm_rope_kv,    "attn_norm_rope_kv", 0 },
 		{ &kattncoresplit,         "attncoresplit", 0 },
 		{ &kattnflash,             "attnflash", 0 },
+		{ &kattnflashxmx,          "attnflashxmx", 0 },
 		{ &kattncorereduce,        "attncorereduce", 0 },
 		{ &kgatherq8all,           "gatherq8all", 0 },
 		{ &kscatteraddall,         "scatteraddall", 0 },
@@ -585,6 +588,7 @@ initkernels(void)
 		{ &kattncoresparse,          "attncoresparse", 0 },
 		{ &kqsaunion,                "qsaunion", 0 },
 		{ &kattnflashsparse,         "attnflashsparse", 0 },
+		{ &kattnflashsparsexmx,      "attnflashsparsexmx", 0 },
 		{ &kmtpfcadd,                "mtpfcadd", 0 },
 	};
 	size_t ki;
@@ -2079,6 +2083,41 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 		size_t nparts;
 		cl_mem pml, pacc;
 
+		if(useflash && gqa == 8 && m->dhead == 256){
+			ntoktiles = (cur + 3) >> 2;
+			nsplits = attnspcount(cursp + cur, m->nkvheads, ntoktiles);
+			if(nsplits > 1){
+				nparts = (size_t)cur * (size_t)m->nheads * (size_t)nsplits;
+				pml = devbufensure(&devattnml, nparts * 2 * sizeof(float), CL_MEM_READ_WRITE);
+				pacc = devbufensure(&devattnacc, nparts * (size_t)m->dhead * sizeof(float), CL_MEM_READ_WRITE);
+			} else {
+				pml = buf_dummy;
+				pacc = buf_dummy;
+			}
+			{
+				size_t gsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 2UL, (size_t)ntoktiles * 4UL };
+				size_t lsz[3] = { 16UL, 2UL, 4UL };
+				ClArg a[] = {
+					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
+					AMEM(kc), AMEM(vc),
+					AINT(fidx), AINT(m->nheads), AINT(m->nkvheads),
+					AINT(maxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits), AINT(cur), AINT(tokoff),
+				};
+				cllaunch(kattnflashxmx, "attnflashxmx", 3, gsz, lsz, a, 16, (nsplits == 1) ? curev : NULL);
+			}
+			if(nsplits > 1){
+				size_t gsz[3] = { (size_t)m->dhead, (size_t)m->nheads, (size_t)cur };
+				size_t lsz[3] = { (size_t)m->dhead, 1, 1 };
+				ClArg a[] = {
+					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(scratcho1.mem),
+					AINT(m->nheads), AINT(m->dhead), AINT(m->attngate), AINT(nsplits), AINT(tokoff),
+				};
+				cllaunch(kattncorereduce, "attncorereduce", 3, gsz, lsz, a, 9, curev);
+			}
+			if(slice < ntok)
+				gpuflush("attncorerun slice");
+			continue;
+		}
 		if(useflash){
 			int maxtsg = (int)(attnflashmaxwg / (size_t)(32 * nwgq));
 			int ntpairs = (cur + 1) >> 1;
@@ -2225,7 +2264,18 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				cllaunch(kqsaunion, "qsaunion", 2, ugsz, ulsz, ua, 10, NULL);
 			}
 			gpuprof.bucket = GPROFATTNCORE;
-			{
+			if(gqa == 8 && m->dhead == 256){
+				size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 2UL, (size_t)ngrp * 4UL };
+				size_t xlsz[3] = { 16UL, 2UL, 4UL };
+				ClArg a[] = {
+					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
+					AMEM(kc), AMEM(vc), AMEM(devqsaublk.mem), AMEM(devqsaumask.mem), AMEM(devqsaucnt.mem),
+					AINT(fidx), AINT(m->nheads), AINT(m->nkvheads),
+					AINT(maxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits),
+					AINT(comp), AINT(maxu), AINT(cur), AINT(tokoff),
+				};
+				cllaunch(kattnflashsparsexmx, "attnflashsparsexmx", 3, xgsz, xlsz, a, 21, (nsplits == 1) ? curev : NULL);
+			} else {
 				ClArg a[] = {
 					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
 					AMEM(kc), AMEM(vc), AMEM(devqsaublk.mem), AMEM(devqsaumask.mem), AMEM(devqsaucnt.mem),
