@@ -118,6 +118,8 @@ static cl_kernel k_hc_mix_reduce_quant;
 static cl_kernel k_hc_inject_add;
 static cl_kernel kq8hcinjt1;
 static cl_kernel kq8hcinjt8xmx;
+static cl_kernel kq8pairskt1;
+static cl_kernel kq8pairskt8xmx;
 static cl_kernel k_hc_vec_add_moe_shared;
 static cl_kernel kplegatenorm;
 static cl_kernel kpleconvadd;
@@ -559,6 +561,8 @@ initkernels(void)
 		{ &k_hc_inject_add,          "hc_inject_add", 0 },
 		{ &kq8hcinjt1,               "q8hcinjt1", 0 },
 		{ &kq8hcinjt8xmx,            "q8hcinjt8xmx", 0 },
+		{ &kq8pairskt1,              "q8pairskt1", 0 },
+		{ &kq8pairskt8xmx,           "q8pairskt8xmx", 0 },
 		{ &k_hc_vec_add_moe_shared,  "hc_vec_add_moe_shared", 0 },
 		{ &kplegatenorm,             "plegatenorm", 0 },
 		{ &kpleconvadd,              "pleconvadd", 0 },
@@ -2259,8 +2263,24 @@ enqsharedasync(GpuLayerCfg *lc, cl_mem xq8buf, int ntok)
 	devbufensure(&scratchshout, outbytes, CL_MEM_WRITE_ONLY);
 
 	gpuprof.bucket = GPROFSHARED;
-	enqueuegemm(scratchhb1.mem, sdim, gw1, xq8buf, ntok, 0, sdim);
-	enqueuegemm(scratchhb3.mem, sdim, gw3, xq8buf, ntok, 0, sdim);
+	if(gw1->kind == GPU_Q8_K64 && gw3->kind == GPU_Q8_K64 && ntok <= 15 && (sdim >> 4) < 256){
+		int nrg = sdim >> 4;
+		int nblk = gw1->cols >> 6;
+		int nsbx = (gw1->cols + 127) >> 7;
+		size_t plsz[3] = { 16, 4, 1 };
+		if(ntok == 1){
+			size_t pgsz[2] = { (size_t)(nrg * 2) * 16UL, 4UL };
+			ClArg pa[] = { AMEM(scratchhb1.mem), AMEM(gw1->buf), AINT(nrg), AMEM(scratchhb3.mem), AMEM(gw3->buf), AINT(nrg), AMEM(xq8buf), AINT(nblk) };
+			cllaunch(kq8pairskt1, "q8pairskt1", 2, pgsz, plsz, pa, 8, NULL);
+		} else {
+			size_t pgsz[3] = { (size_t)(nrg * 2) * 16UL, 4UL, (size_t)((ntok + 7) >> 3) };
+			ClArg pa[] = { AMEM(scratchhb1.mem), AINT(sdim), AMEM(gw1->buf), AINT(nrg), AMEM(scratchhb3.mem), AINT(sdim), AMEM(gw3->buf), AINT(nrg), AMEM(xq8buf), AINT(nblk), AINT(nsbx), AINT(ntok) };
+			cllaunch(kq8pairskt8xmx, "q8pairskt8xmx", 3, pgsz, plsz, pa, 12, NULL);
+		}
+	} else {
+		enqueuegemm(scratchhb1.mem, sdim, gw1, xq8buf, ntok, 0, sdim);
+		enqueuegemm(scratchhb3.mem, sdim, gw3, xq8buf, ntok, 0, sdim);
+	}
 	{
 		ClArg a[] = { AMEM(scratchhbq8.mem), AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AINT(sdim) };
 		cllaunch(k_swiglu_quant, "swiglu_rht32_quant", 2, gsz, lsz, a, 4, NULL);
