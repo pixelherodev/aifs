@@ -2647,8 +2647,8 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 			size_t glsz = (size_t)m->nvheads * (size_t)nchunks * sizeof(float);
 			size_t pgsz[2] = { 256UL, (size_t)m->nvheads * (size_t)nchunks };
 			size_t plsz[2] = { 256UL, 1UL };
-			size_t sgsz[2] = { 32UL, (size_t)(32 * m->nvheads) };
-			size_t slsz[2] = { 32UL, 8UL };
+			size_t sgsz[2] = { 16UL, (size_t)(64 * m->nvheads) };
+			size_t slsz[2] = { 16UL, 8UL };
 
 			devbufensure(&devgdnw, hvsz, CL_MEM_READ_WRITE);
 			devbufensure(&devgdnu, hvsz, CL_MEM_READ_WRITE);
