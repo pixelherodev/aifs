@@ -292,9 +292,11 @@ grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nact
 	float invdim = 1.0f / (float)dim, invhc = 1.0f / (float)ai->hccount, eps = ai->rmsnormε;
 	uchar localq8[128 * sizeof(V3XAct) + 64];
 	void *acts[MOE_CHUNK];
-	int actkind, tot = ntokens * (int)ai->hccount, u, t, c, r, i;
+	int actkind, actstride = 0, fusedq8, tot = ntokens * (int)ai->hccount, u, t, c, r, i;
 	Tensor wslice;
 
+	actkind = actprepkind(hc->wdown.kind, hcdim, &actstride);
+	fusedq8 = (actkind == ACT_V3Q8 && (dim & 127) == 0 && st->xbq8 != nil);
 	for(u = tid; u < tot; u += nactive){
 		vlong off;
 		Tensor insub, outsub, wsub;
@@ -309,11 +311,19 @@ grread(AISession *s, HyperConn *hc, float *hcxin, int ntokens, int tid, int nact
 		ss = vecsumsq(&insub);
 		scale = 1.0f / (float)sqrt((double)ss * invdim + (double)eps);
 		rmsnorm(&outsub, &insub, &wsub, scale);
+		if(fusedq8)
+			quantizev3act(st->xbq8 + (vlong)t * actstride + (vlong)c * (dim >> 7) * (vlong)sizeof(V3XAct),
+				(float*)outsub.data, (int)dim);
 	}
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 
-	actkind = prepact(hc->wdown.kind, (float*)st->hcnormed.data, hcdim, localq8, st->xbq8, acts,
-		tid, nactive, localsense, &pool.metrics[tid].syncnorm);
+	if(fusedq8){
+		for(t = 0; t < ntokens; t++)
+			acts[t] = st->xbq8 + (vlong)t * actstride;
+	} else {
+		actkind = prepact(hc->wdown.kind, (float*)st->hcnormed.data, hcdim, localq8, st->xbq8, acts,
+			tid, nactive, localsense, &pool.metrics[tid].syncnorm);
+	}
 	if(b->hcdown1 > b->hcdown0){
 		wslice = tensorshard(&hc->wdown, tid, b->hcdown0, b->hcdown1);
 		matmuldispatch(&wslice, &st->hcmid, b->hcdown0, ai->hclowrank, &st->hcnormed, hcdim, actkind, acts);
