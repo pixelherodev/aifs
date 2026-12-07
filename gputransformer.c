@@ -575,8 +575,12 @@ gpucoldworker(AISession *s, LayerWeights *layers, int bstride, int tid, int nact
 	for(;;){
 		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncgpu);
 		layer = pool.gpucpulayer;
-		if(layer < 0)
+		if(layer == -1)
 			break;
+		if(layer == -2){
+			moeroutercpuparse(tid, nactive, localsense);
+			continue;
+		}
 		moecoldstep(s, &layers[layer], st->xbq8, bstride, (float*)st->xb2.data, tid, nactive, localsense);
 	}
 }
@@ -611,12 +615,20 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 		metricstep(0, M_GPUSHARED, s, lw, nil, 0);
 
 	w0 = nsec();
-	moeroutercpudecode(s, cnt);
+	if(cnt >= 32 && nactive > 1){
+		st->moe_batch_cnt = cnt;
+		pool.gpucpulayer = -2;
+		barriersync(0, nactive, localsense, nil, &pool.metrics[0].syncgpu);
+		moeroutercpuparse(0, nactive, localsense);
+	} else {
+		moeroutercpudecode(s, cnt);
+	}
 	pool.wall.router += nsec() - w0;
 	moerouterhook(&mh, 0);
 	if(st->moe_nu > 0){
+		int dummy, needxb = (actprepkind(lw->ew1[0].kind, dim, &dummy) != ACT_V3Q8);
 		vlong rw0 = nsec();
-		gpureadffnin((float*)st->xb.data, st->xbq8, bstride, cnt);
+		gpureadffnin(needxb ? (float*)st->xb.data : nil, st->xbq8, bstride, cnt);
 		pool.wall.moehook += nsec() - rw0;
 		moerouterhook(&mh, 1);
 		pool.gpucpulayer = layer;

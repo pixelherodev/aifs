@@ -587,6 +587,13 @@ moeroutercpudecode(AISession *s, int cnt)
 }
 
 void
+moeroutercpuparse(int tid, int nactive, int *localsense)
+{
+	moeroutertopk(tid, nactive);
+	barriersync(tid, nactive, localsense, moeroutergroup, &pool.metrics[tid].syncrouter);
+}
+
+void
 moecoldstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
 	int tid, int nactive, int *localsense)
 {
