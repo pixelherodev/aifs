@@ -9,6 +9,7 @@ SIGS = {
     "vecsumsqf32_avx2":      "i",
     "rmsnormf32_avx2":       "iiif",
     "vecaddf32_avx2":        "ii",
+    "vecaddscaled_avx2":     "iiif",
     "gdnconv_avx2":          "iiiiiii",
     "gdnhead_avx2":          "iiiiiiiiifff",
     "gdnchunk_avx2":         "iiiiiiiiff",

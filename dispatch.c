@@ -29,6 +29,7 @@ float cattnsmvec(float *p, int n, float mval);
 
 void gemvbf16_avx2(Tensor *out, Tensor *w, Tensor *x);
 void vecaddf32_avx2(Tensor *dst, Tensor *src);
+void vecaddscaled_avx2(float *dst, float *src, int n, float scale);
 void rmsnormf32_avx2(Tensor *out, Tensor *in, Tensor *w, float scale);
 float vecsumsqf32_avx2(Tensor *src);
 void gdnconv_avx2(float *qkv, float *cs, float *cw, vlong convdim, vlong r0, vlong r1, vlong K);
@@ -440,6 +441,7 @@ dispatchinitavx2(void)
 	kernels.swiglu = swiglu_avx2;
 	kernels.rmsnorm[F32] = rmsnormf32_avx2;
 	kernels.vecadd[F32] = vecaddf32_avx2;
+	kernels.vecaddscaled = vecaddscaled_avx2;
 	kernels.vecsumsq[F32] = vecsumsqf32_avx2;
 	kernels.gdnconv = gdnconv_avx2;
 	kernels.gdnhead = gdnhead_avx2;

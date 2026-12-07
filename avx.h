@@ -95,6 +95,7 @@
 #define VMOVNTPS_YST0(b,s)       VM0(1,0,1,0,0x2b, s, 0, b)
 #define VMOVNTPS_YST8(b,o,s)     VM8(1,0,1,0,0x2b, s, 0, b, o)
 #define VMOVDQU_YLD0(d,b)        VM0(1,0,1,2,0x6f, d, 0, b)
+#define VMOVDQU_YLD8(d,b,o)      VM8(1,0,1,2,0x6f, d, 0, b, o)
 #define VMOVDQU_YLS0(d,b)        VS0(1,0,1,2,0x6f, d, 0, b)
 #define VMOVDQU_XLD0(d,b)        VM0(1,0,0,2,0x6f, d, 0, b)
 #define VMOVQ_XLD0(d,b)          VM0(1,0,0,2,0x7e, d, 0, b)
