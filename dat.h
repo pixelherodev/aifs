@@ -581,7 +581,7 @@ struct GpuOps {
 	void (*stats)(vlong *vrambytes, int *ntensors);
 	void (*moecachestats)(char *buf, int sz);
 	vlong (*moehwns)(int reset);
-	void (*profreset)(void);
+	void (*profreset)(int full);
 	void (*profformat)(char *buf, int sz, vlong ngen, double genms);
 	void (*loadaux)(AI *ai);
 	void (*sessinit)(AISession *s, int nfull, int nlinear);

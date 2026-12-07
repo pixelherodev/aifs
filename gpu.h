@@ -128,7 +128,7 @@ int gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, 
 void gpumoeenqueue(int ntok, int nhot, int commit, int hasshared);
 void gpumoecachestats(char *buf, int sz);
 long long gpumoehwns(int reset);
-void gpuprofreset(void);
+void gpuprofreset(int full);
 void gpuprofformat(char *buf, int sz, long long ngen, double genms);
 void gpumoecommit(float *moedelta, float *shgate, int hasshared, int hascold, int hashot, int dmodel, int ntok);
 void gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int wantp1, float *xbout, float *hcxout, float *logitsout, int *argmaxout, float *p1out, float *topkv, int *topki);

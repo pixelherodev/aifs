@@ -25,7 +25,7 @@ enum {
 
 enum {
 	MAXPROMPT = 4 * 1024 * 1024,
-	METRICSCAP = 16384,
+	METRICSCAP = 32768,
 	METRICSLOG = 256,
 };
 
@@ -1337,10 +1337,11 @@ static void
 runturn(Session *s, char *pbuf)
 {
 	vlong tok, ngen, tstart, tprefill, tend, pos0, nprefill;
-	int i, maxs, stopnow, cachehit;
-	char *str, *mbuf, *mline;
+	int i, maxs, stopnow, cachehit, plen;
+	char *str, *mbuf, *pmbuf, *mline;
 
 	tstart = nsec();
+	metricsresetprefill();
 	poolsetgenerating(1);
 	if(turnprefill(s, pbuf, &pos0, &cachehit) < 0){
 		poolsetgenerating(0);
@@ -1356,6 +1357,13 @@ runturn(Session *s, char *pbuf)
 	tprefill = nsec();
 	nprefill = (vlong)s->session.pos - pos0;
 	s->pos0 = pos0;
+	pmbuf = nil;
+	plen = 0;
+	if(nprefill > 0){
+		pmbuf = malloc(METRICSCAP / 2);
+		if(pmbuf != nil)
+			plen = metricsformatprefill(pmbuf, METRICSCAP / 2, &srvstate.model, nprefill, tstart, tprefill, cachehit);
+	}
 	metricsreset();
 	metricsresetmtp(&s->session);
 
@@ -1394,8 +1402,15 @@ runturn(Session *s, char *pbuf)
 
 	tend = nsec();
 	mbuf = malloc(METRICSCAP);
-	if(mbuf != nil)
-		metricsformat(mbuf, METRICSCAP, &srvstate.model, &s->session, nprefill, ngen, tstart, tprefill, tend, cachehit);
+	if(mbuf != nil){
+		if(pmbuf != nil && plen > 0){
+			memmove(mbuf, pmbuf, plen);
+			metricsformat(mbuf + plen, METRICSCAP - plen, &srvstate.model, &s->session, nprefill, ngen, tstart, tprefill, tend, cachehit);
+		} else {
+			metricsformat(mbuf, METRICSCAP, &srvstate.model, &s->session, nprefill, ngen, tstart, tprefill, tend, cachehit);
+		}
+	}
+	free(pmbuf);
 	mline = malloc(512);
 	if(mline != nil)
 		metricsformatline(mline, 512, s->id, s->turn, tend, &srvstate.model, &s->session, nprefill, ngen, tstart, tprefill, tend, cachehit);

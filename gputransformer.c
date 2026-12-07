@@ -542,8 +542,7 @@ gpufinalstep(AISession *s, int tid, int nactive, int *localsense)
 		{
 			vlong pw0 = nsec();
 			gpumoepromesync(isprefill);
-			if(!isprefill)
-				pool.wall.moepromo += nsec() - pw0;
+			pool.wall.moepromo += nsec() - pw0;
 		}
 		if(pool.verify_mode)
 			pool.wall.stepverify++;

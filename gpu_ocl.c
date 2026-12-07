@@ -2949,7 +2949,7 @@ gpumoecachestats(char *buf, int sz)
 }
 
 void
-gpuprofreset(void)
+gpuprofreset(int full)
 {
 	if(!gpuenabled)
 		return;
@@ -2959,7 +2959,7 @@ gpuprofreset(void)
 	memset(gpuprof.waitns, 0, sizeof(gpuprof.waitns));
 	memset(gpuprof.calls, 0, sizeof(gpuprof.calls));
 	gpuprof.bucket = GPROFOTHER;
-	gpuprof.fullprof = (getenv("AIGPU_FULLPROF") != NULL);
+	gpuprof.fullprof = (full || getenv("AIGPU_FULLPROF") != NULL);
 	gpuprof.nsteps = 0;
 	gpuprof.nprofsteps = 0;
 	gpuprof.active = 1;
@@ -3573,10 +3573,8 @@ gpumoepromesync(int isprefill)
 		if(done > 0){
 			unsigned long long dt = (unsigned long long)((ts1.tv_sec - ts0.tv_sec) * 1000000000LL + (ts1.tv_nsec - ts0.tv_nsec));
 			moecache.statpromns += dt;
-			if(!isprefill){
-				moecache.turnpromotes += (unsigned long long)done;
-				moecache.turnpromns += dt;
-			}
+			moecache.turnpromotes += (unsigned long long)done;
+			moecache.turnpromns += dt;
 		}
 	}
 }

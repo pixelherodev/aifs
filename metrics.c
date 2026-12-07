@@ -213,8 +213,8 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 	}
 }
 
-void
-metricsreset(void)
+static void
+metricsresetmode(int fullprof)
 {
 	int i;
 
@@ -224,7 +224,19 @@ metricsreset(void)
 	if(gpu.moehwns != nil)
 		gpu.moehwns(1);
 	if(gpu.profreset != nil)
-		gpu.profreset();
+		gpu.profreset(fullprof);
+}
+
+void
+metricsreset(void)
+{
+	metricsresetmode(0);
+}
+
+void
+metricsresetprefill(void)
+{
+	metricsresetmode(1);
 }
 
 void
@@ -635,6 +647,93 @@ metricstotals(MetricTotals *mt, AI *model, vlong nprefill, vlong ngen,
 	mt->statebytes = (double)(pool.wall.bytes_attn + pool.wall.bytes_gdn_conv_state +
 		pool.wall.bytes_gdn_rec_state + mt->gpustatebytes);
 	mt->bwoverall = (mt->gensec > 0.0) ? ((((double)mt->totalbytes + mt->statebytes) / 1e9) / mt->gensec) : 0.0;
+}
+
+int
+metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong starttime, vlong prefilltime, int cachehit)
+{
+	CycleSummary cs;
+	double prefillsec, prefillms, prefilltps, mspertok, statebytes, bwoverall;
+	double gpuwallms, cpuwallms, phasewallms, embedms;
+	vlong matmulbytes, otherbytes, totalbytes, routerbytes, gpustatebytes;
+	vlong cpuweightbytes, gpuvrambytes, gpusharedbytes;
+	int nbars, nactive, hasgpu;
+	char *p, *e;
+
+	assert(buf != nil && cap > 0 && model != nil);
+	p = buf;
+	e = buf + cap;
+	if(nprefill <= 0){
+		*p = '\0';
+		return 0;
+	}
+
+	prefillsec = (double)(prefilltime - starttime) / 1e9;
+	prefillms = prefillsec * 1000.0;
+	prefilltps = (prefillsec > 0.0) ? ((double)nprefill / prefillsec) : 0.0;
+	mspertok = prefillms / (double)nprefill;
+
+	metricsweightbytes(model, nprefill, &matmulbytes, &otherbytes, &routerbytes);
+	totalbytes = matmulbytes + otherbytes;
+	gpustatebytes = pool.wall.bytesgpukv + pool.wall.bytesgpugdnstate;
+	statebytes = (double)(pool.wall.bytes_attn + pool.wall.bytes_gdn_conv_state +
+		pool.wall.bytes_gdn_rec_state + gpustatebytes);
+	bwoverall = (prefillsec > 0.0) ? ((((double)totalbytes + statebytes) / 1e9) / prefillsec) : 0.0;
+
+	nbars = (model->linear_conv_dim > 0) ? 12 : 9;
+	nactive = pool.nactive > 0 ? pool.nactive : 1;
+	metricscollect(&cs, nactive, nbars);
+
+	embedms = (double)pool.wall.embed / 1e6;
+	gpuwallms = (double)(pool.wall.gpuattn + pool.wall.gpugdn + pool.wall.gpucls + pool.wall.gpumtpfc + pool.wall.gpuhotmoe) / 1e6;
+	cpuwallms = (double)(pool.wall.embed + pool.wall.norm + pool.wall.qkv + pool.wall.ropenorm +
+		pool.wall.attn + pool.wall.wo + pool.wall.gdn_proj + pool.wall.gdn_conv +
+		pool.wall.gdn_rec + pool.wall.gdn_out + pool.wall.router + pool.wall.moehook +
+		pool.wall.w13 + pool.wall.w2 + pool.wall.moecommit + pool.wall.moepromo + pool.wall.ple +
+		pool.wall.mtp_fc + pool.wall.cls) / 1e6;
+	hasgpu = (gpuwallms > 0.0);
+	phasewallms = cpuwallms + gpuwallms;
+
+	gpusharedbytes = pool.wall.bytesgpushared;
+	gpuvrambytes = pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc + pool.wall.bytesgpuhotmoe;
+	cpuweightbytes = totalbytes - gpuvrambytes - gpusharedbytes;
+	if(cpuweightbytes < 0)
+		cpuweightbytes = 0;
+
+	p = seprint(p, e, "\n================ PREFILL TIMING & BANDWIDTH BREAKDOWN ================\n");
+	p = seprint(p, e, "Prefill Wall Time             : %10.3f s (%lld tokens, %.2f tok/s, %.2f ms/tok%s)\n",
+		prefillsec, nprefill, prefilltps, mspertok, cachehit ? ", cache hit" : "");
+	p = seprint(p, e, "Effective Memory Bandwidth    : %10.2f GB/s (Weights: %.2f GB, KV/State: %.2f MB)\n",
+		bwoverall, (double)totalbytes / 1e9, statebytes / 1e6);
+	if(hasgpu){
+		p = seprint(p, e, "  CPU Phases (Host RAM)       : %10.2f GB/s (Weights: %.2f GB in %.2f ms)\n",
+			phasebw(cpuweightbytes, cpuwallms), (double)cpuweightbytes / 1e9, cpuwallms);
+		p = seprint(p, e, "  GPU Phases (VRAM)           : %10.2f GB/s (Weights: %.2f GB, KV/State: %.2f MB in %.2f ms; +%.2f GB Shared overlapped)\n",
+			phasebw(gpuvrambytes + gpustatebytes, gpuwallms),
+			(double)gpuvrambytes / 1e9, (double)gpustatebytes / 1e6, gpuwallms,
+			(double)gpusharedbytes / 1e9);
+	}
+	p = seprint(p, e, "-------------------------------------------------------------------------\n");
+	p = seprint(p, e, "Phase (Thread-0 Wall)    Total (ms)   ms/token     %% Wall     BW (GB/s)\n");
+	p = seprint(p, e, "-------------------------------------------------------------------------\n");
+	p = fmtphaserow(p, e, "Embed", embedms, nprefill, prefillms, phasebw(pool.wall.bytes_embed, embedms), 1);
+	if(!hasgpu)
+		p = fmtcpuphases(p, e, model, &cs, nprefill, prefillms, matmulbytes, routerbytes, phasewallms, bwoverall);
+	else
+		p = fmtgpuphases(p, e, nprefill, prefillms, routerbytes, gpuwallms, cpuwallms, phasewallms, gpuvrambytes, gpustatebytes, cpuweightbytes, bwoverall);
+	if(gpu.moecachestats != nil){
+		char mbuf[512];
+		gpu.moecachestats(mbuf, sizeof(mbuf));
+		if(mbuf[0] != '\0')
+			p = seprint(p, e, "%s", mbuf);
+	}
+	if(gpu.profformat != nil && hasgpu){
+		char pbuf[4096];
+		gpu.profformat(pbuf, sizeof(pbuf), nprefill, prefillms);
+		if(pbuf[0] != '\0')
+			p = seprint(p, e, "%s", pbuf);
+	}
+	return (int)(p - buf);
 }
 
 int

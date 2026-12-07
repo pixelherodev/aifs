@@ -153,6 +153,7 @@ runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 
 	pos0 = (vlong)session->pos;
 	starttime = nsec();
+	metricsresetprefill();
 	poolsetgenerating(1);
 
 	/* Only pass sysprompt on the first session turn */
@@ -170,6 +171,15 @@ runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 
 	prefilltime = nsec();
 	nprefill = (vlong)session->pos - pos0;
+	if(nprefill > 0){
+		char *pmbuf = malloc(16384);
+		if(pmbuf != nil){
+			int pn = metricsformatprefill(pmbuf, 16384, model, nprefill, starttime, prefilltime, 0);
+			if(pn > 0)
+				write(2, pmbuf, pn);
+			free(pmbuf);
+		}
+	}
 	metricsreset();
 	metricsresetmtp(session);
 

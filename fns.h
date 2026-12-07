@@ -121,7 +121,9 @@ void cycleadd(uvlong *metric, uvlong t);
 void metricnorm(int tid, Tensor *w, int ntokens, vlong *w0);
 void metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int aux);
 void metricsreset(void);
+void metricsresetprefill(void);
 void metricsresetmtp(AISession *session);
+int metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong starttime, vlong prefilltime, int cachehit);
 int metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit);
 int metricsformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit);
 
