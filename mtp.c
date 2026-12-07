@@ -5,6 +5,7 @@
 
 enum {
 	PREFILL_CHUNK = MOE_CHUNK,
+	PREFILLCOLDCHUNK = 256,
 };
 
 typedef struct SampleCand SampleCand;
@@ -557,13 +558,18 @@ aiprefillchunk(AISession *s, u32int *tokens, int ntokens)
 int
 aiprefill(AISession *s, u32int *tokens, int ntokens)
 {
-	int off, chunk;
+	int off, chunk, maxchunk;
 
 	assert(s != nil && tokens != nil && ntokens > 0);
-	for(off = 0; off < ntokens; off += PREFILL_CHUNK){
+	for(off = 0; off < ntokens; off += chunk){
+		maxchunk = PREFILL_CHUNK;
+#ifdef USE_GPU
+		if(off == 0 && ntokens > PREFILLCOLDCHUNK && gpumoecachecold())
+			maxchunk = PREFILLCOLDCHUNK;
+#endif
 		chunk = ntokens - off;
-		if(chunk > PREFILL_CHUNK)
-			chunk = PREFILL_CHUNK;
+		if(chunk > maxchunk)
+			chunk = maxchunk;
 		if(aiprefillchunk(s, tokens + off, chunk) < 0)
 			return -1;
 	}

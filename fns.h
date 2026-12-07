@@ -99,6 +99,7 @@ void embedandrun(AISession *s, u32int *tokens, int ntokens, int startpos);
 void mtpstep(int tid, int nactive);
 #ifdef USE_GPU
 void gputransformerinit(void);
+int gpumoecachecold(void);
 #endif
 
 /* ChatML Prompt Buffer & Packaging API */

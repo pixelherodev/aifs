@@ -122,6 +122,7 @@ void gpumoecachereg(int layer, int expert,
 	int kind2, int rows2, int cols2, int g2, int ng2, long long bb2, long long tb2, void *d2);
 void gpumoepromesync(int isprefill);
 int gpumoecacheactive(void);
+int gpumoecachecold(void);
 void gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake, int isprefill);
 int gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, int *idx, float *w);
 int gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int *ucnt, unsigned char *uslot, unsigned short *utok, float *w, int *nuio);

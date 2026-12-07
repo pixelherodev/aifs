@@ -3522,7 +3522,7 @@ gpumoepromesync(int isprefill)
 	if(!gpumoecacheactive())
 		return;
 	if(isprefill){
-		budget = 2048;
+		budget = moecache.nslots;
 	} else {
 		decstep++;
 		if(moecache.statpromotes < (unsigned long long)moecache.nslots){
@@ -3628,6 +3628,12 @@ int
 gpumoecacheactive(void)
 {
 	return gpuenabled && moecache.enabled && moecache.nsupported > 0;
+}
+
+int
+gpumoecachecold(void)
+{
+	return gpumoecacheactive() && moecache.statpromotes == 0;
 }
 
 void
