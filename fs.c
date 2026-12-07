@@ -941,6 +941,18 @@ ctlthink(Session *s, Cmdbuf *cb, int *doclose)
 }
 
 static char*
+ctltemp(Session *s, Cmdbuf *cb, int *doclose)
+{
+	float t = (float)atof(cb->f[1]);
+
+	USED(doclose);
+	if(t < 0.0f)
+		return "temp must be >= 0";
+	s->session.config.° = t;
+	return nil;
+}
+
+static char*
 ctlprefix(Session *s, Cmdbuf *cb, int *doclose)
 {
 	u64int h1, h2;
@@ -999,6 +1011,7 @@ static CtlCmd ctlcmds[] = {
 	{ "mtp",       CTL_LOCK|CTL_IDLE, 2, "usage: mtp k",         ctlmtp },
 	{ "sysprompt", CTL_LOCK,          2, "usage: sysprompt text", ctlsysprompt },
 	{ "think",     CTL_LOCK,          2, "usage: think 0|1",     ctlthink },
+	{ "temp",      CTL_LOCK,          2, "usage: temp f",        ctltemp },
 	{ "prefix",    0,                 2, "usage: prefix 32hexchars", ctlprefix },
 	{ "close",     0,                 1, nil,                    ctlclose },
 	{ "destroy",   0,                 1, nil,                    ctlclose },

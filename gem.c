@@ -1913,7 +1913,7 @@ poolrecord(char *sid, char *modeltext, int *posout, int *cachedout)
 }
 
 static P9Conn*
-poolacquire(char *sys, int think, Turn *turns, int nturns, int ephemeral, char *sidout, int sidcap)
+poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int nturns, int ephemeral, char *sidout, int sidcap)
 {
 	P9Conn *p9;
 	SessEntry *reuse = nil, *slot;
@@ -1945,6 +1945,11 @@ poolacquire(char *sys, int think, Turn *turns, int nturns, int ephemeral, char *
 	}
 
 	if(reuse != nil){
+		if(hastemp){
+			snprint(path, sizeof(path), "%s/ctl", reuse->sid);
+			snprint(ctl, sizeof(ctl), "temp %.4f", temp);
+			p9writeall(p9, path, ctl, strlen(ctl));
+		}
 		snprint(path, sizeof(path), "%s/prompt", reuse->sid);
 		if(p9writeall(p9, path, turns[nturns - 1].text, strlen(turns[nturns - 1].text)) == 0){
 			reuse->inflight = 1;
@@ -1990,6 +1995,14 @@ poolacquire(char *sys, int think, Turn *turns, int nturns, int ephemeral, char *
 		c9close(p9);
 		qunlock(&pool.lk);
 		return nil;
+	}
+	if(hastemp){
+		snprint(ctl, sizeof(ctl), "temp %.4f", temp);
+		if(p9writeall(p9, path, ctl, strlen(ctl)) < 0){
+			c9close(p9);
+			qunlock(&pool.lk);
+			return nil;
+		}
 	}
 	if(sys[0] != '\0'){
 		snprint(path, sizeof(path), "%s/sysprompt", sidout);
@@ -2324,7 +2337,8 @@ handlegenerate(int fd, HttpReq *req)
 	SchemaSet ss;
 	Turn *turns = nil;
 	int nturns = 0, tcap = 0, isstream, isfl, iseph, thinkon, incthoughts;
-	int pos = 0, cachedtok = 0;
+	int pos = 0, cachedtok = 0, hastemp = 0;
+	double temp = 0.0;
 	char *tlevel, *effort, *rawsys, *systxt, *sysvol;
 	char sid[32], ts[32], rpath[64];
 	P9Conn *p9;
@@ -2341,6 +2355,13 @@ handlegenerate(int fd, HttpReq *req)
 
 	isstream = strstr(req->path, ":streamGenerateContent") != nil;
 	gencfg = jsonget(j, "generationConfig");
+	{
+		JSON *jt = jsonget(gencfg, "temperature");
+		if(jt != nil && jt->t == JSONNumber && jt->n >= 0.0){
+			hastemp = 1;
+			temp = jt->n;
+		}
+	}
 	tcfg = jsonget(gencfg, "thinkingConfig");
 	tlevel = jstr(tcfg, "thinkingLevel", "");
 	incthoughts = jsonbool(tcfg, "includeThoughts", 1);
@@ -2389,7 +2410,7 @@ handlegenerate(int fd, HttpReq *req)
 		fprint(2, "[%s] [bridge-debug] path=%s think=%d sys_len=%ld turns=%d\n",
 			logts(ts, sizeof(ts)), req->path, thinkon, strlen(systxt), nturns);
 
-	p9 = poolacquire(systxt, thinkon, turns, nturns, iseph, sid, sizeof(sid));
+	p9 = poolacquire(systxt, thinkon, hastemp, temp, turns, nturns, iseph, sid, sizeof(sid));
 	if(p9 == nil){
 		char errbuf[256];
 		rerrstr(errbuf, sizeof(errbuf));
