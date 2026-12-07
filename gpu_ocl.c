@@ -255,6 +255,8 @@ enum {
 	GPROFGDNINPROJ,
 	GPROFGDNCONV,
 	GPROFGDNREC,
+	GPROFGDNSTATE,
+	GPROFGDNGNORM,
 	GPROFGDNOUTPROJ,
 	GPROFATTNNORM,
 	GPROFATTNQKV,
@@ -281,7 +283,9 @@ static const char *gprofnames[GPROFNBUCKETS] = {
 	"GDN Norm/HC",
 	"GDN InProj",
 	"GDN Conv1d",
-	"GDN Recurrence",
+	"GDN ChunkPrep",
+	"GDN ChunkState",
+	"GDN GateNorm",
 	"GDN OutProj",
 	"Attn Norm/HC",
 	"Attn QKV",
@@ -2661,6 +2665,7 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 				};
 				cllaunch(k_gdn_chunk_prep, "gdn_chunk_prep", 2, pgsz, plsz, pa, 16, NULL);
 			}
+			gpuprof.bucket = GPROFGDNSTATE;
 			{
 				ClArg sa[] = {
 					AMEM(gs->gdn_state), AMEM(devgy.mem),
@@ -2682,6 +2687,7 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 			cllaunch(k_gdn_rec_panel, "gdn_rec_panel", 2, gsz, lsz, a, 17, NULL);
 		}
 
+		gpuprof.bucket = GPROFGDNGNORM;
 		{
 			size_t ngsz[2] = { (size_t)m->nvheads * 32, (size_t)ntok };
 			size_t nlsz[2] = { 32, 1 };
