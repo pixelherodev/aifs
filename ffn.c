@@ -117,7 +117,7 @@ static void
 moetopk(float *logits, int nexp, int nused, int normtopk, int *idx, float *wt)
 {
 	float maxv, sum;
-	int e, k, j, best;
+	int e, k, j;
 
 	maxv = logits[pickmax(logits, nexp, -1e30f)];
 	sum = 0.0f;
@@ -131,25 +131,21 @@ moetopk(float *logits, int nexp, int nused, int normtopk, int *idx, float *wt)
 			logits[e] *= invsum;
 	}
 	for(k = 0; k < nused; k++){
-		float bestv = -1.0f;
-		best = 0;
-		for(e = 0; e < nexp; e++){
-			int used = 0;
-			if(logits[e] <= bestv)
-				continue;
-			for(j = 0; j < k; j++){
-				if(idx[j] == e){
-					used = 1;
-					break;
-				}
-			}
-			if(!used){
-				bestv = logits[e];
-				best = e;
-			}
+		idx[k] = 0;
+		wt[k] = -1.0f;
+	}
+	for(e = 0; e < nexp; e++){
+		float v = logits[e];
+		if(v <= wt[nused - 1])
+			continue;
+		j = nused - 1;
+		while(j > 0 && v > wt[j - 1]){
+			wt[j] = wt[j - 1];
+			idx[j] = idx[j - 1];
+			j--;
 		}
-		idx[k] = best;
-		wt[k] = logits[best];
+		wt[j] = v;
+		idx[j] = e;
 	}
 	if(normtopk){
 		sum = 0.0f;
@@ -177,26 +173,43 @@ moeroutertopk(int tid, int nactive)
 			st->moe_idx + t * nused, st->moe_w + t * nused);
 }
 
-static void
-moeroutergroup(void)
+void
+moegroupexperts(AISession *s)
 {
-	AI *ai = pool.session->ai;
-	AIRunState *st = &pool.session->state;
+	AI *ai = s->ai;
+	AIRunState *st = &s->state;
+	int exp2u[512];
 	int t, k, u, j, nu = 0, expert;
 	int cnt = st->moe_batch_cnt > 0 ? st->moe_batch_cnt : 1;
+	int nexp = (int)ai->nexperts;
 	int nused = (int)ai->nexperts_used;
+	int usemap = (nexp <= (int)nelem(exp2u));
 
+	if(usemap){
+		for(j = 0; j < nexp; j++)
+			exp2u[j] = -1;
+	}
 	for(t = 0; t < cnt; t++){
 		for(k = 0; k < nused; k++){
 			expert = st->moe_idx[t * nused + k];
-			for(u = 0; u < nu; u++){
-				if(st->moe_uexp[u] == expert)
-					break;
-			}
-			if(u == nu){
-				st->moe_uexp[nu] = expert;
-				st->moe_ucnt[nu] = 0;
-				nu++;
+			if(usemap){
+				u = exp2u[expert];
+				if(u < 0){
+					u = nu++;
+					exp2u[expert] = u;
+					st->moe_uexp[u] = expert;
+					st->moe_ucnt[u] = 0;
+				}
+			} else {
+				for(u = 0; u < nu; u++){
+					if(st->moe_uexp[u] == expert)
+						break;
+				}
+				if(u == nu){
+					st->moe_uexp[nu] = expert;
+					st->moe_ucnt[nu] = 0;
+					nu++;
+				}
 			}
 			j = st->moe_ucnt[u]++;
 			st->moe_utok[u * MOE_CHUNK + j] = (u16int)t;
@@ -204,6 +217,12 @@ moeroutergroup(void)
 		}
 	}
 	st->moe_nu = nu;
+}
+
+static void
+moeroutergroup(void)
+{
+	moegroupexperts(pool.session);
 }
 
 static void

@@ -438,25 +438,8 @@ moerouterhook(void *arg, int phase)
 		if(gpumoecacheactive()){
 			if(gpumoemargin(h->layer, h->cnt, (int)h->s->ai->nexperts, (int)h->s->ai->nexperts_used,
 				h->s->config.moetau, (float*)st->moe_logits.data, st->moe_idx, st->moe_w)){
-				int t, k, u, j, nu = 0, nused = (int)h->s->ai->nexperts_used;
-				for(t = 0; t < h->cnt; t++){
-					for(k = 0; k < nused; k++){
-						int expert = st->moe_idx[t * nused + k];
-						for(u = 0; u < nu; u++){
-							if(st->moe_uexp[u] == expert)
-								break;
-						}
-						if(u == nu){
-							st->moe_uexp[nu] = expert;
-							st->moe_ucnt[nu] = 0;
-							nu++;
-						}
-						j = st->moe_ucnt[u]++;
-						st->moe_utok[u * MOE_CHUNK + j] = (u16int)t;
-						st->moe_uslot[u * MOE_CHUNK + j] = (uchar)k;
-					}
-				}
-				st->moe_nu = nu;
+				st->moe_batch_cnt = h->cnt;
+				moegroupexperts(h->s);
 			}
 			h->hashot = gpumoepartition(h->layer, h->cnt, (int)h->s->ai->nexperts_used,
 				MOE_CHUNK, st->moe_uexp, st->moe_ucnt, st->moe_uslot, st->moe_utok,

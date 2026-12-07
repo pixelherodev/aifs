@@ -73,6 +73,7 @@ void matmuldispatch(Tensor *w, Tensor *out, int r0, vlong outstride, Tensor *in,
 void moeroutedstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
 	int tid, int nactive, int *localsense, void (*afterrouter)(void*, int), void *hookctx);
 void moeroutercpudecode(AISession *s, int cnt);
+void moegroupexperts(AISession *s);
 void moecoldstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
 	int tid, int nactive, int *localsense);
 void ffnstep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense);

@@ -3582,13 +3582,28 @@ gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake, int isprefill)
 int
 gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, int *idx, float *w)
 {
-	int changed = 0, t, k, e;
-	unsigned char sel[512];
+	int changed = 0, t, k, e, r, nres = 0, base;
+	unsigned char sel[512], isres[512];
+	int resexp[512];
 
 	if(tau <= 0.0f || !gpumoecacheactive() || ntok <= 0 || nexp <= 0 || nexp > 512 || layer < 0 || layer >= moecache.nlayers)
 		return 0;
 
 	pthread_mutex_lock(&moecache.lock);
+	base = layer * moecache.nexperts;
+	for(e = 0; e < nexp; e++){
+		int esi = moecache.expslot[base + e];
+		if(esi >= 0 && moecache.slots[esi].state == MOESLOTREADY){
+			isres[e] = 1;
+			resexp[nres++] = e;
+		} else {
+			isres[e] = 0;
+		}
+	}
+	if(nres == 0){
+		pthread_mutex_unlock(&moecache.lock);
+		return 0;
+	}
 	for(t = 0; t < ntok; t++){
 		float *tp = probs + t * nexp;
 		int *tidx = idx + t * nused;
@@ -3598,9 +3613,7 @@ gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, 
 
 		for(k = 0; k < nused; k++){
 			int ce = tidx[k];
-			int cidx = (ce >= 0 && ce < moecache.nexperts) ? (layer * moecache.nexperts + ce) : -1;
-			int csi = (cidx >= 0) ? moecache.expslot[cidx] : -1;
-			if(csi < 0 || moecache.slots[csi].state != MOESLOTREADY){
+			if(ce < 0 || ce >= nexp || !isres[ce]){
 				hasmiss = 1;
 				break;
 			}
@@ -3615,20 +3628,14 @@ gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, 
 		}
 		for(k = 0; k < nused; k++){
 			int ce = tidx[k];
-			int cidx = (ce >= 0 && ce < moecache.nexperts) ? (layer * moecache.nexperts + ce) : -1;
-			int csi = (cidx >= 0) ? moecache.expslot[cidx] : -1;
 			int bestres = -1;
 			float bestp = -1.0f;
 
-			if(csi >= 0 && moecache.slots[csi].state == MOESLOTREADY)
+			if(ce >= 0 && ce < nexp && isres[ce])
 				continue;
-			for(e = 0; e < nexp; e++){
-				int eidx, esi;
-				if(sel[e] || tp[e] <= bestp)
-					continue;
-				eidx = layer * moecache.nexperts + e;
-				esi = moecache.expslot[eidx];
-				if(esi >= 0 && moecache.slots[esi].state == MOESLOTREADY){
+			for(r = 0; r < nres; r++){
+				e = resexp[r];
+				if(!sel[e] && tp[e] > bestp){
 					bestp = tp[e];
 					bestres = e;
 				}
