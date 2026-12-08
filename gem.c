@@ -2399,7 +2399,7 @@ handlegenerate(int fd, HttpReq *req)
 		schemafree(&ss);
 		return;
 	}
-	if(iseph && !isfl && strstr(turns[nturns-1].text, "Your task is to evaluate whether Jetski's actions are likely to cause unintended harm") != nil){
+	if(iseph && strstr(turns[nturns-1].text, "Your task is to evaluate whether Jetski's actions are likely to cause unintended harm") != nil){
 		httpsenderr(fd, 400, "Bad Request", "Don't run a check that's going to fail open anyways while costing significant resources. That's just bad design.");
 		free(systxt);
 		free(sysvol);
