@@ -1457,7 +1457,7 @@ static void
 evict_lru_locked(long long need, int exclude_sid)
 {
 	moecacheshrink(need);
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 90) / 100){
+	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 70) / 100){
 		int best = -1;
 		unsigned long long bestuse = ~0ULL;
 		int i;
@@ -3236,7 +3236,7 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 			cl_mem m;
 			size_t slabsz = MOESLABSZ;
 			if(gpuvramtotal > 0){
-				long long cap = (gpuvramtotal * 90) / 100 - gpuvrambytes - MOEKVHEADROOM;
+				long long cap = (gpuvramtotal * 70) / 100 - gpuvrambytes - MOEKVHEADROOM;
 				if(cap < (long long)aligned || cap < 64LL * 1024 * 1024)
 					return -1;
 				if((size_t)cap < slabsz)
@@ -3267,7 +3267,7 @@ moecacheshrink(long long need)
 
 	if(!moecache.enabled || moecache.nslots <= 0)
 		return;
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 90) / 100){
+	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 70) / 100){
 		int dropk = -1, busy = 0, i;
 		cl_mem mem;
 
