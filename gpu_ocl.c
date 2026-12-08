@@ -3006,7 +3006,7 @@ static size_t moeslabcap[MOEMAXSLABS];
 
 static struct {
 	int enabled, nlayers, nexperts, dmodel, moedff;
-	int nsupported, nslots, running, stop, wake, bulkfill, statreg, vramfull;
+	int nsupported, nslots, bulkfill, statreg, vramfull;
 	unsigned int tokcount;
 	unsigned long long stathits, statmisses, statpromotes, statshrinks, statpromns;
 	unsigned long long turnhits, turnmisses, turnpromotes, turnpromns;
@@ -3019,11 +3019,8 @@ static struct {
 	int *expslot;
 	MoeCacheSlot *slots;
 	pthread_mutex_t lock;
-	pthread_cond_t cond;
-	pthread_t tid;
 } moecache = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
-	.cond = PTHREAD_COND_INITIALIZER,
 };
 
 void
