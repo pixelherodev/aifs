@@ -143,7 +143,7 @@ int mainstacksize = 1024 * 1024;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-T tau] [-E plefile|none] [-s sysprompt] -m model\n");
+	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-T taufrac] [-E plefile|none] [-s sysprompt] -m model\n");
 	threadexitsall("usage");
 }
 

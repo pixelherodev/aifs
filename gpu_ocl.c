@@ -3966,7 +3966,7 @@ gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, 
 					bestres = e;
 				}
 			}
-			if(bestres >= 0 && (tp[ce] - bestp) <= tau){
+			if(bestres >= 0 && bestp >= tp[ce] * (1.0f - tau)){
 				sel[ce] = 0;
 				sel[bestres] = 1;
 				tidx[k] = bestres;
