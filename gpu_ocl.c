@@ -3899,12 +3899,21 @@ gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake, int isprefill)
 int
 gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, int *idx, float *w)
 {
-	int changed = 0, t, k, e, r, nres = 0, base;
+	int changed = 0, t, k, e, r, nres = 0, base, i, n;
 	unsigned char sel[512], isres[512];
 	int resexp[512];
 
 	if(tau <= 0.0f || !gpumoecacheactive() || ntok <= 0 || nexp <= 0 || nexp > 512 || layer < 0 || layer >= moecache.nlayers)
 		return 0;
+
+	/* idx comes from moetopk(); out-of-range is corruption, not a miss, so disable rather than substitute */
+	n = ntok * nused;
+	for(i = 0; i < n; i++){
+		int ce = idx[i];
+		assert(ce >= 0 && ce < nexp);
+		if(ce < 0 || ce >= nexp)
+			return 0;
+	}
 
 	pthread_mutex_lock(&moecache.lock);
 	base = layer * moecache.nexperts;
