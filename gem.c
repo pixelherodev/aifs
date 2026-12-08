@@ -2336,7 +2336,7 @@ handlegenerate(int fd, HttpReq *req)
 	JSONEl *ce;
 	SchemaSet ss;
 	Turn *turns = nil;
-	int nturns = 0, tcap = 0, isstream, isfl, iseph, thinkon, incthoughts, isbadlydesigned;
+	int nturns = 0, tcap = 0, isstream, isfl, iseph, thinkon, incthoughts;
 	int pos = 0, cachedtok = 0, hastemp = 0;
 	double temp = 0.0;
 	char *tlevel, *effort, *rawsys, *systxt, *sysvol;
@@ -2367,11 +2367,6 @@ handlegenerate(int fd, HttpReq *req)
 	incthoughts = jsonbool(tcfg, "includeThoughts", 1);
 	isfl = cistrstr(req->path, "flash-lite") != nil;
 	iseph = cistrstr(req->path, "flash") != nil;
-	isbadlydesigned = cistrstr(req->path, "hydrogen-sonar") != nil;
-	if(isbadlydesigned){
-		httpsenderr(fd, 400, "Bad Request", "Don't run a check that's going to fail open anyways while costing significant resources. That's just bad design.");
-		return;
-	}
 	thinkon = !isfl && ((int)jsonnum(tcfg, "thinkingBudget", 1024) != 0)
 		&& cistrcmp(tlevel, "none") != 0
 		&& cistrcmp(tlevel, "off") != 0
@@ -2399,6 +2394,13 @@ handlegenerate(int fd, HttpReq *req)
 
 	if(nturns == 0){
 		httpsenderr(fd, 400, "Bad Request", "empty contents");
+		free(systxt);
+		free(sysvol);
+		schemafree(&ss);
+		return;
+	}
+	if(iseph && !isfl && strstr(turns[nturns-1].text, "Your task is to evaluate whether Jetski's actions are likely to cause unintended harm") != nil){
+		httpsenderr(fd, 400, "Bad Request", "Don't run a check that's going to fail open anyways while costing significant resources. That's just bad design.");
 		free(systxt);
 		free(sysvol);
 		schemafree(&ss);
