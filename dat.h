@@ -108,6 +108,7 @@ struct AI {
 
 	u32int arch;
 	u32int dmodel, dff, nlayers, nheads, nkvheads, dhead, nvocab, maxseq;
+	vlong krowb, vrowb;	/* mode-aware KV row bytes (bf16: 2*dhead); set after aiload */
 	u32int bos, eos, imstart, imend, thinkstart, thinkend;
 	float rmsnormε, ropeθ, reppen, topp, °;
 	u32int topk;
@@ -217,6 +218,7 @@ struct AISessionConfig {
 	float °, topp, reppen, moetau;
 	int topk, nthreads, maxsteps;
 	int nothink;
+	int kvprec;
 	char *model, *sysprompt;
 };
 

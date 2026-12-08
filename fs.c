@@ -5,6 +5,7 @@
 #include <9p.h>
 #include "dat.h"
 #include "fns.h"
+#include "gpu.h"
 
 enum {
 	Qrootctl = 1,
@@ -143,7 +144,7 @@ int mainstacksize = 1024 * 1024;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-T taufrac] [-E plefile|none] [-s sysprompt] -m model\n");
+	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-Q quant|bf16] [-T taufrac] [-E plefile|none] [-s sysprompt] -m model\n");
 	threadexitsall("usage");
 }
 
@@ -215,6 +216,17 @@ argparse(int argc, char **argv)
 		break;
 	case 's':
 		config.sysprompt = strdup(EARGF(usage()));
+		break;
+	case 'Q':
+		{
+			char *a = EARGF(usage());
+			if(strcmp(a, "quant") == 0)
+				config.kvprec = KVQUANT;
+			else if(strcmp(a, "bf16") == 0)
+				config.kvprec = KVBF16;
+			else
+				usage();
+		}
 		break;
 	default:
 		usage();
@@ -1465,6 +1477,8 @@ threadmain(int argc, char **argv)
 
 	if(aiload(&srvstate.model, config.model) < 0)
 		sysfatal("failed to load model %s: %r", config.model);
+	srvstate.model.krowb = (config.kvprec == KVBF16) ? 2 * (vlong)srvstate.model.dhead : KVKROWBYTES(srvstate.model.dhead);
+	srvstate.model.vrowb = (config.kvprec == KVBF16) ? 2 * (vlong)srvstate.model.dhead : KVVROWBYTES(srvstate.model.dhead);
 	if(aipleopen(&srvstate.model, plepath, config.model) < 0)
 		sysfatal("failed to open PLE table: %r");
 	if(maxctx > 0 && maxctx < srvstate.model.maxseq)

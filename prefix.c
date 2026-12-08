@@ -133,7 +133,7 @@ prefixcachepath(u64int h1, u64int h2, int makedir)
 static void
 prefixkvdims(AI *ai, u32int pos, u32int mtppos, vlong *kvbytes, vlong *mtpkvbytes)
 {
-	vlong pairrow = KVKROWBYTES(ai->dhead) + KVVROWBYTES(ai->dhead);
+	vlong pairrow = ai->krowb + ai->vrowb;
 	vlong idxrow = (ai->arch == AQWEN4 && ai->idxnheads > 0 && ai->idxcompress > 0) ? (vlong)ai->idxheaddim * sizeof(u16int) : 0;
 	vlong nblk = (idxrow > 0) ? (vlong)(pos / ai->idxcompress) : 0;
 	vlong mnblk = (idxrow > 0) ? (vlong)(mtppos / ai->idxcompress) : 0;
@@ -190,10 +190,9 @@ prefixcachealloc(PrefixCache *pc, vlong kvbytes, vlong mtpkvbytes, AISessionSnap
 }
 
 static void
-prefixkvplane(uchar **pp, uchar *kbase, uchar *vbase, int nlayers, int nkvheads, int npos, int maxseq, int dhead, int tocache)
+prefixkvplane(uchar **pp, uchar *kbase, uchar *vbase, int nlayers, int nkvheads, int npos, int maxseq, vlong krow, vlong vrow, int tocache)
 {
 	uchar *p = *pp;
-	vlong krow = KVKROWBYTES(dhead), vrow = KVVROWBYTES(dhead);
 	vlong kstride = (vlong)maxseq * krow, vstride = (vlong)maxseq * vrow;
 	vlong kslice = (vlong)npos * krow, vslice = (vlong)npos * vrow;
 	int l, h;
@@ -252,7 +251,7 @@ prefixkvcopy(AISession *s, PrefixCache *pc, int tocache)
 
 	p = pc->kv;
 	prefixkvplane(&p, (uchar*)s->kcache.data, (uchar*)s->vcache.data,
-		pstore.nfull, (int)ai->nkvheads, pc->snap.pos, (int)ai->maxseq, (int)ai->dhead, tocache);
+		pstore.nfull, (int)ai->nkvheads, pc->snap.pos, (int)ai->maxseq, ai->krowb, ai->vrowb, tocache);
 	if(ai->arch == AQWEN4 && ai->idxnheads > 0)
 		prefixidxplane(&p, s->idxkblk, pstore.nfull, (int)pc->snap.pos, (int)ai->maxseq,
 			(int)ai->idxcompress, (int)ai->idxheaddim, tocache);
@@ -260,7 +259,7 @@ prefixkvcopy(AISession *s, PrefixCache *pc, int tocache)
 	if(ai->mtp_nlayers > 0 && pc->snap.mtp_pos > 0 && pc->mtpkv != nil){
 		p = pc->mtpkv;
 		prefixkvplane(&p, (uchar*)s->mtp_kcache.data, (uchar*)s->mtp_vcache.data,
-			(int)ai->mtp_nlayers, (int)ai->nkvheads, pc->snap.mtp_pos, (int)ai->maxseq, (int)ai->dhead, tocache);
+			(int)ai->mtp_nlayers, (int)ai->nkvheads, pc->snap.mtp_pos, (int)ai->maxseq, ai->krowb, ai->vrowb, tocache);
 		if(ai->arch == AQWEN4 && ai->idxnheads > 0)
 			prefixidxplane(&p, s->mtpidxkblk, (int)ai->mtp_nlayers, pc->snap.mtp_pos, (int)ai->maxseq,
 				(int)ai->idxcompress, (int)ai->idxheaddim, tocache);
@@ -276,9 +275,8 @@ ioif(int fd, void *buf, vlong n, int dowrite)
 }
 
 static int
-prefixkvio(int fd, uchar *kbase, uchar *vbase, int nlayers, int nkvheads, int npos, int maxseq, int dhead, int dowrite)
+prefixkvio(int fd, uchar *kbase, uchar *vbase, int nlayers, int nkvheads, int npos, int maxseq, vlong krow, vlong vrow, int dowrite)
 {
-	vlong krow = KVKROWBYTES(dhead), vrow = KVVROWBYTES(dhead);
 	vlong kstride = (vlong)maxseq * krow, vstride = (vlong)maxseq * vrow;
 	vlong kslice = (vlong)npos * krow, vslice = (vlong)npos * vrow;
 	int l, h;
@@ -324,7 +322,7 @@ prefixkviopair(int fd, AISession *s, int npos, int mtppos, int dowrite)
 	AI *ai = s->ai;
 
 	if(prefixkvio(fd, (uchar*)s->kcache.data, (uchar*)s->vcache.data,
-		pstore.nfull, (int)ai->nkvheads, npos, (int)ai->maxseq, (int)ai->dhead, dowrite) < 0)
+		pstore.nfull, (int)ai->nkvheads, npos, (int)ai->maxseq, ai->krowb, ai->vrowb, dowrite) < 0)
 		return -1;
 	if(ai->arch == AQWEN4 && ai->idxnheads > 0
 	&& prefixidxio(fd, s->idxkblk, pstore.nfull, npos, (int)ai->maxseq,
@@ -332,7 +330,7 @@ prefixkviopair(int fd, AISession *s, int npos, int mtppos, int dowrite)
 		return -1;
 	if(ai->mtp_nlayers > 0 && mtppos > 0){
 		if(prefixkvio(fd, (uchar*)s->mtp_kcache.data, (uchar*)s->mtp_vcache.data,
-			(int)ai->mtp_nlayers, (int)ai->nkvheads, mtppos, (int)ai->maxseq, (int)ai->dhead, dowrite) < 0)
+			(int)ai->mtp_nlayers, (int)ai->nkvheads, mtppos, (int)ai->maxseq, ai->krowb, ai->vrowb, dowrite) < 0)
 			return -1;
 		if(ai->arch == AQWEN4 && ai->idxnheads > 0
 		&& prefixidxio(fd, s->mtpidxkblk, (int)ai->mtp_nlayers, mtppos, (int)ai->maxseq,

@@ -79,10 +79,10 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 
 	s->kcache.kind = I8;
 	s->kcache.rows = (nfull > 0 ? nfull : 1);
-	s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * KVKROWBYTES(ai->dhead));
+	s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->krowb);
 	s->vcache.kind = I8;
 	s->vcache.rows = (nfull > 0 ? nfull : 1);
-	s->vcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * KVVROWBYTES(ai->dhead));
+	s->vcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->vrowb);
 
 	if(nlinear > 0){
 		vlong dk = ai->linear_d_v;
@@ -95,8 +95,8 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 	}
 
 	if(s->gpusessid == 0){
-		ksize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * KVKROWBYTES(ai->dhead);
-		vsize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * KVVROWBYTES(ai->dhead);
+		ksize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * ai->krowb;
+		vsize = (vlong)(nfull > 0 ? nfull : 1) * ai->nkvheads * ai->maxseq * ai->vrowb;
 		kptr = bufalloc(ksize, usesbrk, &s->kcache_raw);
 		vptr = bufalloc(vsize, usesbrk, &s->vcache_raw);
 		if(kptr == nil || vptr == nil){
@@ -251,8 +251,8 @@ mtpalloc(AISession *s, int usesbrk)
 	s->mtpbypass = 0;
 	s->mtp_ema_acc = 0.7f;
 	if(s->gpusessid == 0){
-		mksize = (vlong)ai->mtp_nlayers * ai->nkvheads * ai->maxseq * KVKROWBYTES(ai->dhead);
-		mvsize = (vlong)ai->mtp_nlayers * ai->nkvheads * ai->maxseq * KVVROWBYTES(ai->dhead);
+		mksize = (vlong)ai->mtp_nlayers * ai->nkvheads * ai->maxseq * ai->krowb;
+		mvsize = (vlong)ai->mtp_nlayers * ai->nkvheads * ai->maxseq * ai->vrowb;
 		mkptr = bufalloc(mksize, usesbrk, &s->mtp_kcache_raw);
 		mvptr = bufalloc(mvsize, usesbrk, &s->mtp_vcache_raw);
 		if(mkptr == nil || mvptr == nil){
@@ -261,11 +261,11 @@ mtpalloc(AISession *s, int usesbrk)
 		}
 		s->mtp_kcache.kind = I8;
 		s->mtp_kcache.rows = ai->mtp_nlayers;
-		s->mtp_kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * KVKROWBYTES(ai->dhead));
+		s->mtp_kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->krowb);
 		s->mtp_kcache.data = mkptr;
 		s->mtp_vcache.kind = I8;
 		s->mtp_vcache.rows = ai->mtp_nlayers;
-		s->mtp_vcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * KVVROWBYTES(ai->dhead));
+		s->mtp_vcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->vrowb);
 		s->mtp_vcache.data = mvptr;
 	}
 

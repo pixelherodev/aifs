@@ -329,7 +329,7 @@ gpusessinit(AISession *s, int nfull, int nlinear)
 
 	if(!gpuactive() || ai->gpuropecos <= 0)
 		return;
-	s->gpusessid = gpusessioninit(nfull, s->maxseq > 0 ? s->maxseq : (int)ai->maxseq, nlinear, ai->mtp_nlayers > 0, pleconvsize(ai));
+	s->gpusessid = gpusessioninit(nfull, s->maxseq > 0 ? s->maxseq : (int)ai->maxseq, nlinear, ai->mtp_nlayers > 0, pleconvsize(ai), s->config.kvprec);
 }
 
 static void

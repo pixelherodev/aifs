@@ -2600,6 +2600,14 @@ static const char *ocl_source_p2 =
 "        q_out[(ulong)tok * dim + (ulong)h * (ulong)dhead + (ulong)d] = rval;\n"
 "    } else {\n"
 "        ulong kslot = ((ulong)fidx * (ulong)nkvheads + (ulong)h) * (ulong)maxseq + (ulong)pos;\n"
+"        if (flags & 32) {\n"
+"            ((__global ushort *)(kcache + kslot * (ulong)(2 * dhead)))[d] = f32_to_bf16(rval);\n"
+"            float bvv = v_in[(ulong)tok * dim + (ulong)h * (ulong)dhead + (ulong)d];\n"
+"            if (flags & 16) bvv += bv[(ulong)h * (ulong)dhead + (ulong)d];\n"
+"            float btv = rht_slm(buf, bvv * rhtsign(d), d, dhead) * invsq;\n"
+"            ((__global ushort *)(vcache + kslot * (ulong)(2 * dhead)))[d] = f32_to_bf16(btv);\n"
+"            return;\n"
+"        }\n"
 "        ulong koff = kslot * (ulong)(dhead + 4);\n"
 "        float ak = fabs(rval);\n"
 "        float sm = sub_group_reduce_max(ak);\n"
@@ -2741,7 +2749,8 @@ static const char *ocl_source_p2 =
 "    int attngate,\n"
 "    int startpos,\n"
 "    int nsplits,\n"
-"    int qperkv)\n"
+"    int qperkv,\n"
+"    int kvbf16)\n"
 "{\n"
 "    int lid  = get_local_id(0);\n"
 "    int sg   = get_local_id(1);\n"
@@ -2772,6 +2781,14 @@ static const char *ocl_source_p2 =
 "    ulong kvslotbase = ((ulong)fidx * (ulong)nkvheads + (ulong)kvh) * (ulong)maxseq;\n"
 "    ulong krowb = (ulong)(dhead + 4);\n"
 "    ulong vrowb = (ulong)((dhead >> 1) + 4);\n"
+"    if (kvbf16) {\n"
+
+"        krowb = (ulong)(2 * dhead);\n"
+
+"        vrowb = (ulong)(2 * dhead);\n"
+
+"    }\n"
+
 "    int nku = dhead >> 2, nvu = dhead >> 3;\n"
 "    int l15 = lid & 15, vsh = (lid >= 16) ? 4 : 0;\n"
 "    int vwi = l15 >> 2, vwsh = ((l15 & 3) << 3) + vsh;\n"
@@ -2791,6 +2808,86 @@ static const char *ocl_source_p2 =
 "    float m = -1e30f;\n"
 "    float l = 0.0f;\n"
 "\n"
+"    if (kvbf16) {\n"
+
+"    for (int pb = p0; pb < p1; pb++) {\n"
+
+"    ulong pslot = kvslotbase + (ulong)pb;\n"
+
+"    __global const ushort *kp = (__global const ushort *)(kcache + pslot * (ulong)(2 * dhead));\n"
+
+"    __global const ushort *vp = (__global const ushort *)(vcache + pslot * (ulong)(2 * dhead));\n"
+
+"    float dotp = 0.0f;\n"
+
+"    if (lid < nku) {\n"
+
+"    int base = lid * 4;\n"
+
+"    dotp = fma(q0, bf16_to_f32(kp[base]), dotp);\n"
+
+"    dotp = fma(q1, bf16_to_f32(kp[base + 1]), dotp);\n"
+
+"    dotp = fma(q2, bf16_to_f32(kp[base + 2]), dotp);\n"
+
+"    dotp = fma(q3, bf16_to_f32(kp[base + 3]), dotp);\n"
+
+"    }\n"
+
+"    if (nku > 32) {\n"
+
+"    int base = (lid + 32) * 4;\n"
+
+"    dotp = fma(q4, bf16_to_f32(kp[base]), dotp);\n"
+
+"    dotp = fma(q5, bf16_to_f32(kp[base + 1]), dotp);\n"
+
+"    dotp = fma(q6, bf16_to_f32(kp[base + 2]), dotp);\n"
+
+"    dotp = fma(q7, bf16_to_f32(kp[base + 3]), dotp);\n"
+
+"    }\n"
+
+"    float sc = sub_group_reduce_add(dotp) * scale;\n"
+
+"    float mnew = fmax(m, sc);\n"
+
+"    float alpha = native_exp(m - mnew);\n"
+
+"    float w = native_exp(sc - mnew);\n"
+
+"    l = l * alpha + w;\n"
+
+"    m = mnew;\n"
+
+"    a0 = fma(w, bf16_to_f32(vp[lid]), a0 * alpha);\n"
+
+"    a1 = fma(w, bf16_to_f32(vp[lid + 32]), a1 * alpha);\n"
+
+"    if (dhead > 64) {\n"
+
+"    a2 = fma(w, bf16_to_f32(vp[lid + 64]), a2 * alpha);\n"
+
+"    a3 = fma(w, bf16_to_f32(vp[lid + 96]), a3 * alpha);\n"
+
+"    }\n"
+
+"    if (dhead > 128) {\n"
+
+"    a4 = fma(w, bf16_to_f32(vp[lid + 128]), a4 * alpha);\n"
+
+"    a5 = fma(w, bf16_to_f32(vp[lid + 160]), a5 * alpha);\n"
+
+"    a6 = fma(w, bf16_to_f32(vp[lid + 192]), a6 * alpha);\n"
+
+"    a7 = fma(w, bf16_to_f32(vp[lid + 224]), a7 * alpha);\n"
+
+"    }\n"
+
+"    }\n"
+
+"    } else {\n"
+
 "    for (int pb = p0; pb < p1; pb += 8) {\n"
 "        int tlen = min(8, p1 - pb);\n"
 "        for (int t = sg; t < tlen; t += nwgq) {\n"
@@ -2842,6 +2939,8 @@ static const char *ocl_source_p2 =
 "        }\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "    }\n"
+"    }\n"
+
 "\n"
 "    if (!active) return;\n"
 "    if (nsplits > 1) {\n"
@@ -2870,7 +2969,8 @@ static const char *ocl_source_p2 =
 "    int nsplits,\n"
 "    int qperkv,\n"
 "    int ntok,\n"
-"    int tokoff)\n"
+"    int tokoff,\n"
+"    int kvbf16)\n"
 "{\n"
 "    int lid  = get_local_id(0);\n"
 "    int sg   = get_local_id(1);\n"
@@ -2916,6 +3016,14 @@ static const char *ocl_source_p2 =
 "    ulong kvslotbase = ((ulong)fidx * (ulong)nkvheads + (ulong)kvh) * (ulong)maxseq;\n"
 "    ulong krowb = (ulong)(dhead + 4);\n"
 "    ulong vrowb = (ulong)((dhead >> 1) + 4);\n"
+"    if (kvbf16) {\n"
+
+"        krowb = (ulong)(2 * dhead);\n"
+
+"        vrowb = (ulong)(2 * dhead);\n"
+
+"    }\n"
+
 "    int nku = dhead >> 2, nvu = dhead >> 3;\n"
 "    int l15 = lid & 15, vsh = (lid >= 16) ? 4 : 0;\n"
 "    int vwi = l15 >> 2, vwsh = ((l15 & 3) << 3) + vsh;\n"
@@ -2924,6 +3032,10 @@ static const char *ocl_source_p2 =
 "    float qsa = 0.0f, qsb = 0.0f;\n"
 "    float a0a = 0.0f, a1a = 0.0f, a2a = 0.0f, a3a = 0.0f, a4a = 0.0f, a5a = 0.0f, a6a = 0.0f, a7a = 0.0f;\n"
 "    float a0b = 0.0f, a1b = 0.0f, a2b = 0.0f, a3b = 0.0f, a4b = 0.0f, a5b = 0.0f, a6b = 0.0f, a7b = 0.0f;\n"
+"    float4 qf0a = (float4)(0), qf1a = (float4)(0);\n"
+
+"    float4 qf0b = (float4)(0), qf1b = (float4)(0);\n"
+
 "    if (act0) {\n"
 "        __global const float *qp = q + (ulong)gtok0 * qdim + (ulong)h * (ulong)dhead;\n"
 "        float4 v0 = (lid < nku) ? vload4(lid, qp) : (float4)(0.0f);\n"
@@ -2934,6 +3046,16 @@ static const char *ocl_source_p2 =
 "        float qi = (qsa > 1e-30f) ? (1.0f / qsa) : 0.0f;\n"
 "        qa0 = convert_char4_sat_rte(v0 * qi);\n"
 "        qa1 = convert_char4_sat_rte(v1 * qi);\n"
+"    if (kvbf16) {\n"
+
+"        __global const float *qpa = q + (ulong)gtok0 * qdim + (ulong)h * (ulong)dhead;\n"
+
+"        qf0a = (lid < nku) ? vload4(lid, qpa) : (float4)(0);\n"
+
+"        qf1a = (nku > 32) ? vload4(lid + 32, qpa) : (float4)(0);\n"
+
+"    }\n"
+
 "        qsa *= scale;\n"
 "    }\n"
 "    if (act1) {\n"
@@ -2946,6 +3068,16 @@ static const char *ocl_source_p2 =
 "        float qi = (qsb > 1e-30f) ? (1.0f / qsb) : 0.0f;\n"
 "        qb0 = convert_char4_sat_rte(v0 * qi);\n"
 "        qb1 = convert_char4_sat_rte(v1 * qi);\n"
+"    if (kvbf16) {\n"
+
+"        __global const float *qpb = q + (ulong)gtok1 * qdim + (ulong)h * (ulong)dhead;\n"
+
+"        qf0b = (lid < nku) ? vload4(lid, qpb) : (float4)(0);\n"
+
+"        qf1b = (nku > 32) ? vload4(lid + 32, qpb) : (float4)(0);\n"
+
+"    }\n"
+
 "        qsb *= scale;\n"
 "    }\n"
 "\n"
@@ -2958,6 +3090,144 @@ static const char *ocl_source_p2 =
 "    int qlen0 = startpos + tok0 + 1;\n"
 "    int qlen1 = startpos + tok1 + 1;\n"
 "\n"
+"    if (kvbf16) {\n"
+
+"    for (int pb = p0; pb < p1; pb++) {\n"
+
+"    ulong pslot = kvslotbase + (ulong)pb;\n"
+
+"    __global const ushort *kp = (__global const ushort *)(kcache + pslot * (ulong)(2 * dhead));\n"
+
+"    __global const ushort *vp = (__global const ushort *)(vcache + pslot * (ulong)(2 * dhead));\n"
+
+"    int n0 = act0 ? min(1, max(0, qlen0 - pb)) : 0;\n"
+
+"    int n1 = act1 ? min(1, max(0, qlen1 - pb)) : 0;\n"
+
+"    if (n0 == 0 && n1 == 0) continue;\n"
+
+"    float dotpa = 0.0f, dotpb = 0.0f;\n"
+
+"    if (lid < nku) {\n"
+
+"    int base = lid * 4;\n"
+
+"    dotpa = fma(qf0a.x, bf16_to_f32(kp[base]), dotpa);\n"
+
+"    dotpa = fma(qf0a.y, bf16_to_f32(kp[base + 1]), dotpa);\n"
+
+"    dotpa = fma(qf0a.z, bf16_to_f32(kp[base + 2]), dotpa);\n"
+
+"    dotpa = fma(qf0a.w, bf16_to_f32(kp[base + 3]), dotpa);\n"
+
+"    dotpb = fma(qf0b.x, bf16_to_f32(kp[base]), dotpb);\n"
+
+"    dotpb = fma(qf0b.y, bf16_to_f32(kp[base + 1]), dotpb);\n"
+
+"    dotpb = fma(qf0b.z, bf16_to_f32(kp[base + 2]), dotpb);\n"
+
+"    dotpb = fma(qf0b.w, bf16_to_f32(kp[base + 3]), dotpb);\n"
+
+"    }\n"
+
+"    if (nku > 32) {\n"
+
+"    int base = (lid + 32) * 4;\n"
+
+"    dotpa = fma(qf1a.x, bf16_to_f32(kp[base]), dotpa);\n"
+
+"    dotpa = fma(qf1a.y, bf16_to_f32(kp[base + 1]), dotpa);\n"
+
+"    dotpa = fma(qf1a.z, bf16_to_f32(kp[base + 2]), dotpa);\n"
+
+"    dotpa = fma(qf1a.w, bf16_to_f32(kp[base + 3]), dotpa);\n"
+
+"    dotpb = fma(qf1b.x, bf16_to_f32(kp[base]), dotpb);\n"
+
+"    dotpb = fma(qf1b.y, bf16_to_f32(kp[base + 1]), dotpb);\n"
+
+"    dotpb = fma(qf1b.z, bf16_to_f32(kp[base + 2]), dotpb);\n"
+
+"    dotpb = fma(qf1b.w, bf16_to_f32(kp[base + 3]), dotpb);\n"
+
+"    }\n"
+
+"    float sa = sub_group_reduce_add(dotpa) * scale;\n"
+
+"    float sb = sub_group_reduce_add(dotpb) * scale;\n"
+
+"    float ala = 1.0f, wa = 0.0f;\n"
+
+"    if (n0 > 0) {\n"
+
+"    float mn = fmax(ma, sa);\n"
+
+"    ala = native_exp(ma - mn);\n"
+
+"    wa = native_exp(sa - mn);\n"
+
+"    la = la * ala + wa; ma = mn;\n"
+
+"    }\n"
+
+"    float alb = 1.0f, wb = 0.0f;\n"
+
+"    if (n1 > 0) {\n"
+
+"    float mn = fmax(mb, sb);\n"
+
+"    alb = native_exp(mb - mn);\n"
+
+"    wb = native_exp(sb - mn);\n"
+
+"    lb = lb * alb + wb; mb = mn;\n"
+
+"    }\n"
+
+"    float v0 = bf16_to_f32(vp[lid]);\n"
+
+"    float v1 = bf16_to_f32(vp[lid + 32]);\n"
+
+"    a0a = fma(wa, v0, a0a * ala); a1a = fma(wa, v1, a1a * ala);\n"
+
+"    a0b = fma(wb, v0, a0b * alb); a1b = fma(wb, v1, a1b * alb);\n"
+
+"    if (dhead > 64) {\n"
+
+"    float v2 = bf16_to_f32(vp[lid + 64]);\n"
+
+"    float v3 = bf16_to_f32(vp[lid + 96]);\n"
+
+"    a2a = fma(wa, v2, a2a * ala); a3a = fma(wa, v3, a3a * ala);\n"
+
+"    a2b = fma(wb, v2, a2b * alb); a3b = fma(wb, v3, a3b * alb);\n"
+
+"    }\n"
+
+"    if (dhead > 128) {\n"
+
+"    float v4 = bf16_to_f32(vp[lid + 128]);\n"
+
+"    float v5 = bf16_to_f32(vp[lid + 160]);\n"
+
+"    float v6 = bf16_to_f32(vp[lid + 192]);\n"
+
+"    float v7 = bf16_to_f32(vp[lid + 224]);\n"
+
+"    a4a = fma(wa, v4, a4a * ala); a5a = fma(wa, v5, a5a * ala);\n"
+
+"    a6a = fma(wa, v6, a6a * ala); a7a = fma(wa, v7, a7a * ala);\n"
+
+"    a4b = fma(wb, v4, a4b * alb); a5b = fma(wb, v5, a5b * alb);\n"
+
+"    a6b = fma(wb, v6, a6b * alb); a7b = fma(wb, v7, a7b * alb);\n"
+
+"    }\n"
+
+"    }\n"
+
+"    } else {\n"
+
 "    for (int pb = p0; pb < p1; pb += 16) {\n"
 "        int tlen = min(16, p1 - pb);\n"
 "        if (nsg >= 32) {\n"
@@ -3046,6 +3316,8 @@ static const char *ocl_source_p2 =
 "        }\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "    }\n"
+"    }\n"
+
 "\n"
 "    if (nsplits > 1) {\n"
 "        if (act0) ATTN_STORE_PART(partml, partacc, tok0, h, nheads, dhead, nsplits, sp, lid, ma, la, a0a, a1a, a2a, a3a, a4a, a5a, a6a, a7a);\n"

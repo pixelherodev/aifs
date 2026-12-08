@@ -25,8 +25,8 @@ enum {
 
 typedef struct GpuSession GpuSession;
 struct GpuSession {
-	int used, nfull, maxseq, capseq, nlinear, has_bak;
-	size_t statesz, convsz, pleconvsz, idxkrawsz, mtpidxkrawsz;
+	int used, nfull, maxseq, capseq, nlinear, has_bak, kvprec;
+	size_t statesz, convsz, pleconvsz, idxkrawsz, mtpidxkrawsz, krowb, vrowb;
 	cl_mem kcache, vcache;
 	cl_mem mtp_kcache, mtp_vcache;
 	cl_mem gdn_state, gdn_conv, pleconv;
@@ -1268,7 +1268,7 @@ allockvpair(GpuSession *gs, cl_mem *kc, cl_mem *vc, size_t ksz, size_t vsz, cons
 }
 
 int
-gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconvsz)
+gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconvsz, int kvprec)
 {
 	GpuModelCfg *m = &gpumodel;
 	GpuSession *gs = NULL;
@@ -1306,19 +1306,25 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 	}
 	gs->nlinear = nlinear;
 	gs->has_bak = hasbak;
+	assert(kvprec == KVQUANT || kvprec == KVBF16);
+	gs->kvprec = kvprec;
+	if(kvprec == KVBF16){
+		gs->krowb = gs->vrowb = 2 * (size_t)m->dhead;
+	} else {
+		gs->krowb = (size_t)m->dhead + 4;
+		gs->vrowb = (size_t)(m->dhead >> 1) + 4;
+	}
 
 	{
-		size_t krowb = (size_t)m->dhead + 4;
-		size_t vrowb = (size_t)(m->dhead >> 1) + 4;
 		if(nfull > 0)
 			allockvpair(gs, &gs->kcache, &gs->vcache,
-				(size_t)nfull * (size_t)m->nkvheads * (size_t)gs->capseq * krowb,
-				(size_t)nfull * (size_t)m->nkvheads * (size_t)gs->capseq * vrowb,
+				(size_t)nfull * (size_t)m->nkvheads * (size_t)gs->capseq * gs->krowb,
+				(size_t)nfull * (size_t)m->nkvheads * (size_t)gs->capseq * gs->vrowb,
 				"gpusessioninit kcache", "gpusessioninit vcache");
 		if(m->mtpnlayers > 0)
 			allockvpair(gs, &gs->mtp_kcache, &gs->mtp_vcache,
-				(size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)gs->capseq * krowb,
-				(size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)gs->capseq * vrowb,
+				(size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)gs->capseq * gs->krowb,
+				(size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)gs->capseq * gs->vrowb,
 				"gpusessioninit mtp_kcache", "gpusessioninit mtp_vcache");
 	}
 	if(nlinear > 0){
@@ -1672,16 +1678,14 @@ gpumtpidxsync(int sessid, int restore)
 }
 
 static void
-kvslicecopy(cl_mem kbuf, cl_mem vbuf, unsigned char *kvpacked, int nlayers, int nkvheads, int maxseq, int dhead, int npos, int tohost)
+kvslicecopy(cl_mem kbuf, cl_mem vbuf, unsigned char *kvpacked, int nlayers, int nkvheads, int maxseq, size_t krowb, size_t vrowb, int npos, int tohost)
 {
-	size_t krowb, vrowb, kstride, vstride, kspan, vspan, pstride, koff, voff, poff;
+	size_t kstride, vstride, kspan, vspan, pstride, koff, voff, poff;
 	int i, n;
 
 	if(kbuf == NULL || vbuf == NULL || kvpacked == NULL || nlayers <= 0 || npos <= 0)
 		return;
 	assert(npos <= maxseq);
-	krowb = (size_t)dhead + 4;
-	vrowb = (size_t)(dhead >> 1) + 4;
 	kstride = (size_t)maxseq * krowb;
 	vstride = (size_t)maxseq * vrowb;
 	kspan = (size_t)npos * krowb;
@@ -1729,8 +1733,7 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 {
 	GpuModelCfg *m = &gpumodel;
 	int oldcap = gs->capseq, newcap;
-	size_t krowb = (size_t)m->dhead + 4;
-	size_t vrowb = (size_t)(m->dhead >> 1) + 4;
+	size_t krowb = gs->krowb, vrowb = gs->vrowb;
 	struct {
 		cl_mem *slot;
 		size_t nslice;
@@ -1828,13 +1831,14 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 {
 	GpuModelCfg *m = &gpumodel;
 	GpuSession *gs;
-	size_t pairrow = (size_t)m->dhead + 4 + (size_t)(m->dhead >> 1) + 4;
+	size_t pairrow;
 
 	if(!gpuenabled || sessid <= 0 || npos <= 0)
 		return;
 	assert(sessid <= MAXGPUSESSIONS);
 	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
+	pairrow = gs->krowb + gs->vrowb;
 	if(!tohost){
 		int need = npos > mtp_npos ? npos : mtp_npos;
 		if(gpusessionensurecap(sessid, gs, need) < 0){
@@ -1842,12 +1846,12 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 			return;
 		}
 	}
-	kvslicecopy(gs->kcache, gs->vcache, kvpacked, gs->nfull, m->nkvheads, gs->capseq, m->dhead, npos, tohost);
+	kvslicecopy(gs->kcache, gs->vcache, kvpacked, gs->nfull, m->nkvheads, gs->capseq, gs->krowb, gs->vrowb, npos, tohost);
 	if(m->idxnheads > 0 && gs->idxkblk != NULL)
 		idxslicecopy(gs->idxkblk, kvpacked + (size_t)gs->nfull * (size_t)m->nkvheads * (size_t)npos * pairrow,
 			gs->nfull, gs->capseq, m->idxcompress, m->idxheaddim, npos, tohost);
 	if(mtp_npos > 0){
-		kvslicecopy(gs->mtp_kcache, gs->mtp_vcache, mtpkvpacked, m->mtpnlayers, m->nkvheads, gs->capseq, m->dhead, mtp_npos, tohost);
+		kvslicecopy(gs->mtp_kcache, gs->mtp_vcache, mtpkvpacked, m->mtpnlayers, m->nkvheads, gs->capseq, gs->krowb, gs->vrowb, mtp_npos, tohost);
 		if(m->idxnheads > 0 && gs->mtpidxkblk != NULL)
 			idxslicecopy(gs->mtpidxkblk, mtpkvpacked + (size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)mtp_npos * pairrow,
 				m->mtpnlayers, gs->capseq, m->idxcompress, m->idxheaddim, mtp_npos, tohost);
@@ -2072,10 +2076,11 @@ attnnwgq(int gqa)
 }
 
 static void
-attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, cl_event *evout)
+attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, int kvprec, cl_event *evout)
 {
 	GpuModelCfg *m = &gpumodel;
 	int gqa, nwgq, qperkv, nkvgroups, useflash, slice, tokoff;
+	int kvbf16 = (kvprec == KVBF16);
 
 	assert(m->dhead == 64 || m->dhead == 128 || m->dhead == 256);
 	assert(m->nkvheads > 0 && (m->nheads % m->nkvheads) == 0);
@@ -2102,7 +2107,7 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 		size_t nparts;
 		cl_mem pml, pacc;
 
-		if(useflash && gqa == 8 && m->dhead == 256){
+		if(useflash && gqa == 8 && m->dhead == 256 && kvprec != KVBF16){
 			ntoktiles = (cur + 3) >> 2;
 			nsplits = attnspcount(cursp + cur, m->nkvheads, ntoktiles);
 			if(nsplits > 1){
@@ -2172,8 +2177,9 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 				AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
 				AMEM(kc), AMEM(vc), AINT(fidx), AINT(m->nheads), AINT(m->nkvheads), AINT(m->dhead),
 				AINT(maxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits), AINT(qperkv), AINT(cur), AINT(tokoff),
+                                AINT(kvbf16),
 			};
-			cllaunch(kattnflash, "attnflash", 3, gsz, lsz, a, 18, (nsplits == 1) ? curev : NULL);
+			cllaunch(kattnflash, "attnflash", 3, gsz, lsz, a, 19, (nsplits == 1) ? curev : NULL);
 		} else {
 			size_t gsz[3] = { (size_t)nsplits * 32, (size_t)nkvgroups * (size_t)nwgq, (size_t)cur };
 			size_t lsz[3] = { 32, (size_t)nwgq, 1 };
@@ -2181,8 +2187,9 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 				AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
 				AMEM(kc), AMEM(vc), AINT(fidx), AINT(m->nheads), AINT(m->nkvheads), AINT(m->dhead),
 				AINT(maxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits), AINT(qperkv),
+                                AINT(kvbf16),
 			};
-			cllaunch(kattncoresplit, "attncoresplit", 3, gsz, lsz, a, 16, (nsplits == 1) ? curev : NULL);
+			cllaunch(kattncoresplit, "attncoresplit", 3, gsz, lsz, a, 17, (nsplits == 1) ? curev : NULL);
 		}
 
 		if(nsplits > 1){
@@ -2200,7 +2207,7 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 }
 
 static void
-attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, int startpos, int ntok, cl_event *evout)
+attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, int startpos, int ntok, int kvprec, cl_event *evout)
 {
 	enum { QSASLICE = 256 };
 	GpuModelCfg *m = &gpumodel;
@@ -2283,7 +2290,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				cllaunch(kqsaunion, "qsaunion", 2, ugsz, ulsz, ua, 10, NULL);
 			}
 			gpuprof.bucket = GPROFATTNCORE;
-			if(gqa == 8 && m->dhead == 256){
+			if(gqa == 8 && m->dhead == 256 && kvprec != KVBF16){
 				size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 2UL, (size_t)ngrp * 4UL };
 				size_t xlsz[3] = { 16UL, 2UL, 4UL };
 				ClArg a[] = {
@@ -2304,7 +2311,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				};
 				cllaunch(kattnflashsparse, "attnflashsparse", 3, gsz, lsz, a, 23, (nsplits == 1) ? curev : NULL);
 			}
-		} else if(cur == 1 && gqa == 8 && m->dhead == 256 && comp <= 4){
+		} else if(cur == 1 && gqa == 8 && m->dhead == 256 && comp <= 4 && kvprec != KVBF16){
 			size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 2UL, 1UL };
 			size_t xlsz[3] = { 16UL, 2UL, 1UL };
 			gpuprof.bucket = GPROFATTNCORE;
@@ -2832,6 +2839,8 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 	}
 	kc = ismtp ? gs->mtp_kcache : gs->kcache;
 	vc = ismtp ? gs->mtp_vcache : gs->vcache;
+	if(gs->kvprec == KVBF16)
+		flags |= 32;	/* bit 32: attn_norm_rope_kv stores raw bf16 K/V */
 
 	devbufensure(&devxb, (size_t)ntok * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)ntok * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
@@ -2908,10 +2917,10 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 	}
 
 	gpuprof.bucket = GPROFATTNCORE;
-	if(hasidx && (startpos + ntok) / m->idxcompress > m->idxbudget / m->idxcompress)
-		attncoresparserun(kc, vc, ismtp ? gs->mtpidxkblk : gs->idxkblk, fidx, gs->capseq, startpos, ntok, NULL);
+	if(hasidx && gs->kvprec != KVBF16 && (startpos + ntok) / m->idxcompress > m->idxbudget / m->idxcompress)
+		attncoresparserun(kc, vc, ismtp ? gs->mtpidxkblk : gs->idxkblk, fidx, gs->capseq, startpos, ntok, gs->kvprec, NULL);
 	else
-		attncorerun(kc, vc, fidx, gs->capseq, startpos, ntok, NULL);
+		attncorerun(kc, vc, fidx, gs->capseq, startpos, ntok, gs->kvprec, NULL);
 
 	gpuprof.bucket = GPROFATTNWO;
 	enqquantv3(devyq8.mem, devgy.mem, qdim, ntok);

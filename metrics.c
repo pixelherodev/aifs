@@ -183,7 +183,7 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 		pool.wall.gpuattn += dt;
 		pool.wall.bytesgpuattn += (vlong)nch8 * (tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) + tbytes(&lw->wo)) + (vlong)cnt * auxb;
 		for(t = 0; t < cnt; t++)
-			kvb += (vlong)ai->nkvheads * (pool.startpos + t + 1) * (KVKROWBYTES(ai->dhead) + KVVROWBYTES(ai->dhead));
+			kvb += (vlong)ai->nkvheads * (pool.startpos + t + 1) * (ai->krowb + ai->vrowb);
 		pool.wall.bytesgpukv += kvb;
 		break;
 	}

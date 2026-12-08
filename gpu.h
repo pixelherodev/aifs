@@ -1,6 +1,11 @@
 typedef struct GpuModelCfg GpuModelCfg;
 typedef struct GpuLayerCfg GpuLayerCfg;
 
+enum {
+	KVQUANT,
+	KVBF16,
+};
+
 struct GpuModelCfg {
 	int dmodel;
 	int nvocab;
@@ -98,7 +103,7 @@ int gpuuploadf32(float *src, long long nfloats);
 void gpumodelinit(GpuModelCfg *cfg);
 void gpulayerreg(int ismtp, int layer, GpuLayerCfg *cfg);
 void gpustats(long long *vrambytes, int *ntensors);
-int gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconvsz);
+int gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconvsz, int kvprec);
 void gpusessionreset(int sessid);
 void gpusessionfree(int sessid);
 void gpusnapsave(int sessid, float *gdnstate, long long statesz, float *gdnconv, long long convsz, float *pleconv, long long pleconvsz, float *idxkraw, long long idxkrawsz, float *mtpidxkraw, long long mtpidxkrawsz);
