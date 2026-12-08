@@ -2471,11 +2471,11 @@ handlegenerate(int fd, HttpReq *req)
 	}
 	c9close(p9);
 
+	dumpexchange(req->path, sid, systxt, turns, nturns, ec.thought.p, ec.modeltxt.p);
 	if(ec.clientgone){
 		poolrelease(sid);
 	} else {
 		poolrecord(sid, ec.modeltxt.p, &pos, &cachedtok);
-		dumpexchange(req->path, sid, systxt, turns, nturns, ec.thought.p, ec.modeltxt.p);
 	}
 
 	if(debuglog)
