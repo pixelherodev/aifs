@@ -3010,6 +3010,7 @@ static struct {
 	unsigned int tokcount;
 	unsigned long long stathits, statmisses, statpromotes, statshrinks, statpromns;
 	unsigned long long turnhits, turnmisses, turnpromotes, turnpromns;
+	unsigned long long statsubspf, statsubsdec, turnsubs;
 	int nhot, tottoks, maxitems;
 	MoeHotJob hot[MOEMAXHOT];
 	int hottoks[MOEMAXTOKS];
@@ -3050,12 +3051,13 @@ gpumoecachestats(char *buf, int sz)
 	if(ttot > 0)
 		tpct = 100.0 * (double)moecache.turnhits / (double)ttot;
 	snprintf(buf, (size_t)sz,
-		"GPU MoE Hot Cache             : turn %llu/%llu (%.1f%%) | total %llu/%llu (%.1f%%) | slots=%d/%d (%.2f GiB) | turnprom=%llu (%.1f ms) totprom=%llu (%.1f ms) shrink=%llu\n",
+		"GPU MoE Hot Cache             : turn %llu/%llu (%.1f%%) | total %llu/%llu (%.1f%%) | slots=%d/%d (%.2f GiB) | turnprom=%llu (%.1f ms) totprom=%llu (%.1f ms) shrink=%llu | subs=%llu (pre=%llu dec=%llu) turnsubs=%llu\n",
 		moecache.turnhits, ttot, tpct,
 		moecache.stathits, tot, pct, used, moecache.nslots,
 		(double)vb / (1024.0 * 1024.0 * 1024.0),
 		moecache.turnpromotes, (double)moecache.turnpromns * 1e-6,
-		moecache.statpromotes, (double)moecache.statpromns * 1e-6, moecache.statshrinks);
+		moecache.statpromotes, (double)moecache.statpromns * 1e-6, moecache.statshrinks,
+		moecache.statsubspf + moecache.statsubsdec, moecache.statsubspf, moecache.statsubsdec, moecache.turnsubs);
 	pthread_mutex_unlock(&moecache.lock);
 }
 
@@ -3085,6 +3087,7 @@ gpuprofreset(int full)
 	moecache.turnmisses = 0;
 	moecache.turnpromotes = 0;
 	moecache.turnpromns = 0;
+	moecache.turnsubs = 0;
 	pthread_mutex_unlock(&moecache.lock);
 }
 
@@ -3159,7 +3162,7 @@ gpuprofformat(char *buf, int sz, long long ngen, double genms)
 static void
 moecachestats(void)
 {
-	char buf[256];
+	char buf[512];
 	gpumoecachestats(buf, sizeof(buf));
 	if(buf[0] != '\0')
 		fprintf(stderr, "%s", buf);
@@ -3896,7 +3899,7 @@ gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake, int isprefill)
 int
 gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, int *idx, float *w)
 {
-	int changed = 0, t, k, e, r, nres = 0, base, i, n;
+	int changed = 0, nsub = 0, t, k, e, r, nres = 0, base, i, n;
 	unsigned char sel[512], isres[512];
 	int resexp[512];
 
@@ -3967,6 +3970,7 @@ gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, 
 				sel[ce] = 0;
 				sel[bestres] = 1;
 				tidx[k] = bestres;
+				nsub++;
 				tchg = 1;
 			}
 		}
@@ -3983,6 +3987,13 @@ gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, 
 			}
 			changed = 1;
 		}
+	}
+	if(nsub > 0){
+		moecache.turnsubs += nsub;
+		if(ntok > 8)
+			moecache.statsubspf += nsub;
+		else
+			moecache.statsubsdec += nsub;
 	}
 	pthread_mutex_unlock(&moecache.lock);
 	return changed;
