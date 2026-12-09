@@ -1008,8 +1008,20 @@ turnformat(JSON *cturn, Turn *out)
 			JSON *p = pe->val;
 			JSON *fc, *fr;
 
-			if(jsonbool(p, "thought", 0))
+			/* Never strip thought traces: re-wrap them in <think> tags so the
+			 * model sees its own prior reasoning in history. The tags are single
+			 * vocab entries, so they re-tokenize exactly. */
+			if(jsonbool(p, "thought", 0)){
+				char *t = jstr(p, "text", nil);
+				if(t != nil && t[0] != '\0'){
+					if(chunks.len > 0)
+						bufputc(&chunks, '\n');
+					bufputs(&chunks, "<think>\n");
+					bufputs(&chunks, t);
+					bufputs(&chunks, "\n</think>");
+				}
 				continue;
+			}
 			if(jstr(p, "text", nil) != nil){
 				char *t = jstr(p, "text", "");
 				if(t[0] != '\0'){
