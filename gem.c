@@ -823,6 +823,8 @@ effortprefix(char *level)
 		return "Reasoning effort is set to xhigh.";
 	if(cistrcmp(level, "high") == 0)
 		return "Reasoning effort is set to high.";
+	if(cistrcmp(level, "medium") == 0)
+		return "Reasoning effort is set to medium.";
 	if(cistrcmp(level, "low") == 0)
 		return "Reasoning effort is set to low.";
 	return nil;
@@ -2363,7 +2365,7 @@ handlegenerate(int fd, HttpReq *req)
 		}
 	}
 	tcfg = jsonget(gencfg, "thinkingConfig");
-	tlevel = jstr(tcfg, "thinkingLevel", "");
+	tlevel = strdup(jstr(tcfg, "thinkingLevel", ""));
 	incthoughts = jsonbool(tcfg, "includeThoughts", 1);
 	isfl = cistrstr(req->path, "flash-lite") != nil;
 	iseph = cistrstr(req->path, "flash") != nil;
@@ -2396,6 +2398,7 @@ handlegenerate(int fd, HttpReq *req)
 		httpsenderr(fd, 400, "Bad Request", "empty contents");
 		free(systxt);
 		free(sysvol);
+		free(tlevel);
 		schemafree(&ss);
 		return;
 	}
@@ -2403,6 +2406,7 @@ handlegenerate(int fd, HttpReq *req)
 		httpsenderr(fd, 400, "Bad Request", "Don't run a check that's going to fail open anyways while costing significant resources. That's just bad design.");
 		free(systxt);
 		free(sysvol);
+		free(tlevel);
 		schemafree(&ss);
 		return;
 	}
@@ -2414,8 +2418,9 @@ handlegenerate(int fd, HttpReq *req)
 	free(sysvol);
 
 	if(debuglog)
-		fprint(2, "[%s] [bridge-debug] path=%s think=%d sys_len=%ld turns=%d\n",
-			logts(ts, sizeof(ts)), req->path, thinkon, strlen(systxt), nturns);
+		fprint(2, "[%s] [bridge-debug] path=%s think=%d tlev=%s sys_len=%ld turns=%d\n",
+			logts(ts, sizeof(ts)), req->path, thinkon, tlevel, strlen(systxt), nturns);
+	free(tlevel);
 
 	p9 = poolacquire(systxt, thinkon, hastemp, temp, turns, nturns, iseph, sid, sizeof(sid));
 	if(p9 == nil){
