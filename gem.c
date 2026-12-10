@@ -2135,19 +2135,44 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 static QLock dumplk;
 static int dumpseq;
 
-static void
-dumpexchange(char *reqpath, char *sid, char *sys, Turn *turns, int nturns, char *thoughts, char *out)
+static int
+dumpseqalloc(void)
 {
-	int seq, fd, i;
+	int seq;
+
+	qlock(&dumplk);
+	seq = ++dumpseq;
+	qunlock(&dumplk);
+	return seq;
+}
+
+static void
+dumpreq(char *body, int seq)
+{
+	int fd;
+	char *fpath;
+
+	if(dumpdir == nil)
+		return;
+	mkdirp(dumpdir);
+	fpath = smprint("%s/%04d_req.json", dumpdir, seq);
+	fd = create(fpath, OWRITE, 0644);
+	if(fd >= 0){
+		writefull(fd, body, strlen(body));
+		close(fd);
+	}
+	free(fpath);
+}
+
+static void
+dumpexchange(int seq, char *reqpath, char *sid, char *sys, Turn *turns, int nturns, char *thoughts, char *out)
+{
+	int fd, i;
 	char *tag, *colon, *fpath;
 
 	if(dumpdir == nil)
 		return;
 	mkdirp(dumpdir);
-	qlock(&dumplk);
-	seq = ++dumpseq;
-	qunlock(&dumplk);
-
 	tag = strrchr(reqpath, '/');
 	tag = tag != nil ? tag + 1 : reqpath;
 	colon = strchr(tag, ':');
@@ -2376,7 +2401,7 @@ handlegenerate(int fd, HttpReq *req)
 	SchemaSet ss;
 	Turn *turns = nil;
 	int nturns = 0, tcap = 0, isstream, isfl, iseph, thinkon, incthoughts;
-	int pos = 0, cachedtok = 0, hastemp = 0;
+	int pos = 0, cachedtok = 0, hastemp = 0, dseq;
 	double temp = 0.0;
 	char *tlevel, *effort, *rawsys, *systxt, *sysvol;
 	char sid[32], ts[32], rpath[64];
@@ -2384,6 +2409,9 @@ handlegenerate(int fd, HttpReq *req)
 	u32int rfid;
 	EmitCtx ec;
 	StreamParser sp;
+
+	dseq = dumpseqalloc();
+	dumpreq(req->body, dseq);
 
 	j = jsonparse(req->body);
 	if(j == nil || j->t != JSONObject){
@@ -2439,7 +2467,7 @@ handlegenerate(int fd, HttpReq *req)
 		schemafree(&ss);
 		return;
 	}
-	if(iseph && strstr(turns[nturns-1].text, "Your task is to evaluate whether Jetski's actions are likely to cause unintended harm") != nil){
+	if(iseph && (strstr(turns[nturns-1].text, "Your task is to evaluate whether Jetski's actions are likely to cause unintended harm") != nil || strstr(turns[nturns-1].text, "You are a safety and security rater overseeing Jetski, an AI agent") != nil)){
 		httpsenderr(fd, 400, "Bad Request", "Don't run a check that's going to fail open anyways while costing significant resources. That's just bad design.");
 		free(systxt);
 		free(sysvol);
@@ -2513,7 +2541,7 @@ handlegenerate(int fd, HttpReq *req)
 	}
 	c9close(p9);
 
-	dumpexchange(req->path, sid, systxt, turns, nturns, ec.thought.p, ec.modeltxt.p);
+	dumpexchange(dseq, req->path, sid, systxt, turns, nturns, ec.thought.p, ec.modeltxt.p);
 	if(ec.clientgone){
 		poolrelease(sid);
 	} else {
