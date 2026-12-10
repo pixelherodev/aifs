@@ -87,6 +87,7 @@ struct Session {
 	vlong pos0;
 	int pending;
 	int generating;
+	int prefill;
 	int stop;
 	int done;
 
@@ -814,7 +815,7 @@ fsread(Req *r)
 	case Qctl:
 		s = ft->sess;
 		qlock(&srvstate.lk);
-		st = s->closing ? "closing" : (s->generating ? "generating" : (s->pending ? "pending" : "idle"));
+		st = s->closing ? "closing" : (s->generating ? (s->prefill ? "prefill" : "decode") : (s->pending ? "pending" : "idle"));
 		snprint(buf, sizeof(buf),
 			"id %d\nmodel %s\nstate %s\npos %ud/%ud\nmaxsteps %d\nmtp %d\nturn %d\ncached %lld\nprefix %016llux%016llux\n",
 			s->id, config.model, st, s->session.pos, srvstate.model.maxseq,
@@ -1386,6 +1387,10 @@ runturn(Session *s, char *pbuf)
 	if(maxs <= 0 || maxs > (int)srvstate.model.maxseq)
 		maxs = srvstate.model.maxseq;
 
+	qlock(&srvstate.lk);
+	s->prefill = 0;
+	qunlock(&srvstate.lk);
+
 	ngen = 0;
 	for(i = 0; i < maxs; i++){
 		qlock(&srvstate.lk);
@@ -1551,6 +1556,7 @@ threadmain(int argc, char **argv)
 		}
 		s->ref++;
 		s->generating = 1;
+		s->prefill = 1;
 		s->stop = 0;
 		qunlock(&srvstate.lk);
 
