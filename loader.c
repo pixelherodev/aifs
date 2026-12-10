@@ -911,19 +911,6 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 	return 0;
 }
 
-static u32int
-vocabfind(AI *ai, u32int cur, char *name)
-{
-	u32int tid;
-
-	if(cur > 0 && cur < ai->nvocab)
-		return cur;
-	for(tid = ai->specstart; tid < ai->nvocab; tid++)
-		if(strcmp(ai->strpool + ai->tokoff[tid], name) == 0)
-			return tid;
-	return cur;
-}
-
 static int
 loadvocab(AI *ai, int fd, vlong fsz, vlong *vszout)
 {
@@ -975,9 +962,6 @@ loadvocab(AI *ai, int fd, vlong fsz, vlong *vszout)
 			maxid = tid;
 	}
 	ai->specstart = (maxid > 0 && maxid + 1 < ai->nvocab) ? (maxid + 1) : ai->nvocab;
-	/* Older v3 files missed "<think>" in safetensors.c; recover from vocab. */
-	ai->thinkstart = vocabfind(ai, ai->thinkstart, "<think>");
-	ai->thinkend = vocabfind(ai, ai->thinkend, "</think>");
 	specials[0] = ai->eos;
 	specials[1] = ai->imstart;
 	specials[2] = ai->imend;
