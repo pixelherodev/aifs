@@ -777,7 +777,7 @@ fsread(Req *r)
 	FileTag *ft = r->fid->file->aux;
 	Session *s;
 	CloneFid *cf;
-	char buf[512], *st, *mcopy;
+	char buf[2048], *st, *mcopy, *sp;
 
 	if(ft == nil){
 		respond(r, "unknown file");
@@ -816,10 +816,16 @@ fsread(Req *r)
 		s = ft->sess;
 		qlock(&srvstate.lk);
 		st = s->closing ? "closing" : (s->generating ? (s->prefill ? "prefill" : "decode") : (s->pending ? "pending" : "idle"));
+		sp = s->session.config.sysprompt != nil ? s->session.config.sysprompt : "(none)";
 		snprint(buf, sizeof(buf),
-			"id %d\nmodel %s\nstate %s\npos %ud/%ud\nmaxsteps %d\nmtp %d\nturn %d\ncached %lld\nprefix %016llux%016llux\n",
+			"id %d\nmodel %s\nstate %s\npos %ud/%ud\nmaxctx %d\nmaxsteps %d\nmtp %d\n"
+			"temp %.4f\ntopp %.4f\ntopk %d\nreppen %.4f\nthink %d\n"
+			"turn %d\ncached %lld\nprefix %016llux%016llux\nsysprompt %s\n",
 			s->id, config.model, st, s->session.pos, srvstate.model.maxseq,
-			s->session.config.maxsteps, s->session.mtp_k, s->turn, s->pos0, s->turnh1, s->turnh2);
+			s->session.maxseq, s->session.config.maxsteps, s->session.mtp_k,
+			s->session.config.°, s->session.config.topp, s->session.config.topk,
+			s->session.config.reppen, !s->session.config.nothink, s->turn, s->pos0, s->turnh1, s->turnh2,
+			sp);
 		qunlock(&srvstate.lk);
 		readstr(r, buf);
 		respond(r, nil);
@@ -966,6 +972,42 @@ ctltemp(Session *s, Cmdbuf *cb, int *doclose)
 }
 
 static char*
+ctltopp(Session *s, Cmdbuf *cb, int *doclose)
+{
+	float f = (float)atof(cb->f[1]);
+
+	USED(doclose);
+	if(f <= 0.0f || f > 1.0f)
+		return "topp must be in (0, 1]";
+	s->session.config.topp = f;
+	return nil;
+}
+
+static char*
+ctltopk(Session *s, Cmdbuf *cb, int *doclose)
+{
+	int k = atoi(cb->f[1]);
+
+	USED(doclose);
+	if(k < 1)
+		return "topk must be >= 1";
+	s->session.config.topk = k;
+	return nil;
+}
+
+static char*
+ctlreppen(Session *s, Cmdbuf *cb, int *doclose)
+{
+	float f = (float)atof(cb->f[1]);
+
+	USED(doclose);
+	if(f < 1.0f)
+		return "reppen must be >= 1";
+	s->session.config.reppen = f;
+	return nil;
+}
+
+static char*
 ctlprefix(Session *s, Cmdbuf *cb, int *doclose)
 {
 	u64int h1, h2;
@@ -1025,6 +1067,9 @@ static CtlCmd ctlcmds[] = {
 	{ "sysprompt", CTL_LOCK,          2, "usage: sysprompt text", ctlsysprompt },
 	{ "think",     CTL_LOCK,          2, "usage: think 0|1",     ctlthink },
 	{ "temp",      CTL_LOCK,          2, "usage: temp f",        ctltemp },
+	{ "topp",      CTL_LOCK,          2, "usage: topp f",        ctltopp },
+	{ "topk",      CTL_LOCK,          2, "usage: topk n",        ctltopk },
+	{ "reppen",    CTL_LOCK,          2, "usage: reppen f",      ctlreppen },
 	{ "prefix",    0,                 2, "usage: prefix 32hexchars", ctlprefix },
 	{ "close",     0,                 1, nil,                    ctlclose },
 	{ "destroy",   0,                 1, nil,                    ctlclose },
