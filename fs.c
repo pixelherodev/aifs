@@ -611,6 +611,7 @@ createsession(Srv *srv)
 	}
 	if(mtpk >= 0)
 		s->session.mtp_k = mtpk;
+	s->session.maxseq = (int)srvstate.model.maxseq;
 
 	s->ref = 1;
 	s->first = 1;
@@ -821,7 +822,7 @@ fsread(Req *r)
 			"id %d\nmodel %s\nstate %s\npos %ud/%ud\nmaxctx %d\nmaxsteps %d\nmtp %d\n"
 			"temp %.4f\ntopp %.4f\ntopk %d\nreppen %.4f\nthink %d\n"
 			"turn %d\ncached %lld\nprefix %016llux%016llux\nsysprompt %s\n",
-			s->id, config.model, st, s->session.pos, srvstate.model.maxseq,
+			s->id, config.model, st, s->session.pos, (u32int)s->session.maxseq,
 			s->session.maxseq, s->session.config.maxsteps, s->session.mtp_k,
 			s->session.config.°, s->session.config.topp, s->session.config.topk,
 			s->session.config.reppen, !s->session.config.nothink, s->turn, s->pos0, s->turnh1, s->turnh2,
@@ -1038,7 +1039,10 @@ ctlmaxctx(Session *s, Cmdbuf *cb, int *doclose)
 	int n;
 
 	USED(doclose);
-	if(s->session.gpusessid >= 0 || s->session.pos > 0)
+	/* gpusessid is allocated at clone time, not generation start, and the
+	 * dispatch layer already rejects busy sessions (CTL_IDLE); the only
+	 * in-handler signal that KV content exists is pos. */
+	if(s->session.pos > 0)
 		return "cannot change maxctx after generation started";
 	n = atoi(cb->f[1]);
 	if(n <= 0)
@@ -1429,8 +1433,8 @@ runturn(Session *s, char *pbuf)
 	s->turn++;
 
 	maxs = s->session.config.maxsteps;
-	if(maxs <= 0 || maxs > (int)srvstate.model.maxseq)
-		maxs = srvstate.model.maxseq;
+	if(maxs <= 0 || maxs > s->session.maxseq)
+		maxs = s->session.maxseq;
 
 	qlock(&srvstate.lk);
 	s->prefill = 0;
@@ -1468,7 +1472,7 @@ runturn(Session *s, char *pbuf)
 			drainwaiters(s);
 			qunlock(&srvstate.lk);
 		}
-		if(s->session.pos >= srvstate.model.maxseq)
+		if(s->session.pos >= s->session.maxseq)
 			break;
 	}
 
