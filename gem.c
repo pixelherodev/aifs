@@ -1401,32 +1401,53 @@ static long
 findholdback(StreamParser *sp)
 {
 	char *lt, *tail;
-	long tlen;
+	long tlen, hold;
 	int i;
+
+	/* A c9read chunk can end mid-sentinel: hold back a trailing 0xEE or
+	 * 0xEE 0x80 so the next chunk reassembles the 3-byte marker instead
+	 * of leaking partial UTF-8 into the text stream. Check the 2-byte
+	 * prefix first; a lone trailing 0xEE covers the 1-byte partial. */
+	hold = -1;
+	if(sp->buf.len >= 2 && (uchar)sp->buf.p[sp->buf.len - 2] == 0xEE
+	&& (uchar)sp->buf.p[sp->buf.len - 1] == 0x80)
+		hold = sp->buf.len - 2;
+	else if(sp->buf.len >= 1 && (uchar)sp->buf.p[sp->buf.len - 1] == 0xEE)
+		hold = sp->buf.len - 1;
 
 	lt = strrchr(sp->buf.p, '<');
 	if(lt == nil)
-		return -1;
+		return hold;
 	tail = lt;
 	tlen = sp->buf.len - (lt - sp->buf.p);
 	if((tlen < 11 && strncmp("<tool_call>", tail, tlen) == 0)
-	|| (tlen < 10 && strncmp("<function=", tail, tlen) == 0))
-		return lt - sp->buf.p;
-	if(sp->ss != nil){
+	|| (tlen < 10 && strncmp("<function=", tail, tlen) == 0)){
+		if(hold < 0 || (lt - sp->buf.p) < hold)
+			hold = lt - sp->buf.p;
+	} else if(sp->ss != nil){
 		for(i = 0; i < sp->ss->ntools; i++){
 			char tag[128];
 			snprint(tag, sizeof(tag), "<%s>", sp->ss->tools[i].name);
-			if(tlen < (long)strlen(tag) && strncmp(tag, tail, tlen) == 0)
-				return lt - sp->buf.p;
+			if(tlen < (long)strlen(tag) && strncmp(tag, tail, tlen) == 0){
+				if(hold < 0 || (lt - sp->buf.p) < hold)
+					hold = lt - sp->buf.p;
+				break;
+			}
 		}
 	}
-	return -1;
+	return hold;
 }
 
 static void
 streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ctx)
 {
-	static char sentinel[] = "\xEE\x80\x80"; /* UTF-8 U+E000 */
+	/* The fs engine marks think boundary tokens with private-use sentinels:
+	 * U+E000 for the thinkend token, U+E001 for the thinkstart token. They
+	 * never appear in ordinary model text, so matching on them keeps thought
+	 * boundaries unambiguous even when the model generates the tag characters
+	 * themselves while reasoning about them. */
+	static char thinkendmark[]   = "\xEE\x80\x80"; /* U+E000 */
+	static char thinkstartmark[] = "\xEE\x80\x81"; /* U+E001 */
 
 	bufappend(&sp->buf, chunk, clen);
 	while(sp->buf.len > 0){
@@ -1437,10 +1458,10 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 					s++;
 				if(*s == '\0')
 					break;
-				if(strlen(s) < 7 && strncmp("<think>", s, strlen(s)) == 0)
+				if(strlen(s) < 3 && strncmp(thinkstartmark, s, strlen(s)) == 0)
 					break;
-				if(strncmp(s, "<think>", 7) == 0){
-					long drop = (s - sp->buf.p) + 7;
+				if(strncmp(s, thinkstartmark, 3) == 0){
+					long drop = (s - sp->buf.p) + 3;
 					if(drop < sp->buf.len && sp->buf.p[drop] == '\n')
 						drop++;
 					bufconsume(&sp->buf, drop);
@@ -1450,31 +1471,20 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 			}
 			sp->sawany = 1;
 			{
-				char *m1 = strstr(sp->buf.p, sentinel);
-				char *m2 = strstr(sp->buf.p, "</think>");
-				char *end = nil;
-				long mlen = 0;
-
-				if(m1 != nil && (m2 == nil || m1 < m2)){
-					end = m1;
-					mlen = 3;
-					if(strncmp(m1 + 3, "</think>", 8) == 0)
-						mlen += 8;
-				} else if(m2 != nil){
-					end = m2;
-					mlen = 8;
-				}
+				char *end = strstr(sp->buf.p, thinkendmark);
 				if(end != nil){
 					long pos = end - sp->buf.p;
 					if(pos > 0)
 						emit(ctx, EVTHOUGHT, sp->buf.p, pos);
-					bufconsume(&sp->buf, pos + mlen);
+					bufconsume(&sp->buf, pos + 3);
 					sp->eatnl = 2;
 					sp->state = STTEXT;
 					continue;
 				}
-				if(sp->buf.len > 11){
-					long safe = sp->buf.len - 11;
+				/* Hold back the last two bytes: a 3-byte marker split across
+				 * chunk boundaries leaves 1-2 of its bytes at the tail. */
+				if(sp->buf.len > 2){
+					long safe = sp->buf.len - 2;
 					emit(ctx, EVTHOUGHT, sp->buf.p, safe);
 					bufconsume(&sp->buf, safe);
 				}
@@ -1494,9 +1504,9 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 					s++;
 				if(*s == '\0')
 					break;
-				if(strlen(s) < 7 && strncmp("<think>", s, strlen(s)) == 0)
+				if(strlen(s) < 3 && strncmp(thinkstartmark, s, strlen(s)) == 0)
 					break;
-				if(strncmp(s, "<think>", 7) == 0){
+				if(strncmp(s, thinkstartmark, 3) == 0){
 					sp->state = STTHINK;
 					continue;
 				}
@@ -1508,12 +1518,16 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 				char *shname = nil;
 				long shopen = 0;
 				char *sh = findshorthand(sp, &shname, &shopen);
+				char *ts = strstr(sp->buf.p, thinkstartmark);
+				char *te = strstr(sp->buf.p, thinkendmark);
 				char *best = nil;
 				int kind = 0;
 
 				if(tc != nil){ best = tc; kind = 1; }
 				if(fn != nil && (best == nil || fn < best)){ best = fn; kind = 2; }
 				if(sh != nil && (best == nil || sh < best)){ best = sh; kind = 3; }
+				if(ts != nil && (best == nil || ts < best)){ best = ts; kind = 4; }
+				if(te != nil && (best == nil || te < best)){ best = te; kind = 5; }
 
 				if(best != nil){
 					long pos = best - sp->buf.p;
@@ -1532,7 +1546,7 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 						sp->buf = nb;
 						sp->synthetic = 1;
 						strecpy(sp->endtag, sp->endtag + sizeof(sp->endtag), "</function>");
-					} else {
+					} else if(kind == 3){
 						Buf nb;
 						bufinit(&nb, sp->buf.len - pos + 32);
 						buffmt(&nb, "<tool_call>\n<function=%s>", shname);
@@ -1541,6 +1555,17 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 						sp->buf = nb;
 						sp->synthetic = 1;
 						snprint(sp->endtag, sizeof(sp->endtag), "</%s>", shname);
+					} else if(kind == 4){
+						long drop = pos + 3;
+						if(drop < sp->buf.len && sp->buf.p[drop] == '\n')
+							drop++;
+						bufconsume(&sp->buf, drop);
+						sp->state = STTHINK;
+						continue;
+					} else {
+						/* Stray thinkend marker in text state: drop it. */
+						bufconsume(&sp->buf, pos + 3);
+						continue;
 					}
 					sp->state = STTOOL;
 					continue;

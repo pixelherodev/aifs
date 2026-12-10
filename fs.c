@@ -1401,7 +1401,17 @@ runturn(Session *s, char *pbuf)
 			break;
 
 		srvstate.gentokens[ngen++] = (u32int)tok;
-		str = aidecode(&srvstate.model, (u32int)tok);
+		/* Emit think boundary tokens as private-use sentinels (U+E000 ends
+		 * thought, U+E001 starts it) instead of their decoded text. The
+		 * bridge parser detects boundaries on these markers; literal tag
+		 * text is ambiguous, because the model can generate the tag
+		 * characters inside thoughts or answers while reasoning about them. */
+		if((u32int)tok == srvstate.model.thinkend && srvstate.model.thinkend > 0)
+			str = "\xEE\x80\x80";
+		else if((u32int)tok == srvstate.model.thinkstart && srvstate.model.thinkstart > 0)
+			str = "\xEE\x80\x81";
+		else
+			str = aidecode(&srvstate.model, (u32int)tok);
 		if(str != nil && str[0] != '\0'){
 			qlock(&srvstate.lk);
 			respappend(s, str, strlen(str));
