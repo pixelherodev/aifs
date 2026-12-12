@@ -367,7 +367,7 @@ streamreadgpu(Tensor *out, vlong nbytes)
 		return -1;
 	}
 	out->gpuid = gid;
-	out->data = (void*)(uintptr)gid;
+	out->data = nil;
 	return 0;
 }
 
