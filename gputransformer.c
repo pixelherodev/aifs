@@ -674,7 +674,7 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 	 * lets every thread observe the failure and leave the pool together; the
 	 * caller's gpusessid>0/kcache.data==nil contract turns that into the
 	 * usual clean turn abort. */
-	barriersync(tid, nactive, localsense, nil, &pool.metrics[0].syncgpu);
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncgpu);
 	if(__atomic_load_n(&gpurestorefail, __ATOMIC_ACQUIRE))
 		return 0;
 	if(gpumoecacheactive() && ai->nlayers > 0 && ai->layers[0].gate.gpuid > 0 && pool.ntokens <= MOE_CHUNK){
