@@ -1183,6 +1183,11 @@ aipleopen(AI *ai, char *plepath, char *aifile)
 	}
 
 	fd = open(path, OREAD);
+	if(fd < 0 && !explicit){
+		/* ailoard may have resolved aifile under /lib/ai/model, leaving
+		 * the derived sidecar name relative; mirror that lookup */
+		fd = pathopen("/lib/ai/model", &path, nil);
+	}
 	if(fd < 0){
 		if(!explicit){
 			fprint(2, "ple: sidecar %s not found; running without PLE\n", path);
