@@ -632,7 +632,7 @@ mtpdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
 	int mtpgpu = (gpu.mtpready != nil && gpu.mtpready(s));
 	int usegpuarg = (!stochastic && mtpgpu);
-	int usegputopk = (stochastic && mtpgpu && s->config.topk > 1 && s->config.topk <= 64);
+	int usegputopk = (stochastic && mtpgpu && s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64);
 	u32int pend, sstart, dtok;
 	int d, ndraft = 0, saved = 0;
 
@@ -682,7 +682,7 @@ mtpdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 			if(usegputopk)
 				distfromgpu(s, pool.gputopkv, pool.gputopki, 256, &qdist[d]);
 			else
-				distfromlogits(s, (float*)s->state.logits.data, (int)ai->nvocab, 0, &qdist[d]);
+				distfromlogits(s, (float*)s->state.logits.data, (int)ai->nvocab, 1, &qdist[d]);
 			dtok = distsample(s, &qdist[d]);
 			p1 = distprob(&qdist[d], dtok);
 		} else if(usegpuarg){
