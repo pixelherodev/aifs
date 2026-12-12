@@ -568,6 +568,7 @@ closesession(Session *s)
 	}
 	s->closing = 1;
 	s->stop = 1;
+	s->session.abort = 1;
 	s->done = 1;
 	drainwaiters(s);
 
@@ -920,6 +921,7 @@ ctlstop(Session *s, Cmdbuf *cb, int *doclose)
 	USED(cb);
 	USED(doclose);
 	s->stop = 1;
+	s->session.abort = 1;
 	return nil;
 }
 
@@ -1342,7 +1344,7 @@ turnprefill(Session *s, char *pbuf, vlong *pos0out, int *cachehitout)
 {
 	char *sys;
 	ulong syslen;
-	int hit;
+	int hit, ret;
 
 	*pos0out = (vlong)s->session.pos;
 	*cachehitout = 0;
@@ -1353,8 +1355,9 @@ turnprefill(Session *s, char *pbuf, vlong *pos0out, int *cachehitout)
 		if(sys != nil && sys[0] != '\0'){
 			hit = prefixload(&s->session, sys);
 			if(hit == 0){
-				if(aichatsys(&s->session, sys) < 0)
-					return -1;
+				ret = aichatsys(&s->session, sys);
+				if(ret < 0)
+					return ret;
 				prefixsave(&s->session, sys);
 			}
 			if(hit > 0){
@@ -1363,11 +1366,13 @@ turnprefill(Session *s, char *pbuf, vlong *pos0out, int *cachehitout)
 				fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
 			}
 		}
-		if(aichatuser(&s->session, pbuf, 0) < 0)
-			return -1;
+		ret = aichatuser(&s->session, pbuf, 0);
+		if(ret < 0)
+			return ret;
 	} else {
-		if(aichatuser(&s->session, pbuf, 1) < 0)
-			return -1;
+		ret = aichatuser(&s->session, pbuf, 1);
+		if(ret < 0)
+			return ret;
 	}
 	return aichatthink(&s->session);
 }
@@ -1401,16 +1406,18 @@ static void
 runturn(Session *s, char *pbuf)
 {
 	vlong tok, ngen, tstart, tprefill, tend, pos0, nprefill;
-	int i, maxs, stopnow, cachehit, plen;
+	int i, maxs, stopnow, cachehit, plen, ret;
 	char *str, *mbuf, *pmbuf, *mline;
 
 	tstart = nsec();
 	metricsresetprefill();
 	poolsetgenerating(1);
-	if(turnprefill(s, pbuf, &pos0, &cachehit) < 0){
+	ret = turnprefill(s, pbuf, &pos0, &cachehit);
+	if(ret < 0){
 		poolsetgenerating(0);
 		qlock(&srvstate.lk);
-		respappend(s, "error: prefill failed\n", 22);
+		if(ret != PREFILLABORT)
+			respappend(s, "error: prefill failed\n", 22);
 		s->done = 1;
 		s->generating = 0;
 		drainwaiters(s);
@@ -1609,6 +1616,7 @@ threadmain(int argc, char **argv)
 		s->generating = 1;
 		s->prefill = 1;
 		s->stop = 0;
+		s->session.abort = 0;
 		qunlock(&srvstate.lk);
 
 		runturn(s, pbuf);

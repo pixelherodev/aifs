@@ -562,6 +562,8 @@ aiprefill(AISession *s, u32int *tokens, int ntokens)
 
 	assert(s != nil && tokens != nil && ntokens > 0);
 	for(off = 0; off < ntokens; off += chunk){
+		if(s->abort)
+			return PREFILLABORT;
 		maxchunk = PREFILL_CHUNK;
 #ifdef USE_GPU
 		if(off == 0 && ntokens > PREFILLCOLDCHUNK && gpumoecachecold())

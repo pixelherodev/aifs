@@ -22,6 +22,7 @@ typedef struct V3ActLut V3ActLut;
 #define AIMAGIC 0x49414f4e
 #define KVKROWBYTES(d) ((vlong)(d) + 4)
 #define KVVROWBYTES(d) (((vlong)(d) >> 1) + 4)
+#define PREFILLABORT -2	/* aiprefill: stop requested between chunks; not a failure */
 
 enum {
 	MAXTHREADS = 32,
@@ -238,6 +239,7 @@ struct AISession {
 	AISessionConfig config;
 
 	u32int pos;
+	int abort;	/* fs layer sets to break a long prefill; checked between chunks, since a chunk's forward pass can't be interrupted */
 
 	Tensor kcache, vcache;
 	AIRunState state;
