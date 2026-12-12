@@ -2,6 +2,7 @@
 #include <libc.h>
 #include "dat.h"
 #include "fns.h"
+#include "gpu.h"
 
 enum {
 	NPCACHE = 4,
@@ -352,6 +353,13 @@ prefixslotfill(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *syspro
 		prefixcacheclear(pc);
 		return -1;
 	}
+	if(s->gpusessid > 0 && gpusessionrestore(s->gpusessid) < 0){
+		/* An evicted session has NULL device buffers: the xfers below
+		 * would read nothing and we would cache a slot of stale state.
+		 * Pull the buffers back first; on failure drop the slot. */
+		prefixcacheclear(pc);
+		return -1;
+	}
 	aisnapsave(s, &pc->snap);
 	if(s->gpusessid > 0)
 		gpu.snapkvsave(s, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
@@ -392,6 +400,8 @@ prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong
 			&& ioif(fd, pstore.tmpl->idxkraw, hdr->idxkrawsize, 0) == 0
 			&& ioif(fd, pstore.tmpl->mtpidxkraw, hdr->mtpidxkrawsize, 0) == 0
 			&& ioif(fd, s->mtp_h, hdr->mtphsize, 0) == 0);
+		if(ok && gpusessionrestore(s->gpusessid) < 0)
+			ok = 0;
 		if(ok){
 			gpu.snapkvrestore(s, kvbuf, mtpkvbuf, (int)hdr->pos, (int)hdr->mtppos);
 			gpu.snaprestore(s, pstore.tmpl);
@@ -530,6 +540,13 @@ prefixloadhashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 	if(key != nil){
 		pc = prefixfindslot(h1, h2, key, keylen);
 		if(pc != nil && pc->snap.pos <= ai->maxseq){
+			/* Check before mutating: aisnaprestore rewrites the session,
+			 * so a failed pull-back must leave it untouched and report a
+			 * miss instead. */
+			if(s->gpusessid > 0 && gpusessionrestore(s->gpusessid) < 0){
+				fprint(2, "aifs: prefix load %016llux%016llux hit: gpu restore failed (%r)\n", h1, h2);
+				return 0;
+			}
 			pc->lastused = ++pstore.gen;
 			aisnaprestore(s, &pc->snap);
 			if(s->gpusessid > 0)
@@ -676,6 +693,14 @@ prefixsavehashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 			kvbuf = malloc((ulong)kvbytes);
 			mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
 			if(kvbuf == nil || (mtpkvbytes > 0 && mtpkvbuf == nil)){
+				free(kvbuf);
+				free(mtpkvbuf);
+				return nil;
+			}
+			/* Same evicted-session hazard as the load path: the xfers
+			 * below would write nothing into pstore.tmpl/kvbuf. */
+			if(gpusessionrestore(s->gpusessid) < 0){
+				fprint(2, "aifs: prefix save %016llux%016llux: gpu restore failed (%r)\n", h1, h2);
 				free(kvbuf);
 				free(mtpkvbuf);
 				return nil;
