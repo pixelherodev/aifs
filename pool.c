@@ -150,8 +150,10 @@ barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlo
 		if(reduction != nil)
 			reduction();
 
+		coherence();
 		pool.bar.releasesense = s;
 	} else {
+		coherence();
 		pool.bar.arrive[tid].val = s;
 		mwait(&pool.bar.releasesense, s);
 	}
@@ -187,6 +189,7 @@ workerproc(void *arg)
 
 		lastgen = pool.taskgen;
 		transformerstep(tid, pool.nactive);
+		coherence();
 		pool.donegen[tid] = lastgen;
 	}
 }
