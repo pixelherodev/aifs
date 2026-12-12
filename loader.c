@@ -918,8 +918,8 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 static int
 loadvocab(AI *ai, int fd, vlong fsz, vlong *vszout)
 {
-	vlong vsz;
-	uchar *ptr, *mp;
+	vlong vsz, tabsz;
+	uchar *ptr, *mp, *tabs;
 	u32int m, maxid, tid, specials[5];
 	int i;
 
@@ -946,12 +946,19 @@ loadvocab(AI *ai, int fd, vlong fsz, vlong *vszout)
 	ptr = ai->buf;
 	ai->strpool = (char*)ptr;
 	ptr += ai->nstrpool;
-	ai->tokoff = (u32int*)ptr;
-	ptr += (vlong)ai->nvocab * sizeof(u32int);
-	ai->bytetotok = (u32int*)ptr;
-	ptr += 256 * sizeof(u32int);
-	ai->csroff = (u32int*)ptr;
-	ptr += (vlong)(ai->nvocab + 1) * sizeof(u32int);
+	/* The packed vocab section leaves the u32int tables at an arbitrary
+	 * offset; cast them into an aligned allocation instead of in place. */
+	tabsz = ((vlong)ai->nvocab + 256 + (vlong)ai->nvocab + 1) * sizeof(u32int);
+	tabs = sbrk64(tabsz);
+	if(tabs == (void*)-1){
+		werrstr("sbrk64 failed allocating vocab tables (%lld bytes)", tabsz);
+		return -1;
+	}
+	memmove(tabs, ptr, (ulong)tabsz);
+	ai->tokoff = (u32int*)tabs;
+	ai->bytetotok = (u32int*)((uchar*)tabs + (vlong)ai->nvocab * sizeof(u32int));
+	ai->csroff = (u32int*)((uchar*)ai->bytetotok + 256 * sizeof(u32int));
+	ptr += tabsz;
 	ai->merges = ptr;
 
 	maxid = 0;
