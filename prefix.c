@@ -42,6 +42,8 @@ struct PrefixDiskHdr {
 	u32int mtpnlayers;
 	u32int idxheaddim;
 	u32int idxcompress;
+	u32int krowb;
+	u32int vrowb;
 	vlong convsize;
 	vlong statesize;
 	vlong pleconvsize;
@@ -91,7 +93,7 @@ void
 prefixhash(AI *ai, char *modelpath, char *sysprompt, ulong syslen, u64int *h1out, u64int *h2out)
 {
 	char *base;
-	u32int dims[8];
+	u32int dims[10];
 	u64int h1 = 0xcbf29ce484222325ULL;
 	u64int h2 = 0x517cc1b727220a95ULL;
 
@@ -107,6 +109,11 @@ prefixhash(AI *ai, char *modelpath, char *sysprompt, ulong syslen, u64int *h1out
 	dims[5] = ai->linear_d_v;
 	dims[6] = ai->mtp_nlayers;
 	dims[7] = (ai->plefd >= 0) ? 1 : 0;
+	/* KV row widths encode the quant/bf16 mode: without them a snapshot
+	 * written under one -Q mode validates and loads under the other,
+	 * reinterpreting every KV/GDN row. */
+	dims[8] = (u32int)ai->krowb;
+	dims[9] = (u32int)ai->vrowb;
 	prefixhashbytes(&h1, &h2, dims, sizeof(dims));
 	prefixhashbytes(&h1, &h2, sysprompt, syslen);
 	*h1out = h1;
@@ -369,15 +376,19 @@ prefixslotfill(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *syspro
 	return 0;
 }
 
+/* maxseq is the target session's maxctx, not ai->maxseq: the GPU session
+ * sizes its KV capseq from it, and a longer snapshot must miss rather
+ * than bypass the per-session limit. */
 static int
-prefixcheckhdr(PrefixDiskHdr *hdr, AI *ai, u64int h1, u64int h2, ulong keylen)
+prefixcheckhdr(PrefixDiskHdr *hdr, AI *ai, int maxseq, u64int h1, u64int h2, ulong keylen)
 {
-	return memcmp(hdr->magic, "AISNAP04", 8) == 0 && hdr->h1 == h1 && hdr->h2 == h2
-		&& hdr->syslen == keylen && hdr->pos > 0 && hdr->pos <= ai->maxseq
-		&& hdr->mtppos <= ai->maxseq
+	return memcmp(hdr->magic, "AISNAP05", 8) == 0 && hdr->h1 == h1 && hdr->h2 == h2
+		&& hdr->syslen == keylen && hdr->pos > 0 && hdr->pos <= maxseq
+		&& hdr->mtppos <= maxseq
 		&& hdr->nfull == (u32int)pstore.nfull && hdr->nkvheads == ai->nkvheads
 		&& hdr->dhead == ai->dhead && hdr->mtpnlayers == ai->mtp_nlayers
 		&& hdr->idxheaddim == ai->idxheaddim && hdr->idxcompress == ai->idxcompress
+		&& hdr->krowb == (u32int)ai->krowb && hdr->vrowb == (u32int)ai->vrowb
 		&& hdr->convsize == pstore.tmpl->convsize && hdr->statesize == pstore.tmpl->statesize
 		&& hdr->pleconvsize == pstore.tmpl->pleconvsize
 		&& hdr->idxkrawsize == pstore.tmpl->idxkrawsize
@@ -447,7 +458,7 @@ prefixreaddisk(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *key, u
 		close(fd);
 		return 0;
 	}
-	if(!prefixcheckhdr(&hdr, s->ai, h1, h2, keylen)){
+	if(!prefixcheckhdr(&hdr, s->ai, s->maxseq, h1, h2, keylen)){
 		fprint(2, "aifs: prefix load %016llux%016llux miss: header mismatch (magic %.8s pos %ud mtppos %ud syslen %llux)\n",
 			h1, h2, hdr.magic, hdr.pos, hdr.mtppos, hdr.syslen);
 		close(fd);
@@ -534,12 +545,14 @@ static int
 prefixloadhashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 {
 	PrefixCache *pc;
-	AI *ai = s->ai;
 	int hit;
 
 	if(key != nil){
 		pc = prefixfindslot(h1, h2, key, keylen);
-		if(pc != nil && pc->snap.pos <= ai->maxseq){
+		/* Validate against the target session's maxctx: slots are shared
+		 * process-wide, and a snapshot from a larger-maxctx session would
+		 * overflow this session's KV capacity. */
+		if(pc != nil && pc->snap.pos <= s->maxseq && pc->snap.mtp_pos <= s->maxseq){
 			/* Check before mutating: aisnaprestore rewrites the session,
 			 * so a failed pull-back must leave it untouched and report a
 			 * miss instead. */
@@ -632,6 +645,8 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 	hdr.mtpnlayers = ai->mtp_nlayers;
 	hdr.idxheaddim = ai->idxheaddim;
 	hdr.idxcompress = ai->idxcompress;
+	hdr.krowb = (u32int)ai->krowb;
+	hdr.vrowb = (u32int)ai->vrowb;
 	hdr.convsize = pstore.tmpl->convsize;
 	hdr.statesize = pstore.tmpl->statesize;
 	hdr.pleconvsize = pstore.tmpl->pleconvsize;
@@ -661,7 +676,7 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 	))
 	|| ioif(fd, s->mtp_h, hdr.mtphsize, 1) < 0
 	|| seek(fd, 0, 0) < 0
-	|| write(fd, "AISNAP04", 8) != 8){
+	|| write(fd, "AISNAP05", 8) != 8){
 		fprint(2, "aifs: prefix cache write %s failed: %r\n", path);
 		close(fd);
 		remove(path);
