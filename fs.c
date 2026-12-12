@@ -89,6 +89,7 @@ struct Session {
 	int pending;
 	int generating;
 	int prefill;
+	int npromptfids;
 	int stop;
 	int done;
 
@@ -698,6 +699,12 @@ fsopenprompt(Req *r, FileTag *ft, int mode)
 		return;
 	}
 	if(ft->kind == Qprompt){
+		if(s->npromptfids > 0){
+			qunlock(&srvstate.lk);
+			respond(r, "session busy");
+			return;
+		}
+		s->npromptfids++;
 		s->resplen = 0;
 		s->done = 0;
 	}
@@ -1253,6 +1260,8 @@ fsdestroyfid(Fid *f)
 	}
 
 	qlock(&srvstate.lk);
+	if(ft->kind == Qprompt)
+		s->npromptfids--;
 	if(pf->len > 0 && !s->closing && !s->generating && !s->pending){
 		free(s->promptbuf);
 		s->promptbuf = pf->buf;
