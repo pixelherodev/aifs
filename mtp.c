@@ -746,7 +746,7 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft)
 	int d, nacc = 0, hiteos = 0, ncommit;
 	int nextbypass = indraftgap(ai, s->draftvocab, tok[0]);
 	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
-	int usegpuarg = (!stochastic && s->config.° <= 0.0f && s->config.reppen <= 1.0f && gpu.spineready != nil && gpu.spineready(s));
+	int usegpuarg = (!stochastic && (s->config.° <= 0.0f || s->config.topk == 1) && s->config.reppen <= 1.0f && gpu.spineready != nil && gpu.spineready(s));
 	int usegputopk = (!usegpuarg && s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64 && gpu.spineready != nil && gpu.spineready(s));
 	u32int target;
 	float *href, *hsrc;
