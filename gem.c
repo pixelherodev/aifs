@@ -2569,6 +2569,7 @@ handlegenerate(int fd, HttpReq *req)
 		free(systxt);
 		free(sysvol);
 		free(tlevel);
+		turnsfree(turns, nturns);
 		schemafree(&ss);
 		return;
 	}
