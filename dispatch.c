@@ -162,7 +162,7 @@ v3actkind(int wkind)
 int
 actprepkind(int wkind, vlong cols, int *strideout)
 {
-	int kind;
+	int kind, colalign;
 
 	*strideout = 0;
 	kind = v3actkind(wkind);
@@ -173,7 +173,8 @@ actprepkind(int wkind, vlong cols, int *strideout)
 		return ACT_V3LUT;
 	}
 	if(kind == ACT_V3Q8){
-		if((cols & 63) != 0 || ((cols + 127) >> 7) > 256)
+		colalign = (wkind == Q4_K128 || wkind == Z7_K128) ? 128 : 64;
+		if((cols & (colalign - 1)) != 0 || ((cols + 127) >> 7) > 256)
 			return ACT_NONE;
 		*strideout = (int)(((cols + 127) >> 7) * (vlong)sizeof(V3XAct));
 		return ACT_V3Q8;
