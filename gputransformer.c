@@ -730,6 +730,12 @@ gputransformermtpfc(AISession *s, int tid, int nactive, int *localsense)
 	vlong dim = ai->dmodel, w0 = 0;
 	int t;
 
+	/* Same guard gputransformermtp applies up front: without a ready mtp
+	 * stack the gpu fc consumes stale hcnormed/x buffers. Returning 0 drops
+	 * the whole step to the cpu path in mtpstep. */
+	if(!gpumtpready(s))
+		return 0;
+
 	if(ai->arch == AQWEN4){
 		if(ai->mtpfcembed.gpuid <= 0 || ai->mtpfchidden.gpuid <= 0)
 			return 0;
