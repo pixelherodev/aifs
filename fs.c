@@ -459,6 +459,13 @@ fsend(Srv *s)
 	Session *sess;
 	WaitReq *w, *prev, *next;
 
+	/* Negative knowledge: clearing aux outside srvstate.lk let enqueueresp —
+	 * which runs under that lock via drainwaiters — grab sr just before the
+	 * clear and queue onto an SrvResp that srvrespproc frees as soon as it
+	 * sees closing. Handoff, close signal, and waiter sweep share one
+	 * srvstate.lk hold so the two sequences cannot interleave: an enqueuer
+	 * either queues before this runs or sees aux == nil after it. */
+	qlock(&srvstate.lk);
 	sr = s->aux;
 	s->aux = nil;
 	if(sr != nil){
@@ -467,8 +474,6 @@ fsend(Srv *s)
 		rwakeup(&sr->rz);
 		qunlock(&sr->lk);
 	}
-
-	qlock(&srvstate.lk);
 	for(sess = srvstate.sessions; sess != nil; sess = sess->next){
 		prev = nil;
 		w = sess->waithead;
