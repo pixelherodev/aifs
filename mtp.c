@@ -652,6 +652,17 @@ mtpdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 	if(taueff < 0.25f) taueff = 0.25f;
 	if(taueff > 0.70f) taueff = 0.70f;
 	draftvocabrange(ai, s->draftvocab, s->mtpbypass, &pend, &sstart);
+	/* The split classifier (wcls1 on cpu, gpufinalclsrun on gpu) never scores the
+	 * gap, so its slots hold stale or uninitialized values. Poison them once per
+	 * call: nothing rewrites the gap during the draft loop, and the cpu
+	 * distfromlogits path below scans the full row. */
+	if(pend < sstart){
+		float *lg = (float*)s->state.logits.data;
+		u32int i;
+
+		for(i = pend; i < sstart; i++)
+			lg[i] = -1e30f;
+	}
 
 	for(d = 0; d < k; d++){
 		int wantp1 = (!s->mtp_fixed && d + 1 < k && taueff > 0.0f);
