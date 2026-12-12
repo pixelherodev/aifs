@@ -491,7 +491,7 @@ dispatchdetectx86(void)
 			fenv = getenv("AI_FORCE_AVX2");
 			forceavx2 = (fenv != nil && fenv[0] != '\0' && fenv[0] != '0');
 			free(fenv);
-			if(!forceavx2 && (r.bx & (1<<16)) != 0 && (r.bx & (1<<30)) != 0 &&
+			if(!forceavx2 && (r.bx & (1<<16)) != 0 && (r.bx & (1<<17)) != 0 && (r.bx & (1<<30)) != 0 &&
 			   (r.bx & (1<<31)) != 0 && (r.cx & (1<<11)) != 0 &&
 			   (r.cx & (1<<1)) != 0 && (xgetbv0() & 0xE6) == 0xE6)
 				dispatchinitavx512();
