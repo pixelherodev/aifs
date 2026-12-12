@@ -1995,9 +1995,11 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 {
 	P9Conn *p9;
 	SessEntry *reuse = nil, *slot;
+	char rsid[32];
+	struct { char prefix[33]; int nturns; } cpk[MAXCP];
 	char path[64], ctl[64], ts[32];
 	char *clonestr, *prompttext = nil;
-	int i, rest = 0;
+	int ncpk = 0, i, rest = 0;
 
 	qlock(&pool.lk);
 	p9 = nil;
@@ -2019,57 +2021,88 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 	}
 
 	if(reuse != nil){
+		/* Claim and detach under the lock: the entry must never expose the
+		 * conn while the generation is inflight, or an eviction racing the
+		 * turn would close it under our feet. The claim keeps reuse scans
+		 * and eviction off the entry while the RPCs below run unlocked;
+		 * poolrecord reattaches the conn on success. */
 		p9 = reuse->p9;
-		/* Detach at once: the entry must never expose the conn while the
-		 * generation is inflight, or an eviction racing the turn would
-		 * close it under our feet. poolrecord reattaches on success. */
 		reuse->p9 = nil;
+		reuse->inflight = 1;
+		strecpy(rsid, rsid + sizeof(rsid), reuse->sid);
+		qunlock(&pool.lk);
 		if(p9 == nil){
 			p9 = c9dial(aifsaddr);
 			if(p9 == nil){
+				qlock(&pool.lk);
+				{
+					SessEntry *e = poolfindsidlocked(rsid);
+					if(e != nil)
+						e->inflight = 0;
+				}
 				qunlock(&pool.lk);
 				return nil;
 			}
 		}
 		if(hastemp){
-			snprint(path, sizeof(path), "%s/ctl", reuse->sid);
+			snprint(path, sizeof(path), "%s/ctl", rsid);
 			snprint(ctl, sizeof(ctl), "temp %.4f", temp);
 			p9writeall(p9, path, ctl, strlen(ctl));
 		}
-		snprint(path, sizeof(path), "%s/prompt", reuse->sid);
+		snprint(path, sizeof(path), "%s/prompt", rsid);
 		if(p9writeall(p9, path, turns[nturns - 1].text, strlen(turns[nturns - 1].text)) == 0){
-			reuse->inflight = 1;
-			reuse->lastused = ++pool.seq;
-			reuse->turns = realloc(reuse->turns, (reuse->nturns + 1) * sizeof(Turn));
-			reuse->turns[reuse->nturns].role = strdup(turns[nturns - 1].role);
-			reuse->turns[reuse->nturns].text = strdup(turns[nturns - 1].text);
-			reuse->nturns++;
-			strecpy(sidout, sidout + sidcap, reuse->sid);
-			if(debuglog)
-				fprint(2, "[%s] [bridge-debug] pool=reuse sid=%s turns=%d\n", logts(ts, sizeof(ts)), reuse->sid, nturns);
+			qlock(&pool.lk);
+			{
+				/* A concurrent release may have cleared the entry while
+				 * the prompt RPC ran; if it is still ours, book the turn. */
+				SessEntry *e = poolfindsidlocked(rsid);
+				if(e != nil){
+					e->lastused = ++pool.seq;
+					e->turns = realloc(e->turns, (e->nturns + 1) * sizeof(Turn));
+					e->turns[e->nturns].role = strdup(turns[nturns - 1].role);
+					e->turns[e->nturns].text = strdup(turns[nturns - 1].text);
+					e->nturns++;
+				}
+			}
 			qunlock(&pool.lk);
+			/* The sid must be valid for every non-nil return: the caller
+			 * reads %s/response off it before any pool bookkeeping. rsid
+			 * is the local copy, safe even if a concurrent release cleared
+			 * the entry while the prompt RPC ran. */
+			strecpy(sidout, sidout + sidcap, rsid);
+			if(debuglog)
+				fprint(2, "[%s] [bridge-debug] pool=reuse sid=%s turns=%d\n", logts(ts, sizeof(ts)), rsid, nturns);
 			return p9;
 		}
 		/* Stale session (e.g. aifs restarted): drop entry and fall through to cold clone. */
 		if(debuglog)
-			fprint(2, "[%s] [bridge-debug] stale sid=%s (%r), falling back to cold clone\n", logts(ts, sizeof(ts)), reuse->sid);
+			fprint(2, "[%s] [bridge-debug] stale sid=%s (%r), falling back to cold clone\n", logts(ts, sizeof(ts)), rsid);
 		c9close(p9);
-		sessclear(reuse);
+		qlock(&pool.lk);
+		{
+			SessEntry *e = poolfindsidlocked(rsid);
+			if(e != nil)
+				sessclear(e);
+		}
 	}
 
+	/* The reuse scan held the lock; the stale path re-acquires it for the
+	 * sessclear. Drop it once here for every fall-through: dial, clone, and
+	 * the session RPCs below must not serialize the whole pool. */
+	qunlock(&pool.lk);
 	p9 = c9dial(aifsaddr);
-	if(p9 == nil){
-		qunlock(&pool.lk);
+	if(p9 == nil)
 		return nil;
-	}
 
-	if(!ephemeral)
+	if(!ephemeral){
+		qlock(&pool.lk);
 		poolevictlocked(p9, MAXIDLE - 1);
+		qunlock(&pool.lk);
+	}
 
 	clonestr = p9readall(p9, "clone");
 	if(clonestr == nil){
 		c9close(p9);
-		qunlock(&pool.lk);
 		return nil;
 	}
 	{
@@ -2086,14 +2119,12 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 	snprint(ctl, sizeof(ctl), "think %d", think ? 1 : 0);
 	if(p9writeall(p9, path, ctl, strlen(ctl)) < 0){
 		c9close(p9);
-		qunlock(&pool.lk);
 		return nil;
 	}
 	if(hastemp){
 		snprint(ctl, sizeof(ctl), "temp %.4f", temp);
 		if(p9writeall(p9, path, ctl, strlen(ctl)) < 0){
 			c9close(p9);
-			qunlock(&pool.lk);
 			return nil;
 		}
 	}
@@ -2101,7 +2132,6 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 		snprint(path, sizeof(path), "%s/sysprompt", sidout);
 		if(p9writeall(p9, path, sys, strlen(sys)) < 0){
 			c9close(p9);
-			qunlock(&pool.lk);
 			return nil;
 		}
 	}
@@ -2111,19 +2141,27 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 	} else {
 		char matchedcp[9];
 		matchedcp[0] = '\0';
+		qlock(&pool.lk);
 		for(i = pool.ncps - 1; i >= 0; i--){
 			Checkpoint *cp = &pool.cps[i];
-			if(strcmp(cp->sys, sys) == 0 && cp->think == think
+			if(ncpk < MAXCP
+			&& strcmp(cp->sys, sys) == 0 && cp->think == think
 			&& cp->nturns < nturns && cp->nturns >= 2
 			&& strcmp(cp->turns[cp->nturns - 1].role, "model") == 0
 			&& turnsmatch(cp->turns, cp->nturns, turns) < 0){
-				snprint(path, sizeof(path), "%s/ctl", sidout);
-				snprint(ctl, sizeof(ctl), "prefix %s", cp->prefix);
-				if(p9writeall(p9, path, ctl, strlen(ctl)) == 0){
-					rest = cp->nturns;
-					strecpy(matchedcp, matchedcp + sizeof(matchedcp), cp->prefix);
-					break;
-				}
+				strecpy(cpk[ncpk].prefix, cpk[ncpk].prefix + sizeof(cpk[ncpk].prefix), cp->prefix);
+				cpk[ncpk].nturns = cp->nturns;
+				ncpk++;
+			}
+		}
+		qunlock(&pool.lk);
+		for(i = 0; i < ncpk; i++){
+			snprint(path, sizeof(path), "%s/ctl", sidout);
+			snprint(ctl, sizeof(ctl), "prefix %s", cpk[i].prefix);
+			if(p9writeall(p9, path, ctl, strlen(ctl)) == 0){
+				rest = cpk[i].nturns;
+				strecpy(matchedcp, matchedcp + sizeof(matchedcp), cpk[i].prefix);
+				break;
 			}
 		}
 		if(rest == nturns - 1){
@@ -2158,11 +2196,11 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 	if(p9writeall(p9, path, prompttext, strlen(prompttext)) < 0){
 		free(prompttext);
 		c9close(p9);
-		qunlock(&pool.lk);
 		return nil;
 	}
 	free(prompttext);
 
+	qlock(&pool.lk);
 	slot = poolallocslotlocked();
 	if(slot == nil){
 		poolevictlocked(p9, 0);
