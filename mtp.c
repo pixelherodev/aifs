@@ -243,7 +243,7 @@ specaccept(AISession *s, u32int dtok, const SampleDist *q, const SampleDist *p, 
 	float rw[TOPKMAX];
 	int i;
 
-	if(qd > 0.0f && (pd >= qd || rngnextf(s) * qd <= pd))
+	if(qd > 0.0f && (pd >= qd || rngnextf(s) * qd < pd))
 		return 1;
 	for(i = 0; i < p->n; i++){
 		float diff = p->c[i].v - distprob(q, p->c[i].id);
