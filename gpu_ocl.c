@@ -1537,6 +1537,21 @@ gpusessionreset(int sessid)
 		return;
 	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
+	if(gs->evicted){
+		/* Device pointers are NULL while evicted, so zero_dev_buf below
+		 * would no-op and the next restore would resurrect the prior
+		 * conversation's state from hostbuf. Zero the host copies.
+		 * Indices match sessbufs: gdn_state, gdn_conv, pleconv,
+		 * idxkraw, mtpidxkraw. */
+		static const int zidx[5] = { 4, 5, 6, 8, 10 };
+		int j;
+
+		for(j = 0; j < 5; j++)
+			if(gs->hostbuf[zidx[j]] != NULL)
+				memset(gs->hostbuf[zidx[j]], 0, gs->bufsz[zidx[j]]);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
 	zero_dev_buf(gs->gdn_state, gs->statesz);
 	zero_dev_buf(gs->gdn_conv, gs->convsz);
 	zero_dev_buf(gs->pleconv, gs->pleconvsz);
