@@ -431,8 +431,15 @@ scratchinitgdn(AIRunState *st, AI *ai, int maxbatch)
 static int
 scratchinitmoe(AIRunState *st, AI *ai)
 {
+	int w2str = 0;
 	vlong bstr = (((ai->moe_dff + 127) / 128) + 1) * (vlong)sizeof(V3XAct);
+	/* w2lut is only touched on the ACT_V3LUT path, which only D2_5H_K64
+	 * can reach (v3actkind), so that kind yields the exact per-slot stride
+	 * actprepbatch will write. The old fixed 16384 clamp silently overflowed
+	 * neighboring slots once moe_dff >= 2048. */
 	vlong w2luts = (vlong)sizeof(V3ActLut);
+	if(actprepkind(D2_5H_K64, ai->moe_dff, &w2str) == ACT_V3LUT)
+		w2luts = (vlong)w2str;
 
 	st->moe_logits = tensoralloc(F32, MOE_CHUNK, ai->nexperts);
 	st->moe_hb     = tensoralloc(F32, MOE_CHUNK * ai->nexperts_used, ai->moe_dff);
