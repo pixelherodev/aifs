@@ -2630,6 +2630,8 @@ handlegenerate(int fd, HttpReq *req)
 		while((rn = c9read(p9, rfid, off, rbuf, chunk)) > 0){
 			off += rn;
 			streamfeed(&sp, rbuf, rn, emititem, &ec);
+			if(ec.clientgone)
+				break;
 		}
 		streamfinish(&sp, emititem, &ec);
 		free(rbuf);
