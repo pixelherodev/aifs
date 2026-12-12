@@ -2393,6 +2393,7 @@ threadmain(int argc, char **argv)
 	JSONfmtinstall();
 	configparse();
 	configvalidate();
+	v3lutsinit();
 	if(outpath != nil)
 		tokenizerparse();
 	safetensorsinit();
