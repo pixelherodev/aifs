@@ -39,11 +39,19 @@ cachedir(void)
 	char *env;
 
 	env = getenv("XDG_CACHE_HOME");
-	if(env != nil && env[0] != '\0')
-		return smprint("%s/ai", env);
+	if(env != nil && env[0] != '\0'){
+		char *d = smprint("%s/ai", env);
+		free(env);
+		return d;
+	}
+	free(env);
 	env = getenv("HOME");
-	if(env != nil && env[0] != '\0')
-		return smprint("%s/.cache/ai", env);
+	if(env != nil && env[0] != '\0'){
+		char *d = smprint("%s/.cache/ai", env);
+		free(env);
+		return d;
+	}
+	free(env);
 	return strdup("/tmp/ai-cache");
 #else
 	return strdup("/lib/ai/cache");
