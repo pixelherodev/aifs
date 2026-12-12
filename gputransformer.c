@@ -650,6 +650,10 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 		metricstep(0, M_GPUMOE, s, lw, nil, mh.hashot);
 }
 
+/* tid 0 publishes a restore failure here; every thread reads it after the
+ * rendezvous barrier below */
+static int gpurestorefail;
+
 static int
 gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 {
@@ -661,10 +665,18 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 		return 0;
 	if(tid == 0){
 		gpuerrclear();
-		if(gpusessionrestore(s->gpusessid) < 0)
-			return 0;
-		gpuxupload((float*)st->x.data, (int)ai->dmodel, pool.ntokens, 1);
+		__atomic_store_n(&gpurestorefail, gpusessionrestore(s->gpusessid) < 0, __ATOMIC_RELEASE);
+		if(!__atomic_load_n(&gpurestorefail, __ATOMIC_RELAXED))
+			gpuxupload((float*)st->x.data, (int)ai->dmodel, pool.ntokens, 1);
 	}
+	/* Negative knowledge: a bare `return 0` on tid 0 used to strand the
+	 * workers in the first layer barriersync forever. The uniform rendezvous
+	 * lets every thread observe the failure and leave the pool together; the
+	 * caller's gpusessid>0/kcache.data==nil contract turns that into the
+	 * usual clean turn abort. */
+	barriersync(tid, nactive, localsense, nil, &pool.metrics[0].syncgpu);
+	if(__atomic_load_n(&gpurestorefail, __ATOMIC_ACQUIRE))
+		return 0;
 	if(gpumoecacheactive() && ai->nlayers > 0 && ai->layers[0].gate.gpuid > 0 && pool.ntokens <= MOE_CHUNK){
 		int bstride = gpuq8stride(ai->dmodel);
 		int doasyncple = (ai->arch == AQWEN4 && ai->plefd >= 0 && ai->plelayer > 0 && nactive > 1);
