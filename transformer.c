@@ -576,6 +576,9 @@ plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense)
 		actkindv = actkind;
 		memmove(actsv, acts, (ulong)ntokens * sizeof(void*));
 	} else {
+		/* prepact fences xbq8 fills, not reads: slower threads may still
+		 * be inside plekey's matmul when pleval prep overwrites it */
+		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 		actkindv = prepact(lw->pleval.kind, (float*)st->pleemb.data, edim, localq8v, st->xbq8, actsv,
 			tid, nactive, localsense, &pool.metrics[tid].syncnorm);
 	}
