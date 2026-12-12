@@ -78,6 +78,7 @@ struct Session {
 	int id;
 	int ref;
 	int closing;
+	Srv *owner;	/* connection that created it; srvproc closes these when that connection dies */
 
 	AISession session;
 	int first;
@@ -617,6 +618,7 @@ createsession(Srv *srv)
 	s->ref = 1;
 	s->first = 1;
 	s->done = 1;
+	s->owner = srv;
 
 	qlock(&srvstate.lk);
 	s->id = srvstate.nextid++;
@@ -1291,8 +1293,48 @@ static void
 srvproc(void *arg)
 {
 	Srv *s = arg;
+	Session **list;
+	Session *s2;
+	int n, i;
+
 	srv(s);
 	close(s->infd);
+	/* The connection is gone. The bridge only tells us to close a session
+	 * when it evicts it gracefully; on exit or crash it sends nothing, so
+	 * without this the session and its KV cache leak. Collect the owned
+	 * sessions under the lock, taking a ref on each, then close them
+	 * outside it: closesession re-locks and unlinks via freesession, so
+	 * closing while iterating would corrupt the list, and without the
+	 * ref a racing ctl close or eviction could free a session while we
+	 * still hold the pointer. */
+	n = 0;
+	qlock(&srvstate.lk);
+	for(s2 = srvstate.sessions; s2 != nil; s2 = s2->next)
+		if(s2->owner == s)
+			n++;
+	list = nil;
+	if(n > 0){
+		list = emalloc9p(n * sizeof(Session*));
+		i = 0;
+		for(s2 = srvstate.sessions; s2 != nil; s2 = s2->next)
+			if(s2->owner == s){
+				list[i++] = s2;
+				s2->ref++;
+			}
+	}
+	qunlock(&srvstate.lk);
+	for(i = 0; i < n; i++){
+		/* Clear owner first: closesession may not free the session yet (the
+		 * worker can hold a ref), and a lingering session must never match a
+		 * future Srv that reuses this one's address. Drop the collection
+		 * ref last: closesession may already have dropped every other one. */
+		list[i]->owner = nil;
+		closesession(list[i]);
+		qlock(&srvstate.lk);
+		decrefsess(list[i]);
+		qunlock(&srvstate.lk);
+	}
+	free(list);
 	free(s);
 }
 

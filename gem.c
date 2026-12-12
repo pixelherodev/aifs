@@ -1683,6 +1683,7 @@ struct SessEntry {
 	uvlong lastused;
 	Turn *turns;
 	int nturns;
+	P9Conn *p9;
 };
 
 typedef struct Checkpoint Checkpoint;
@@ -1705,6 +1706,8 @@ static struct {
 static void
 sessclear(SessEntry *e)
 {
+	if(e->p9 != nil)
+		c9close(e->p9);
 	free(e->sys);
 	turnsfree(e->turns, e->nturns);
 	memset(e, 0, sizeof(*e));
@@ -1892,10 +1895,11 @@ poolrelease(char *sid)
 		poolcloseidle(sid);
 }
 
-static void
-poolrecord(char *sid, char *modeltext, int *posout, int *cachedout)
+static int
+poolrecord(char *sid, P9Conn *p9, char *modeltext, int *posout, int *cachedout)
 {
 	int closeeph = 0;
+	int owned = 0;
 	char pfx[33];
 	int haspfx = 0;
 	int pos = 0;
@@ -1903,12 +1907,12 @@ poolrecord(char *sid, char *modeltext, int *posout, int *cachedout)
 
 	pfx[0] = '\0';
 	{
-		P9Conn *p9 = c9dial(aifsaddr);
-		if(p9 != nil){
+		P9Conn *sp9 = c9dial(aifsaddr);
+		if(sp9 != nil){
 			char path[64], *ctl;
 			snprint(path, sizeof(path), "%s/ctl", sid);
-			ctl = p9readall(p9, path);
-			c9close(p9);
+			ctl = p9readall(sp9, path);
+			c9close(sp9);
 			if(ctl != nil){
 				char *p = ctl;
 				while(*p != '\0'){
@@ -1954,6 +1958,13 @@ poolrecord(char *sid, char *modeltext, int *posout, int *cachedout)
 				e->turns[e->nturns].text = strdup(modeltext);
 				e->nturns++;
 				e->inflight = 0;
+				/* Hand the conn over under the same lock that clears
+				 * inflight: from here the pool owns it and the caller
+				 * never touches it again. Attaching atomically with the
+				 * release leaves no window where an eviction could
+				 * close the conn and the caller close it too. */
+				e->p9 = p9;
+				owned = 1;
 				e->lastused = ++pool.seq;
 				if(haspfx){
 					Checkpoint *cp;
@@ -1976,6 +1987,7 @@ poolrecord(char *sid, char *modeltext, int *posout, int *cachedout)
 	qunlock(&pool.lk);
 	if(closeeph)
 		poolcloseidle(sid);
+	return owned;
 }
 
 static P9Conn*
@@ -1988,11 +2000,7 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 	int i, rest = 0;
 
 	qlock(&pool.lk);
-	p9 = c9dial(aifsaddr);
-	if(p9 == nil){
-		qunlock(&pool.lk);
-		return nil;
-	}
+	p9 = nil;
 
 	if(!ephemeral){
 		for(i = 0; i < MAXSESSIONS; i++){
@@ -2011,6 +2019,18 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 	}
 
 	if(reuse != nil){
+		p9 = reuse->p9;
+		/* Detach at once: the entry must never expose the conn while the
+		 * generation is inflight, or an eviction racing the turn would
+		 * close it under our feet. poolrecord reattaches on success. */
+		reuse->p9 = nil;
+		if(p9 == nil){
+			p9 = c9dial(aifsaddr);
+			if(p9 == nil){
+				qunlock(&pool.lk);
+				return nil;
+			}
+		}
 		if(hastemp){
 			snprint(path, sizeof(path), "%s/ctl", reuse->sid);
 			snprint(ctl, sizeof(ctl), "temp %.4f", temp);
@@ -2033,7 +2053,14 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 		/* Stale session (e.g. aifs restarted): drop entry and fall through to cold clone. */
 		if(debuglog)
 			fprint(2, "[%s] [bridge-debug] stale sid=%s (%r), falling back to cold clone\n", logts(ts, sizeof(ts)), reuse->sid);
+		c9close(p9);
 		sessclear(reuse);
+	}
+
+	p9 = c9dial(aifsaddr);
+	if(p9 == nil){
+		qunlock(&pool.lk);
+		return nil;
 	}
 
 	if(!ephemeral)
@@ -2152,6 +2179,9 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 		slot->lastused = ++pool.seq;
 		slot->turns = turnsdup(turns, nturns);
 		slot->nturns = nturns;
+		/* No slot->p9 here: the entry must stay p9-free while inflight so
+		 * an eviction cannot close the conn under the caller. poolrecord
+		 * attaches it under the lock that clears inflight. */
 	}
 	qunlock(&pool.lk);
 	return p9;
@@ -2428,7 +2458,7 @@ handlegenerate(int fd, HttpReq *req)
 	SchemaSet ss;
 	Turn *turns = nil;
 	int nturns = 0, tcap = 0, isstream, isfl, iseph, thinkon, incthoughts;
-	int pos = 0, cachedtok = 0, hastemp = 0, dseq;
+	int pos = 0, cachedtok = 0, hastemp = 0, dseq, owned = 0;
 	double temp = 0.0;
 	char *tlevel, *effort, *rawsys, *systxt, *sysvol;
 	char sid[32], ts[32], rpath[64];
@@ -2566,14 +2596,19 @@ handlegenerate(int fd, HttpReq *req)
 	} else {
 		ec.clientgone = 1;
 	}
-	c9close(p9);
 
 	dumpexchange(dseq, req->path, sid, systxt, turns, nturns, ec.thought.p, ec.modeltxt.p);
 	if(ec.clientgone){
+		/* The entry holds no conn reference while inflight, so poolrelease
+		 * cannot close p9; we own it until the check below. */
 		poolrelease(sid);
+		owned = 0;
 	} else {
-		poolrecord(sid, ec.modeltxt.p, &pos, &cachedtok);
+		owned = poolrecord(sid, p9, ec.modeltxt.p, &pos, &cachedtok);
 	}
+
+	if(!owned)
+		c9close(p9);
 
 	if(debuglog)
 		fprint(2, "[%s] [bridge-debug] sid=%s dt=%.2fs pos=%d gone=%d out_len=%ld\n",
