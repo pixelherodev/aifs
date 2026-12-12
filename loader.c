@@ -61,6 +61,7 @@ struct LoadCtx {
 
 	ShardJob jobs[MAXJOBS];
 	int njobs;
+	int unsharded_rr;
 
 	Lock errlk;
 	int err;
@@ -400,7 +401,10 @@ streamreadunsharded(Tensor *out, vlong nbytes)
 		return -1;
 	if(streamensure(nbytes) < 0)
 		return -1;
-	dst = slaballoc(loadctx.njobs % loadctx.nshards, nbytes);
+	/* njobs resets on every staging flush, which would let the early slabs
+	 * absorb every tensor when a 64 MiB window holds fewer than nshards of
+	 * them; a monotonic counter keeps the slabs balanced. */
+	dst = slaballoc(loadctx.unsharded_rr++ % loadctx.nshards, nbytes);
 	out->data = dst;
 	tensorsetd(out);
 	j = &loadctx.jobs[loadctx.njobs++];
