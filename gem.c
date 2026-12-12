@@ -1397,6 +1397,31 @@ findshorthand(StreamParser *sp, char **nameout, long *openlenout)
 	return best;
 }
 
+/* Number of trailing bytes forming an incomplete UTF-8 sequence. A c9read
+ * chunk can end mid-codepoint; holding the partial sequence back lets the
+ * next chunk reassemble it instead of leaking half a codepoint into a
+ * separately-decoded JSON text event. Orphan continuation bytes (no lead)
+ * and invalid leads (0xF8-0xFF) pass through: reassembly cannot fix them
+ * and the consumer's decoder reports them. */
+static long
+utf8holdback(StreamParser *sp)
+{
+	uchar c;
+	long k, need, have;
+
+	k = sp->buf.len;
+	while(k > 0 && (uchar)sp->buf.p[k-1] >= 0x80 && (uchar)sp->buf.p[k-1] < 0xC0)
+		k--;
+	if(k == 0)
+		return 0;
+	c = (uchar)sp->buf.p[k-1];
+	if(c < 0xC0 || c >= 0xF8)
+		return 0;
+	need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+	have = sp->buf.len - k + 1;
+	return have < need ? have : 0;
+}
+
 static long
 findholdback(StreamParser *sp)
 {
@@ -1404,16 +1429,13 @@ findholdback(StreamParser *sp)
 	long tlen, hold;
 	int i;
 
-	/* A c9read chunk can end mid-sentinel: hold back a trailing 0xEE or
-	 * 0xEE 0x80 so the next chunk reassembles the 3-byte marker instead
-	 * of leaking partial UTF-8 into the text stream. Check the 2-byte
-	 * prefix first; a lone trailing 0xEE covers the 1-byte partial. */
+	/* Hold back any trailing incomplete UTF-8 sequence so a chunk boundary mid-codepoint reassembles. */
 	hold = -1;
-	if(sp->buf.len >= 2 && (uchar)sp->buf.p[sp->buf.len - 2] == 0xEE
-	&& (uchar)sp->buf.p[sp->buf.len - 1] == 0x80)
-		hold = sp->buf.len - 2;
-	else if(sp->buf.len >= 1 && (uchar)sp->buf.p[sp->buf.len - 1] == 0xEE)
-		hold = sp->buf.len - 1;
+	{
+		long u = utf8holdback(sp);
+		if(u > 0)
+			hold = sp->buf.len - u;
+	}
 
 	lt = strrchr(sp->buf.p, '<');
 	if(lt == nil)
@@ -1481,12 +1503,17 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 					sp->state = STTEXT;
 					continue;
 				}
-				/* Hold back the last two bytes: a 3-byte marker split across
-				 * chunk boundaries leaves 1-2 of its bytes at the tail. */
-				if(sp->buf.len > 2){
-					long safe = sp->buf.len - 2;
-					emit(ctx, EVTHOUGHT, sp->buf.p, safe);
-					bufconsume(&sp->buf, safe);
+				/* Hold back any trailing incomplete UTF-8 sequence so a chunk
+				 * boundary mid-codepoint reassembles instead of leaking. */
+				{
+					long safe = sp->buf.len;
+					long u = utf8holdback(sp);
+					if(u > 0)
+						safe -= u;
+					if(safe > 0){
+						emit(ctx, EVTHOUGHT, sp->buf.p, safe);
+						bufconsume(&sp->buf, safe);
+					}
 				}
 				break;
 			}
