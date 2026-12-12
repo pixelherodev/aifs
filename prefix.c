@@ -6,7 +6,6 @@
 enum {
 	NPCACHE = 4,
 	MINDISKCACHETOK = 512,
-	MAXDISKCACHETOK = 98304,
 };
 
 typedef struct PrefixCache PrefixCache;
@@ -569,8 +568,8 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 	char *path;
 	int fd;
 
-	if(s->pos < MINDISKCACHETOK || s->pos > MAXDISKCACHETOK){
-		fprint(2, "aifs: prefix save skipped: pos %ud outside [%d, %d] tokens\n", s->pos, MINDISKCACHETOK, MAXDISKCACHETOK);
+	if(s->pos < MINDISKCACHETOK){
+		fprint(2, "aifs: prefix save skipped: pos %ud below %d tokens\n", s->pos, MINDISKCACHETOK);
 		return nil;
 	}
 	path = prefixcachepath(h1, h2, 1);
