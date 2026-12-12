@@ -1245,7 +1245,7 @@ static const char *ocl_source =
 "\n"
 "#define GR_Q4_BLK16(W, ROWBASE, BI, DGRP, LOG5, LQ4P, LX, LD, NT, LID, ACC0, ACC1) \\\n"
 "    do { \\\n"
-"        __global const uchar *_bp = (W) + ((ROWBASE) + (ulong)(BI)) * 544UL; \\\n"
+"        __global const uchar *_bp = (W) + ((ROWBASE) + (ulong)(BI)) * 1056UL; \\\n"
 "        float _wscale = (DGRP) * (LOG5)[_bp[LID]]; \\\n"
 "        uchar _subb = _bp[16 + (LID)]; \\\n"
 "        __global const uchar4 *_qp = (__global const uchar4*)(_bp + 32); \\\n"
