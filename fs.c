@@ -909,11 +909,9 @@ struct CtlCmd {
 	char* (*fn)(Session*, Cmdbuf*, int*);
 };
 
-static char*
-ctlreset(Session *s, Cmdbuf *cb, int *doclose)
+static void
+resetsession(Session *s)
 {
-	USED(cb);
-	USED(doclose);
 	aisessionreset(&s->session);
 	s->first = 1;
 	s->turn = 0;
@@ -926,6 +924,14 @@ ctlreset(Session *s, Cmdbuf *cb, int *doclose)
 	s->metricsbuf = nil;
 	free(s->lastturnsnap);
 	s->lastturnsnap = nil;
+}
+
+static char*
+ctlreset(Session *s, Cmdbuf *cb, int *doclose)
+{
+	USED(cb);
+	USED(doclose);
+	resetsession(s);
 	return nil;
 }
 
@@ -1474,6 +1480,13 @@ runturn(Session *s, char *pbuf)
 		qlock(&srvstate.lk);
 		if(ret != PREFILLABORT)
 			respappend(s, "error: prefill failed\n", 22);
+		else {
+			/* chunks before the abort already wrote KV and the recurrent
+			 * state; only a full reset keeps the session consistent */
+			resetsession(s);
+			respappend(s, "session reset after aborted prefill\n", 36);
+		}
+		s->prefill = 0;
 		s->done = 1;
 		s->generating = 0;
 		drainwaiters(s);
