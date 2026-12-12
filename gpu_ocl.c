@@ -1583,10 +1583,17 @@ gpusessionfree(int sessid)
 	bufs[6] = gs->pleconv;
 	bufs[7] = gs->idxkblk; bufs[8] = gs->idxkraw;
 	bufs[9] = gs->mtpidxkblk; bufs[10] = gs->mtpidxkraw; bufs[11] = gs->mtpidxkrawbak;
-	for(i = 0; i < 12; i++)
+	for(i = 0; i < 12; i++){
 		if(bufs[i])
 			clReleaseMemObject(bufs[i]);
-	gpuvrambytes -= gs->vrambytes;
+		if(gs->hostbuf[i])
+			free(gs->hostbuf[i]);
+	}
+	/* An evicted session already had its VRAM subtracted at eviction
+	 * time; subtracting it again here would drive gpuvrambytes negative
+	 * and make future allocations overcommit. */
+	if(!gs->evicted)
+		gpuvrambytes -= gs->vrambytes;
 	memset(gs, 0, sizeof(*gs));
 	pthread_mutex_unlock(&gpulock);
 }
