@@ -469,7 +469,7 @@ gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int 
 		bstride = (int)(((dim + 127) >> 7) * (vlong)sizeof(V3XAct));
 	hasshared = (lw->sharedw1.gpuid > 0 && lw->sharedw3.gpuid > 0 && lw->shared_w2.gpuid > 0);
 	mh.s = s;
-	mh.layer = layer;
+	mh.layer = ismtp ? (int)ai->nlayers + layer : layer;
 	mh.ismtp = ismtp;
 	mh.cnt = cnt;
 	mh.hashot = 0;
