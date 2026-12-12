@@ -19,6 +19,7 @@ struct MoeCtx {
 	int w2ak;
 	int w2str;
 	int w2fused;
+	int w2fusedok;
 	uchar *actbuf;
 	float *dst;
 	int doshared;
@@ -350,7 +351,7 @@ moew13(MoeCtx *c)
 	int u, expert;
 
 	c->w2fused = (c->cnt > 1 && st->moe_nu >= 2 * c->nactive &&
-		c->lw->ew1[0].shards == nil && c->w2ak == ACT_V3Q8 && (c->moedim & 127) == 0);
+		c->lw->ew1[0].shards == nil && c->w2fusedok && (c->moedim & 127) == 0);
 	if(c->doshared && c->lw->sharedw1.data != nil && c->b->sharedr1 > c->b->sharedr0){
 		Tensor sw1s = tensorshard(&c->lw->sharedw1, c->tid, c->b->sharedr0, c->b->sharedr1);
 		Tensor sw3s = tensorshard(&c->lw->sharedw3, c->tid, c->b->sharedr0, c->b->sharedr1);
@@ -508,6 +509,7 @@ moectxinit(MoeCtx *c, AISession *s, LayerWeights *lw, float *dst, int doshared,
 	int tid, int nactive, int *localsense)
 {
 	AI *ai = s->ai;
+	int i;
 
 	memset(c, 0, sizeof(*c));
 	c->s = s;
@@ -519,6 +521,15 @@ moectxinit(MoeCtx *c, AISession *s, LayerWeights *lw, float *dst, int doshared,
 	c->nused = (int)ai->nexperts_used;
 	c->actkind = actprepkind(lw->ew1[0].kind, c->dim, &c->actstride);
 	c->w2ak = (lw->ew2 != nil) ? actprepkind(lw->ew2[0].kind, c->moedim, &c->w2str) : ACT_NONE;
+	/* moew13 preps every expert's activations as one ACT_V3Q8 block when
+	 * w2fused is set and moew2 then skips its own prep; a layer mixing ew2
+	 * act formats (e.g. Q4_K128 + D2_5H_K64) would read buffers that were
+	 * never written, so fusion requires every expert to agree. */
+	c->w2fusedok = (lw->ew2 != nil);
+	for(i = 0; i < (int)ai->nexperts && c->w2fusedok; i++){
+		int s = 0;
+		c->w2fusedok = (actprepkind(lw->ew2[i].kind, c->moedim, &s) == ACT_V3Q8);
+	}
 	c->dst = dst;
 	c->doshared = doshared;
 	c->tid = tid;
