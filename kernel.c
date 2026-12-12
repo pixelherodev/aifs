@@ -281,8 +281,16 @@ float
 fastexpf(float x)
 {
 	float z, fn, r, p, scale;
-	long emu;
+	u32int emu;
 
+	/* Negative knowledge: without the upper clamp, fn+127 crosses 255 and
+	 * the exponent bits spill into the sign bit, so exp flips negative for
+	 * x >~ 89; the silu caller divides by 1+fastexpf(-v) and blows up. */
+	if(x > 88.0f){
+		emu = 0x7F800000; /* +inf */
+		memmove(&scale, &emu, sizeof scale);
+		return scale;
+	}
 	if(x < -88.0f)
 		return 0.0f;
 
@@ -292,8 +300,8 @@ fastexpf(float x)
 
 	p = 1.0f + r * (0.69314718f + r * (0.24022651f + r * (0.05550411f + r * 0.00961812f)));
 
-	emu = ((long)fn + 127) << 23;
-	scale = *(float*)&emu;
+	emu = (u32int)(((long)fn + 127) << 23);
+	memmove(&scale, &emu, sizeof scale);
 
 	return p * scale;
 }
