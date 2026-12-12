@@ -948,6 +948,8 @@ ctlmtp(Session *s, Cmdbuf *cb, int *doclose)
 	USED(doclose);
 	if(n < 0 || n > MTP_MAX_DRAFT)
 		return "mtp out of range";
+	if(s->session.mtp_k == 0 && n > 0 && s->session.pos > 0)
+		return "mtp cannot be enabled after prefill";
 	s->session.mtp_k = n;
 	return nil;
 }
