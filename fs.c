@@ -956,6 +956,9 @@ static char*
 ctlsysprompt(Session *s, Cmdbuf *cb, int *doclose)
 {
 	USED(doclose);
+	/* CTL_IDLE: turnprefill reads config.sysprompt without srvstate.lk,
+	 * so the free/swap must not race a running turn — the same idle
+	 * check the Qsysprompt write path already applies. */
 	free(s->session.config.sysprompt);
 	s->session.config.sysprompt = strdup(cb->f[1]);
 	return nil;
@@ -1072,7 +1075,7 @@ static CtlCmd ctlcmds[] = {
 	{ "maxsteps",  CTL_LOCK,          2, "usage: maxsteps n",    ctlmaxsteps },
 	{ "maxctx",    CTL_LOCK|CTL_IDLE, 2, "usage: maxctx n",      ctlmaxctx },
 	{ "mtp",       CTL_LOCK|CTL_IDLE, 2, "usage: mtp k",         ctlmtp },
-	{ "sysprompt", CTL_LOCK,          2, "usage: sysprompt text", ctlsysprompt },
+	{ "sysprompt", CTL_LOCK|CTL_IDLE, 2, "usage: sysprompt text", ctlsysprompt },
 	{ "think",     CTL_LOCK,          2, "usage: think 0|1",     ctlthink },
 	{ "temp",      CTL_LOCK,          2, "usage: temp f",        ctltemp },
 	{ "topp",      CTL_LOCK,          2, "usage: topp f",        ctltopp },
