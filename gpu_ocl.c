@@ -4442,6 +4442,7 @@ clsargmaxreduce(int na, int nb, int r0b, int ntok, int wantp1, int *argmaxout, f
 	ClArg ma[] = { AMEM(o1), AINT(na), AINT(r0a), AMEM(o2), AINT(nb), AINT(r0b), AMEM(dev_rmax), AMEM(dev_ridx) };
 	cl_int err;
 
+	assert(ntok <= 16);
 	cllaunch(k_logits_max, "logits_reduce_max", 2, gsz, lsz, ma, 8, NULL);
 	if(wantp1 && ntok == 1){
 		size_t pgsz = (size_t)nparts * 256, plsz = 256;
@@ -4492,6 +4493,7 @@ clstopkreduce(int na, int nb, int r0b, int ntok, float *topkv, int *topki)
 	ClArg ma[] = { AMEM(o1), AINT(na), AINT(r0a), AMEM(o2), AINT(nb), AINT(r0b), AMEM(dev_rmax), AMEM(dev_ridx) };
 	cl_int err;
 
+	assert(ntok <= 16);
 	cllaunch(klogitstopk, "logitsreducetopk", 2, gsz, lsz, ma, 8, NULL);
 	err = clEnqueueReadBuffer(gpuq, dev_rmax, CL_FALSE, 0, ncand * sizeof(float), topkv, 0, NULL, NULL);
 	err |= clEnqueueReadBuffer(gpuq, dev_ridx, CL_TRUE, 0, ncand * sizeof(int), topki, 0, NULL, NULL);
