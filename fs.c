@@ -1021,23 +1021,18 @@ static char*
 ctlprefix(Session *s, Cmdbuf *cb, int *doclose)
 {
 	u64int h1, h2;
-	int busy;
 
 	USED(doclose);
 	if(strlen(cb->f[1]) != 32 || parsehex64(cb->f[1], &h1) < 0 || parsehex64(cb->f[1] + 16, &h2) < 0)
 		return "usage: prefix 32hexchars";
-	qlock(&srvstate.lk);
-	busy = s->closing || s->generating || s->pending;
-	qunlock(&srvstate.lk);
-	if(busy)
-		return "session busy";
+	/* dispatch holds srvstate.lk for the whole handler and CTL_IDLE has
+	 * already rejected closing/busy sessions, so the load cannot race a
+	 * prompt write starting a turn underneath it */
 	if(prefixloadhash(&s->session, h1, h2, nil, 0) <= 0)
 		return "prefix not found";
-	qlock(&srvstate.lk);
 	s->first = 0;
 	s->turnh1 = h1;
 	s->turnh2 = h2;
-	qunlock(&srvstate.lk);
 	fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
 	return nil;
 }
@@ -1083,7 +1078,7 @@ static CtlCmd ctlcmds[] = {
 	{ "topp",      CTL_LOCK,          2, "usage: topp f",        ctltopp },
 	{ "topk",      CTL_LOCK,          2, "usage: topk n",        ctltopk },
 	{ "reppen",    CTL_LOCK,          2, "usage: reppen f",      ctlreppen },
-	{ "prefix",    0,                 2, "usage: prefix 32hexchars", ctlprefix },
+	{ "prefix",    CTL_LOCK|CTL_IDLE, 2, "usage: prefix 32hexchars", ctlprefix },
 	{ "close",     0,                 1, nil,                    ctlclose },
 	{ "destroy",   0,                 1, nil,                    ctlclose },
 };

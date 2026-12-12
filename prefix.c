@@ -52,6 +52,7 @@ struct PrefixDiskHdr {
 };
 
 static struct {
+	QLock lk;
 	int nfull;
 	AISessionSnapshot *tmpl;
 	char *modelpath;
@@ -519,8 +520,8 @@ prefixfindslot(u64int h1, u64int h2, char *key, ulong keylen)
 	return nil;
 }
 
-int
-prefixloadhash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
+static int
+prefixloadhashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 {
 	PrefixCache *pc;
 	AI *ai = s->ai;
@@ -546,6 +547,20 @@ prefixloadhash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 	}
 
 	return prefixreaddisk(nil, s, h1, h2, nil, 0);
+}
+
+int
+prefixloadhash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
+{
+	int hit;
+
+	/* tmpl scratch buffers and the slot table are process-wide: ctl prefix
+	 * loads arrive under srvstate.lk, turnprefill loads arrive without it,
+	 * and both mutate the same state */
+	qlock(&pstore.lk);
+	hit = prefixloadhashbody(s, h1, h2, key, keylen);
+	qunlock(&pstore.lk);
+	return hit;
 }
 
 int
@@ -641,8 +656,8 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 	return path;
 }
 
-char*
-prefixsavehash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
+static char*
+prefixsavehashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 {
 	PrefixCache *pc;
 	AI *ai = s->ai;
@@ -692,6 +707,17 @@ prefixsavehash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 	}
 	pc->lastused = ++pstore.gen;
 	return prefixwritedisk(s, h1, h2, key, keylen, &pc->snap, pc->kv, pc->mtpkv);
+}
+
+char*
+prefixsavehash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
+{
+	char *path;
+
+	qlock(&pstore.lk);
+	path = prefixsavehashbody(s, h1, h2, key, keylen);
+	qunlock(&pstore.lk);
+	return path;
 }
 
 void
