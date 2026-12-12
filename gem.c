@@ -2059,6 +2059,8 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 				if(e != nil){
 					e->lastused = ++pool.seq;
 					e->turns = realloc(e->turns, (e->nturns + 1) * sizeof(Turn));
+					if(e->turns == nil)
+						sysfatal("poolacquire: oom");
 					e->turns[e->nturns].role = strdup(turns[nturns - 1].role);
 					e->turns[e->nturns].text = strdup(turns[nturns - 1].text);
 					e->nturns++;
