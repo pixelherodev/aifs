@@ -63,6 +63,7 @@ sessionbaseinit(AISession *s, AI *ai, AISessionConfig *cfg)
 	s->ai = ai;
 	if(cfg != nil)
 		s->config = *cfg;
+	s->maxseq = (int)ai->maxseq;
 	rngseed(s);
 	plehistreset(s);
 }
