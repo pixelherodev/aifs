@@ -138,6 +138,8 @@ void gdnchunk_avx512(float *S, float *q, float *k, float *v, float *y, vlong dk,
 void vecaddscaled_avx512(float *dst, float *src, int n, float scale);
 void attndotkv8gqa_avx512(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
 void attnacckv4gqa_avx512(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
+void cattndotkv8gqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
+void cattnacckv4gqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
 extern const float kv4lut[16];
 float vecsumsqf32_avx512(Tensor *src);
 void vecaddf32_avx512(Tensor *dst, Tensor *src);

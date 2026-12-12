@@ -420,6 +420,27 @@ attnscoresoftmax(float *sp, float *ml, float *op, int valid, int npos, int heads
 	ml[1] = lold + csum;
 }
 
+/* The AVX2/AVX512 GQA kernels stride query groups of 4 (the AVX512
+ * accumulator over 2) and silently drop any remainder, so ragged nq must
+ * take the scalar kernels; one (nq & 3) test covers both. */
+static void
+attndotgqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale)
+{
+	if((nq & 3) != 0)
+		cattndotkv8gqa(scores, qs, kbase, nq, npos, dhead, scale);
+	else
+		kernels.attndotkv8gqa(scores, qs, kbase, nq, npos, dhead, scale);
+}
+
+static void
+attnaccgqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead)
+{
+	if((nq & 3) != 0)
+		cattnacckv4gqa(outs, vbase, probs, nq, npos, dhead);
+	else
+		kernels.attnacckv4gqa(outs, vbase, probs, nq, npos, dhead);
+}
+
 static void
 attntile(AttnCtx *c, int boff, int bntok, int kvlen, int chunk, int nchunks, int task,
 	float *scores, float *to, float *tml)
@@ -446,7 +467,7 @@ attntile(AttnCtx *c, int boff, int bntok, int kvlen, int chunk, int nchunks, int
 	}
 
 	cycles(&t2);
-	kernels.attndotkv8gqa(scores, qs, (uchar*)c->kcache->data + slot * KVKROWBYTES(c->headsize),
+	attndotgqa(scores, qs, (uchar*)c->kcache->data + slot * KVKROWBYTES(c->headsize),
 		nq, npos, c->headsize, invsqrt);
 	cycles(&t3);
 	pool.metrics[c->tid].cyclesattndot += (t3 - t2);
@@ -461,7 +482,7 @@ attntile(AttnCtx *c, int boff, int bntok, int kvlen, int chunk, int nchunks, int
 	cycles(&t2);
 	pool.metrics[c->tid].cyclesattnsm += (t2 - t3);
 
-	kernels.attnacckv4gqa(os, (uchar*)c->vcache->data + slot * KVVROWBYTES(c->headsize),
+	attnaccgqa(os, (uchar*)c->vcache->data + slot * KVVROWBYTES(c->headsize),
 		scores, nq, npos, c->headsize);
 	cycles(&t3);
 	pool.metrics[c->tid].cyclesattnacc += (t3 - t2);
@@ -678,12 +699,12 @@ attnsparsetile(AttnCtx *c, int tok, int nblk, int nsel, int nvis, int chunk, int
 		qs[g] = (float*)c->st->q.data + (vlong)tok * c->qdim + (vlong)h * c->headsize;
 		os[g] = uto + (vlong)h * c->headsize;
 	}
-	kernels.attndotkv8gqa(scores, qs, kbuf, c->gqa, npos, c->headsize, invsqrt);
+	attndotgqa(scores, qs, kbuf, c->gqa, npos, c->headsize, invsqrt);
 	for(g = 0; g < c->gqa; g++){
 		h = kvh * c->gqa + g;
 		attnscoresoftmax(scores + (vlong)g * npos, utml + 2 * h, os[g], npos, npos, c->headsize, direct);
 	}
-	kernels.attnacckv4gqa(os, vbuf, scores, c->gqa, npos, c->headsize);
+	attnaccgqa(os, vbuf, scores, c->gqa, npos, c->headsize);
 }
 
 static void
