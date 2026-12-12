@@ -767,6 +767,7 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft)
 	s->mtp_qtail = 0;
 	for(d = 0; d < ndraft; d++){
 		int accepted;
+		s->mtp_drafted_pos[d]++;
 		if(stochastic){
 			SampleDist pdist;
 			if(usegputopk)
@@ -806,8 +807,6 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft)
 	/* Do not commit accepted EOS/imend into KV/DeltaNet state (matches non-MTP). */
 	ncommit = hiteos ? (nacc - 1) : nacc;
 
-	for(d = 0; d < ndraft; d++)
-		s->mtp_drafted_pos[d]++;
 	s->mtp_drafted += ndraft;
 	s->mtp_accepted += nacc;
 	if(ndraft > 0)
