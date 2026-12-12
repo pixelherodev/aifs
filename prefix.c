@@ -425,19 +425,36 @@ prefixreaddisk(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *key, u
 	if(path == nil)
 		return 0;
 	fd = open(path, OREAD);
-	free(path);
-	if(fd < 0)
+	if(fd < 0){
+		fprint(2, "aifs: prefix load %016llux%016llux miss: no disk snapshot (%r)\n", h1, h2);
+		free(path);
 		return 0;
+	}
+	free(path);
 
-	if(readnbytes(fd, &hdr, sizeof(hdr)) < 0 || !prefixcheckhdr(&hdr, s->ai, h1, h2, keylen)){
+	if(readnbytes(fd, &hdr, sizeof(hdr)) < 0){
+		fprint(2, "aifs: prefix load %016llux%016llux miss: header read failed (%r)\n", h1, h2);
+		close(fd);
+		return 0;
+	}
+	if(!prefixcheckhdr(&hdr, s->ai, h1, h2, keylen)){
+		fprint(2, "aifs: prefix load %016llux%016llux miss: header mismatch (magic %.8s pos %ud mtppos %ud syslen %llux)\n",
+			h1, h2, hdr.magic, hdr.pos, hdr.mtppos, hdr.syslen);
 		close(fd);
 		return 0;
 	}
 	if(keylen > 0){
 		disksys = malloc(keylen + 1);
-		if(disksys == nil || readnbytes(fd, disksys, keylen) < 0 || memcmp(disksys, key, keylen) != 0){
+		if(disksys == nil || readnbytes(fd, disksys, keylen) < 0){
+			fprint(2, "aifs: prefix load %016llux%016llux miss: sysprompt read failed (%r)\n", h1, h2);
 			free(disksys);
 			close(fd);
+			return 0;
+		}
+		if(memcmp(disksys, key, keylen) != 0){
+			free(disksys);
+			close(fd);
+			fprint(2, "aifs: prefix load %016llux%016llux miss: sysprompt mismatch\n", h1, h2);
 			return 0;
 		}
 		disksys[keylen] = '\0';
@@ -445,6 +462,7 @@ prefixreaddisk(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *key, u
 	/* Stream directly into session buffers to avoid Plan 9's 2 GiB malloc cap. */
 	prefixkvdims(s->ai, hdr.pos, hdr.mtppos, &kvbytes, &mtpkvbytes);
 	if(prefixreadpayload(fd, s, &hdr, kvbytes, mtpkvbytes) < 0){
+		fprint(2, "aifs: prefix load %016llux%016llux miss: payload read failed (%r)\n", h1, h2);
 		free(disksys);
 		close(fd);
 		return 0;
@@ -467,6 +485,7 @@ prefixreaddisk(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *key, u
 		prefixslotfill(pc, s, h1, h2, disksys, keylen, kvbytes, mtpkvbytes);
 	else
 		free(disksys);
+	fprint(2, "aifs: prefix load %016llux%016llux hit: %ud tokens from disk\n", h1, h2, s->pos);
 	return 1;
 }
 
@@ -517,6 +536,7 @@ prefixloadhash(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 				gpu.snapkvrestore(s, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
 			else
 				prefixkvcopy(s, pc, 0);
+			fprint(2, "aifs: prefix load %016llux%016llux hit: %ud tokens from memory\n", h1, h2, pc->snap.pos);
 			return 1;
 		}
 		pc = prefixpickslot();
@@ -549,8 +569,10 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 	char *path;
 	int fd;
 
-	if(s->pos < MINDISKCACHETOK || s->pos > MAXDISKCACHETOK)
+	if(s->pos < MINDISKCACHETOK || s->pos > MAXDISKCACHETOK){
+		fprint(2, "aifs: prefix save skipped: pos %ud outside [%d, %d] tokens\n", s->pos, MINDISKCACHETOK, MAXDISKCACHETOK);
 		return nil;
+	}
 	path = prefixcachepath(h1, h2, 1);
 	if(path == nil)
 		return nil;

@@ -1388,8 +1388,10 @@ turnsaveprefix(Session *s, char *pbuf, vlong ngen)
 	}
 	snappath = prefixsavehash(&s->session, s->turnh1, s->turnh2, nil, 0);
 	if(snappath != nil){
-		if(s->lastturnsnap != nil && strcmp(s->lastturnsnap, snappath) != 0)
+		if(s->lastturnsnap != nil && strcmp(s->lastturnsnap, snappath) != 0){
+			fprint(2, "aifs: dropping superseded turn snapshot %s\n", s->lastturnsnap);
 			remove(s->lastturnsnap);
+		}
 		free(s->lastturnsnap);
 		s->lastturnsnap = snappath;
 	}
