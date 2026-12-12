@@ -806,7 +806,7 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 	u32int magic, ver;
 	int l;
 
-	if(preadfull(fd, hdr, 4096, 0) < 0){
+	if(loadpread(fd, hdr, 4096, 0) < 0){
 		werrstr("%s", loadctx.errbuf);
 		return -1;
 	}
@@ -938,7 +938,7 @@ loadvocab(AI *ai, int fd, vlong fsz, vlong *vszout)
 		werrstr("sbrk64 failed allocating %lld bytes for vocab", vsz);
 		return -1;
 	}
-	if(preadfull(fd, ai->buf, vsz, 4096) < 0){
+	if(loadpread(fd, ai->buf, vsz, 4096) < 0){
 		werrstr("%s", loadctx.errbuf);
 		return -1;
 	}
