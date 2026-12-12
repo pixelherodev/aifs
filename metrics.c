@@ -58,7 +58,7 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 {
 	AI *ai;
 	vlong w1, dt = 0;
-	int cnt, nch, nch8, t;
+	int cnt, nch, nch8, nch32, t;
 
 	if(tid != 0)
 		return;
@@ -71,6 +71,8 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 	cnt = pool.ntokens;
 	nch = (cnt + GEMM_CHUNK - 1) / GEMM_CHUNK;
 	nch8 = (cnt + 7) / 8;
+	/* the q8 gemm switches to 32-token slices at ntok >= 16 */
+	nch32 = (cnt >= 16) ? ((cnt + 31) / 32) : nch8;
 
 	switch(phase){
 	case M_EMBED:
@@ -170,7 +172,7 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 		vlong cstate = (vlong)(ai->linear_kernel - 1) * ai->linear_conv_dim * sizeof(float);
 		vlong sbytes = (vlong)ai->linear_nvheads * ai->linear_d_v * ai->linear_d_v * sizeof(float);
 		pool.wall.gpugdn += dt;
-		pool.wall.bytesgpugdn += (vlong)nch8 * (tbytes(&lw->in_proj_qkv) + tbytes(&lw->in_proj_z) + tbytes(&lw->out_proj)) + (vlong)cnt * auxb;
+		pool.wall.bytesgpugdn += (vlong)nch32 * (tbytes(&lw->in_proj_qkv) + tbytes(&lw->in_proj_z) + tbytes(&lw->out_proj)) + (vlong)cnt * auxb;
 		pool.wall.bytesgpugdnstate += (vlong)cnt * 2 * (cstate + sbytes);
 		if(pool.verify_mode)
 			pool.wall.bytesgpugdnstate += 2 * (cstate + sbytes);
@@ -181,7 +183,7 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 			hcbytes(&lw->attnhc) + hcbytes(&lw->mlphc) + ropenormbytes(ai, lw);
 		vlong kvb = 0;
 		pool.wall.gpuattn += dt;
-		pool.wall.bytesgpuattn += (vlong)nch8 * (tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) + tbytes(&lw->wo)) + (vlong)cnt * auxb;
+		pool.wall.bytesgpuattn += (vlong)nch32 * (tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) + tbytes(&lw->wo)) + (vlong)cnt * auxb;
 		for(t = 0; t < cnt; t++)
 			kvb += (vlong)ai->nkvheads * (pool.startpos + t + 1) * (ai->krowb + ai->vrowb);
 		pool.wall.bytesgpukv += kvb;
