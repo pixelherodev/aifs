@@ -1484,7 +1484,7 @@ runturn(Session *s, char *pbuf)
 			/* chunks before the abort already wrote KV and the recurrent
 			 * state; only a full reset keeps the session consistent */
 			resetsession(s);
-			respappend(s, "session reset after aborted prefill\n", 36);
+			fprint(2, "aifs: prefill aborted; session reset\n");
 		}
 		s->prefill = 0;
 		s->done = 1;
