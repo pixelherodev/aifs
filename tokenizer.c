@@ -484,31 +484,47 @@ vocablookup(AI *ai, char *s)
 static int
 tbpechunk(AI *ai, Chunk *c, u32int *out, int maxout)
 {
-	u32int tokbuf[512], targetid, besttarget;
+	u32int stacktok[512], *tokbuf;
+	u32int targetid, besttarget;
 	int i, ntok, minrank, minidx, rank;
-	uchar *src;
+	uchar *src, *alloc = nil;
 
 	assert(ai != nil && c != nil && out != nil);
 	assert(maxout > 0);
 
-	if(c->len > nelem(tokbuf)){
-		werrstr("chunk length exceeds maximum tokenization buffer size");
-		return -1;
-	}
-
 	src = (uchar*)c->p;
+
+	/* Chunks past the stack buffer are real input (long unpunctuated
+	 * CJK or identifier runs), not a pathological case: one heap
+	 * block covers the token buffer (4 bytes per source byte) and
+	 * the UTF-8 encode buffer (2 bytes per source byte + NUL). */
+	if(c->len > nelem(stacktok)){
+		alloc = malloc((ulong)c->len * 6 + 1);
+		if(alloc == nil){
+			werrstr("out of memory for tokenization buffer");
+			return -1;
+		}
+		tokbuf = (u32int*)alloc;
+	} else
+		tokbuf = stacktok;
 
 	if(ai->pretokflags & PRETOK_BYTE_LEVEL){
 		if(ai->pretokflags & PRETOK_IGNORE_MERGES){
-			char enc[1025], *ep;
+			char stackenc[1025], *enc, *ep;
 			u32int wholeid;
 
+			if(alloc != nil)
+				enc = (char*)(alloc + (ulong)c->len * 4);
+			else
+				enc = stackenc;
 			ep = enc;
 			for(i = 0; i < c->len; i++)
 				ep += runetochar(ep, &bytetorune[src[i]]);
 			*ep = '\0';
 			wholeid = vocablookup(ai, enc);
 			if(wholeid != (u32int)-1){
+				if(alloc != nil)
+					free(alloc);
 				out[0] = wholeid;
 				return 1;
 			}
@@ -546,12 +562,16 @@ tbpechunk(AI *ai, Chunk *c, u32int *out, int maxout)
 
 	if(ntok > maxout){
 		werrstr("output buffer overflow during chunk BPE merge");
+		if(alloc != nil)
+			free(alloc);
 		return -1;
 	}
 
 	for(i = 0; i < ntok; i++)
 		out[i] = tokbuf[i];
 
+	if(alloc != nil)
+		free(alloc);
 	return ntok;
 }
 
