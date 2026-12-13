@@ -68,6 +68,17 @@ sessionbaseinit(AISession *s, AI *ai, AISessionConfig *cfg)
 	plehistreset(s);
 }
 
+/* cols is int across the aiomem interface; reject rather than truncate
+ * silently — a wrapped column count corrupts every stride derived
+ * from it. */
+static int
+sessioncols(vlong bytes)
+{
+	if(bytes > 0x7fffffff)
+		sysfatal("aiomem column count %lld overflows int", bytes);
+	return (int)bytes;
+}
+
 static int
 sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 {
@@ -80,19 +91,19 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 
 	s->kcache.kind = I8;
 	s->kcache.rows = (nfull > 0 ? nfull : 1);
-	s->kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->krowb);
+	s->kcache.cols = sessioncols((vlong)ai->nkvheads * ai->maxseq * ai->krowb);
 	s->vcache.kind = I8;
 	s->vcache.rows = (nfull > 0 ? nfull : 1);
-	s->vcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->vrowb);
+	s->vcache.cols = sessioncols((vlong)ai->nkvheads * ai->maxseq * ai->vrowb);
 
 	if(nlinear > 0){
 		vlong dk = ai->linear_d_v;
 		s->state.gdn_state.kind = F32;
 		s->state.gdn_state.rows = nlinear;
-		s->state.gdn_state.cols = (int)((vlong)ai->linear_nvheads * dk * dk);
+		s->state.gdn_state.cols = sessioncols((vlong)ai->linear_nvheads * dk * dk);
 		s->state.gdn_conv.kind = F32;
 		s->state.gdn_conv.rows = nlinear;
-		s->state.gdn_conv.cols = (int)((vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
+		s->state.gdn_conv.cols = sessioncols((vlong)ai->linear_conv_dim * (ai->linear_kernel - 1));
 	}
 
 	if(s->gpusessid == 0){
@@ -262,11 +273,11 @@ mtpalloc(AISession *s, int usesbrk)
 		}
 		s->mtp_kcache.kind = I8;
 		s->mtp_kcache.rows = ai->mtp_nlayers;
-		s->mtp_kcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->krowb);
+		s->mtp_kcache.cols = sessioncols((vlong)ai->nkvheads * ai->maxseq * ai->krowb);
 		s->mtp_kcache.data = mkptr;
 		s->mtp_vcache.kind = I8;
 		s->mtp_vcache.rows = ai->mtp_nlayers;
-		s->mtp_vcache.cols = (int)((vlong)ai->nkvheads * ai->maxseq * ai->vrowb);
+		s->mtp_vcache.cols = sessioncols((vlong)ai->nkvheads * ai->maxseq * ai->vrowb);
 		s->mtp_vcache.data = mvptr;
 	}
 
