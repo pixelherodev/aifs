@@ -1,5 +1,5 @@
 /* Engine Lifecycle & Inference API */
-int aiload(AI *ai, char *aifile);
+int aiload(AI *ai, char *aifile, char *mtpfile);
 int aipleopen(AI *ai, char *plepath, char *aifile);
 void aifree(AI *ai);
 

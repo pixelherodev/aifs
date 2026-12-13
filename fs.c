@@ -137,6 +137,7 @@ static int maxctx;
 static int mtpk = -1;
 static int usegpu = 0;
 static char *plepath;
+static char *mtpfile;
 static char *srvname = "ai";
 static char *mtpt = "/mnt/ai";
 static char *listenaddr;
@@ -147,7 +148,7 @@ int mainstacksize = 1024 * 1024;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-Q quant|bf16] [-T taufrac] [-E plefile|none] [-s sysprompt] -m model\n");
+	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-Q quant|bf16] [-T taufrac] [-E plefile|none] [-W mtpfile] [-s sysprompt] -m model\n");
 	threadexitsall("usage");
 }
 
@@ -213,6 +214,9 @@ argparse(int argc, char **argv)
 		break;
 	case 'E':
 		plepath = EARGF(usage());
+		break;
+	case 'W':
+		mtpfile = EARGF(usage());
 		break;
 	case 'm':
 		config.model = EARGF(usage());
@@ -1622,7 +1626,7 @@ threadmain(int argc, char **argv)
 	poolinit(config.nthreads);
 	tpool = nsec();
 
-	if(aiload(&srvstate.model, config.model) < 0)
+	if(aiload(&srvstate.model, config.model, mtpfile) < 0)
 		sysfatal("failed to load model %s: %r", config.model);
 	srvstate.model.krowb = (config.kvprec == KVBF16) ? 2 * (vlong)srvstate.model.dhead : KVKROWBYTES(srvstate.model.dhead);
 	srvstate.model.vrowb = (config.kvprec == KVBF16) ? 2 * (vlong)srvstate.model.dhead : KVVROWBYTES(srvstate.model.dhead);

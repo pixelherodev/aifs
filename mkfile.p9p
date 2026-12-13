@@ -87,6 +87,9 @@ configgen.o: configgen.c
 p9.configgen: configgen.o
 	$LD -o $target $prereq
 
+cfgtable.h: p9.configgen
+	./p9.configgen > $target
+
 p9.safetensors: safetensors.o util.o tensor.o avx.o
 	$LD -o $target $prereq -lm
 
@@ -103,5 +106,5 @@ p9.gem: gem.o
 	$LD -o $target $prereq -lm
 
 clean:V:
-	rm -rf .p9p *.o p9.safetensors p9.infer p9.fs p9.infer2 p9.gem p9.configgen
+	rm -rf .p9p *.o p9.safetensors p9.infer p9.fs p9.infer2 p9.gem p9.configgen cfgtable.h
 

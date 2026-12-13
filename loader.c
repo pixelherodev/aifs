@@ -70,6 +70,18 @@ struct LoadCtx {
 
 static LoadCtx loadctx;
 
+/* -W MTP sidecar: opened+validated by loadmtpsidecar, repointed to in loadtensors
+ * for the MTP read window, then closed. mtpsave_* holds the main-file loadctx
+ * state that is swapped out during that window. mtpsidecarsz is folded into the
+ * weight-slab budget because MTP no longer rides in the main file but still loads
+ * into the same slabs. */
+static int mtpsidecarfd = -1;
+static char *mtpsidecarpath;
+static vlong mtpsidecarsz;
+static int mtpsave_fd;
+static vlong mtpsave_fsz, mtpsave_foff;
+static char *mtpsave_path;
+
 static void
 loadseterr(char *fmt, ...)
 {
@@ -879,8 +891,12 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 		ai->ropedim = ai->dhead;
 	ai->attn_output_gate    = r32(&ptr);
 	ai->shared_dff          = r32(&ptr);
-	ai->mtp_nlayers         = r32(&ptr);
-	ai->mtp_dedicated_embed = r32(&ptr);
+	/* Two reserved header slots (were mtp_nlayers, mtp_dedicated_embed): MTP now
+	 * lives only in the -W sidecar and mtp_dedicated_embed was dropped. Read and
+	 * discard to keep the trailing header fields aligned; ai->mtp_nlayers stays 0
+	 * from the memset unless loadmtpsidecar sets it from the sidecar. */
+	r32(&ptr);
+	r32(&ptr);
 	if(ai->arch == AQWEN4){
 		ai->hccount      = r32(&ptr);
 		ai->hclowrank    = r32(&ptr);
@@ -1051,6 +1067,125 @@ loadlayers(AI *ai, LayerWeights **out, int nlayers, int ismtp, int hasbias, int 
 	return 0;
 }
 
+/*
+ * The sidecar window. loadctx is repointed onto the MTP sidecar for the MTP
+ * read block, then restored: a second LoadCtx would double every hot-path
+ * check, and the MTP block runs only after flushjobs() drains the main jobs,
+ * so main and MTP never interleave. The flush in mtprepointbegin guarantees
+ * that before the swap. streamensure reads via pread(loadctx.foff), so only
+ * fd/fsz/foff/path matter; the staging cursors are reset to empty.
+ */
+static int
+mtprepointbegin(int sfd){
+	if(flushjobs() < 0)
+		return -1;
+	if(mtpsidecarsz < 4096){
+		werrstr("MTP sidecar too small (%lld bytes)", mtpsidecarsz);
+		return -1;
+	}
+	mtpsave_fd   = loadctx.fd;
+	mtpsave_fsz  = loadctx.fsz;
+	mtpsave_foff = loadctx.foff;
+	mtpsave_path = loadctx.path;
+	loadctx.rpos = 0;
+	loadctx.rlen = 0;
+	loadctx.fd   = sfd;
+	loadctx.fsz  = mtpsidecarsz;
+	loadctx.foff = 4096;		/* sidecar: header only, no vocab; blobs start 64-aligned */
+	loadctx.path = mtpsidecarpath;
+	return 0;
+}
+
+static int
+mtprepointrestore(void){
+	loadctx.fd   = mtpsave_fd;
+	loadctx.fsz  = mtpsave_fsz;
+	loadctx.foff = mtpsave_foff;
+	loadctx.path = mtpsave_path;
+	loadctx.rpos = 0;
+	loadctx.rlen = 0;
+	return 0;
+}
+
+/*
+ * Open and validate the MTP sidecar before any slab allocation so its size can
+ * be folded into the slab budget. Cross-checks the sidecar header against the
+ * main model so a same-arch mismatch dies here, not deep in a tensor read. On
+ * success sets ai->mtp_nlayers and stashes mtpsidecarsz/fd/path; loadtensors
+ * keys the MTP read off mtpsidecarfd.
+ */
+static int
+loadmtpsidecar(AI *ai, char *sidecar){
+	char *path;
+	uchar hdr[4096], *ptr;
+	u32int magic, ver, mtpnlayers, arch, dmodel, nvocab, nexperts, nexpertsused, draftertype;
+	int sfd;
+
+	path = sidecar;		/* pathopen may rewrite this to a full path */
+	sfd = pathopen("/lib/ai/model", &path, nil);
+	if(sfd < 0){
+		werrstr("unable to open MTP sidecar %s: %r", path);
+		return -1;
+	}
+	if(loadpread(sfd, hdr, 4096, 0) < 0){
+		werrstr("%s", loadctx.errbuf);
+		close(sfd);
+		return -1;
+	}
+	/* header order matches mtpsidecaremit: magic, version, nlayers, arch,
+	 * dmodel, nvocab, nexperts, nexperts_used, drafter_type */
+	ptr = hdr;
+	magic        = r32(&ptr);
+	ver          = r32(&ptr);
+	mtpnlayers   = r32(&ptr);
+	arch         = r32(&ptr);
+	dmodel       = r32(&ptr);
+	nvocab       = r32(&ptr);
+	nexperts     = r32(&ptr);
+	nexpertsused = r32(&ptr);
+	draftertype  = r32(&ptr);
+
+	if(magic != MTPMAGIC){
+		werrstr("invalid MTP sidecar magic 0x%ux in %s", magic, path);
+		close(sfd);
+		return -1;
+	}
+	if(ver != 1){
+		werrstr("unsupported MTP sidecar version %ud in %s (only v1)", ver, path);
+		close(sfd);
+		return -1;
+	}
+	if(draftertype != 0){
+		werrstr("unsupported drafter type %ud in %s (0 = MTP)", draftertype, path);
+		close(sfd);
+		return -1;
+	}
+	if(arch != ai->arch || dmodel != ai->dmodel || nvocab != ai->nvocab ||
+	   nexperts != ai->nexperts || nexpertsused != ai->nexperts_used){
+		werrstr("MTP sidecar %s does not match model (arch %ud/%ud dmodel %ud/%ud nvocab %ud/%ud experts %ud/%ud used %ud/%ud)",
+			path, arch, ai->arch, dmodel, ai->dmodel, nvocab, ai->nvocab,
+			nexperts, ai->nexperts, nexpertsused, ai->nexperts_used);
+		close(sfd);
+		return -1;
+	}
+	if(mtpnlayers == 0){
+		werrstr("MTP sidecar %s declares 0 MTP layers", path);
+		close(sfd);
+		return -1;
+	}
+
+	ai->mtp_nlayers = mtpnlayers;
+	mtpsidecarsz    = seek(sfd, 0, 2);
+	if(mtpsidecarsz < 4096){
+		werrstr("MTP sidecar %s too small (%lld bytes)", path, mtpsidecarsz);
+		close(sfd);
+		return -1;
+	}
+	mtpsidecarpath = path;		/* persists for the worker's re-opens */
+	mtpsidecarfd   = sfd;
+	return 0;
+}
+
 static int
 loadtensors(AI *ai, int hasbias, int hasqknorm)
 {
@@ -1079,7 +1214,12 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 		return -1;
 	ai->wcls = ai->wclslo;
 
-	if(ai->mtp_nlayers > 0){
+	if(mtpsidecarfd >= 0){
+		/* Repoint the stream onto the sidecar for the MTP window. mtprepointbegin
+		 * drains the main jobs first (the barrier the design relies on), then
+		 * swaps loadctx onto the sidecar fd at foff 4096 (header only, no vocab). */
+		if(mtprepointbegin(mtpsidecarfd) < 0)
+			return -1;
 		if(ai->arch == AQWEN4){
 			TensorSpec mtphdr[] = {
 				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
@@ -1103,13 +1243,20 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 		}
 		if(loadlayers(ai, &ai->mtp_layers, (int)ai->mtp_nlayers, 1, hasbias, hasqknorm) < 0)
 			return -1;
+		/* Drain the MTP jobs against the sidecar, restore the main fd, and close. */
+		if(flushjobs() < 0)
+			return -1;
+		if(mtprepointrestore() < 0)
+			return -1;
+		close(mtpsidecarfd);
+		mtpsidecarfd = -1;
 	}
 
 	return flushjobs();
 }
 
 int
-aiload(AI *ai, char *aifile)
+aiload(AI *ai, char *aifile, char *mtpfile)
 {
 	int fd, hasbias, hasqknorm, ok;
 	vlong sz, vsz;
@@ -1136,8 +1283,18 @@ aiload(AI *ai, char *aifile)
 	loadctx.fsz = sz;
 
 	if(loadheader(ai, fd, aifile, &hasbias, &hasqknorm) < 0
-	|| loadvocab(ai, fd, sz, &vsz) < 0
-	|| loadslabs(ai, sz, vsz) < 0){
+	|| loadvocab(ai, fd, sz, &vsz) < 0){
+		close(fd);
+		return -1;
+	}
+	/* Open the MTP sidecar after the header (so ai->arch/dmodel/... are set for
+	 * the cross-check) and before loadslabs, so its size folds into the slab
+	 * budget. mtpsidecarsz stays 0 when no -W sidecar is given. */
+	if(mtpfile != nil && loadmtpsidecar(ai, mtpfile) < 0){
+		close(fd);
+		return -1;
+	}
+	if(loadslabs(ai, sz + mtpsidecarsz, vsz) < 0){
 		close(fd);
 		return -1;
 	}

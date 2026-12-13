@@ -9,7 +9,7 @@
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|compact|f32|<kind>] [-M q8|q4|q3] [-P out.ple] [-p q4|q8|bf16] [-t threads] <model source> [name]\n");
+	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|compact|f32|<kind>] [-M q8|q4|q3] [-P out.ple] [-p q4|q8|bf16] [-t threads] [-S out.mtp] <model source> [name]\n");
 	threadexitsall("usage");
 }
 
@@ -38,6 +38,7 @@ static int mtpmode = MTPQ4;
 static int mtpexplicit = 0;
 static int plekind = PLE_Q4K32;
 static int nworkers = 16;
+static char *mtpsidecar = nil;
 
 static void
 expect(int cond, char *fmt, ...)
@@ -143,11 +144,17 @@ argparse(int argc, char **argv)
 		if(nworkers > 64)
 			nworkers = 64;
 		break;
+	case 'S':
+		mtpsidecar = EARGF(usage());
+		break;
 	default:
 		usage();
 	} ARGEND
 
-	if(pleout != nil){
+	if(mtpsidecar != nil && mtpsidecar[0] == '\0')
+		sysfatal("empty -S sidecar path");
+
+	if(pleout != nil || mtpsidecar != nil){
 		if(argc != 1 && argc != 2)
 			usage();
 		inpath = argv[0];
@@ -1009,12 +1016,41 @@ safetensorsinit(void)
 }
 
 static int outfd = -1;
+static int mtpoutfd = -1;
 
 static u32int
 lookupspecial(char *alt1, char *alt2)
 {
 	u32int tok = vocablookup(alt1);
 	return (tok != (u32int)-1) ? tok : vocablookup(alt2);
+}
+
+static void
+mtpsidecaremit(void)
+{
+	uchar buf[4096], *p;
+	char path[512];
+
+	expect(ai.mtp_nlayers > 0, "model has no MTP layers; nothing to emit to the sidecar");
+	if(mtpsidecar[0] == '/' || mtpsidecar[0] == '.')
+		snprint(path, sizeof path, "%s", mtpsidecar);
+	else
+		snprint(path, sizeof path, "/lib/ai/model/%s", mtpsidecar);
+	mtpoutfd = create(path, OWRITE, 0666);
+	expect(mtpoutfd >= 0, "unable to create MTP sidecar %s: %r", path);
+
+	/* Sidecar header: magic "NOAM", then version, mtp_nlayers, arch, dmodel,
+	 * nvocab, nexperts, nexperts_used, drafter_type. The arch/dmodel/nvocab/
+	 * nexperts fields are cross-checked against the main model so a mismatched
+	 * pair dies at header check instead of mid tensor read. drafter_type is
+	 * reserved (0 = MTP, 1 = DFlash); the loader must match this order exactly. */
+	memset(buf, 0, sizeof buf);
+	p = buf;
+	memmove(p, "NOAM", 4); p += 4;
+	putu32s(&p, 8, 1, ai.mtp_nlayers, ai.arch,
+		ai.dmodel, ai.nvocab, ai.nexperts, ai.nexperts_used, 0);
+	expect(write(mtpoutfd, buf, sizeof buf) == sizeof buf, "MTP sidecar header write failed: %r");
+	print("MTP sidecar: %s\n", path);
 }
 
 static void
@@ -1073,7 +1109,8 @@ headeremit(void)
 	for(layer = 0; layer < 128; layer++)
 		*p++ = (layer < ai.nlayers) ? ai.layer_moe[layer] : 0;
 
-	putu32s(&p, 5, *(u32int*)&ai.partial_rotary_factor, ai.attn_output_gate, ai.shared_dff, ai.mtp_nlayers, ai.mtp_dedicated_embed);
+	/* last two header slots reserved: MTP lives only in the sidecar, never here */
+	putu32s(&p, 5, *(u32int*)&ai.partial_rotary_factor, ai.attn_output_gate, ai.shared_dff, 0, 0);
 	putu32s(&p, 14, ai.hccount, ai.hclowrank, ai.idxnheads, ai.idxkvheads, ai.idxheaddim, ai.idxcompress, ai.idxbudget,
 		ai.pleembeddim, ai.pleconvk, ai.plengram, ai.pleheads, ai.plenshards, ai.pletotalrows, ai.plerowdim);
 	for(layer = 0; layer < 128; layer++)
@@ -1093,6 +1130,8 @@ headeremit(void)
 	expect(p <= buf + sizeof(buf), "header overflow");
 
 	expect(write(outfd, buf, sizeof buf) == sizeof buf, "headeremit write failed: %r");
+	if(mtpsidecar != nil)
+		mtpsidecaremit();
 }
 
 static void
@@ -1399,6 +1438,8 @@ struct OutBuf {
 };
 
 static OutBuf outb;
+static OutBuf mtpoutb;
+static OutBuf *emitdest; /* target buffer for the current emit pass */
 
 static void
 writeall(int fd, void *buf, vlong n)
@@ -1748,7 +1789,7 @@ quantstatsprint(void)
 static void
 emitwriter(void)
 {
-	OutBuf *ob = &outb;
+	OutBuf *ob = emitdest;
 	int w;
 	Tensor wres;
 
@@ -1813,12 +1854,14 @@ p9runproc(void *arg)
 }
 
 static void
-emitall(void)
+emitall(OutBuf *ob)
 {
 	int i, nr;
 
+	emitdest = ob;
 	epool.lastlayer = -1;
-	outbufinit(&outb, outfd);
+	if(ob->buf == nil)
+		outbufinit(ob, ob->fd);
 	nr = (epool.njobs < NREADERS) ? epool.njobs : NREADERS;
 	if(nr < 1)
 		nr = 1;
@@ -1839,9 +1882,9 @@ emitall(void)
 			break;
 		sleep(1);
 	}
-	outbufflush(&outb);
-	free(outb.buf);
-	outb.buf = nil;
+	outbufflush(ob);
+	free(ob->buf);
+	ob->buf = nil;
 }
 
 static void
@@ -2080,33 +2123,47 @@ modelplan(int emit)
 
 	if(emit){
 		memset(&epool, 0, sizeof(epool));
-		print("emitting embeddings...\n");
+		if(outpath != nil)
+			print("emitting embeddings...\n");
 	}
-	planbyname(emit, -1, "%s.embed_tokens.weight", prefix);
-	for(layer = 0; layer < ai.nlayers; layer++)
-		layerplan(layer, 0, emit);
+	/* The validate pass (!emit) must still plan the main model so layerplan
+	 * reads PLE meta (plemetaread) and runs consistency checks, even when no
+	 * main model is emitted -- standalone -P and MTP-only -S both run with
+	 * outpath==nil. Gating this purely on outpath starved pleemit(). */
+	if(outpath != nil || !emit){
+		planbyname(emit, -1, "%s.embed_tokens.weight", prefix);
+		for(layer = 0; layer < ai.nlayers; layer++)
+			layerplan(layer, 0, emit);
 
-	if(emit){
-		print("Emitting %d tensors across %d workers: layer ", epool.njobs, nworkers);
-		emitall();
-		print("done!\nEmitting final normalization weights...\n");
-		free(epool.jobs);
-		memset(&epool, 0, sizeof(epool));
-	}
+		if(emit){
+			print("Emitting %d tensors across %d workers: layer ", epool.njobs, nworkers);
+			outb.fd = outfd;
+			emitall(&outb);
+			print("done!\nEmitting final normalization weights...\n");
+			free(epool.jobs);
+			memset(&epool, 0, sizeof(epool));
+		}
 
-	if(ai.arch == AQWEN4){
-		int k;
-		for(k = 0; k < nelem(hcmixnames); k++)
-			planbyname(emit, -1, "%s.hyper_connection_mixer.%s", prefix, hcmixnames[k]);
-	} else
-		planbyname(emit, -1, "%s.norm.weight", prefix);
-	if(!ai.tiedembed){
-		if(sttensorfind("lm_head.weight") != nil)
-			planbyname(emit, -1, "lm_head.weight");
-		else
-			planbyname(emit, -1, "%s.lm_head.weight", prefix);
+		if(ai.arch == AQWEN4){
+			int k;
+			for(k = 0; k < nelem(hcmixnames); k++)
+				planbyname(emit, -1, "%s.hyper_connection_mixer.%s", prefix, hcmixnames[k]);
+		} else
+			planbyname(emit, -1, "%s.norm.weight", prefix);
+		if(!ai.tiedembed){
+			if(sttensorfind("lm_head.weight") != nil)
+				planbyname(emit, -1, "lm_head.weight");
+			else
+				planbyname(emit, -1, "%s.lm_head.weight", prefix);
+		}
+		if(emit){
+			outb.fd = outfd;
+			emitall(&outb);
+			free(epool.jobs);
+			memset(&epool, 0, sizeof(epool));
+		}
 	}
-	if(ai.mtp_nlayers > 0){
+	if(mtpsidecar != nil){
 		planbyname(emit, -1, "mtp.pre_fc_norm_embedding.weight");
 		planbyname(emit, -1, "mtp.pre_fc_norm_hidden.weight");
 		if(ai.arch == AQWEN4){
@@ -2121,14 +2178,17 @@ modelplan(int emit)
 		}
 		for(layer = 0; layer < ai.mtp_nlayers; layer++)
 			layerplan(layer, 1, emit);
+		if(emit){
+			/* mtpsidecar != nil (the gate above) means mtpsidecaremit already ran
+			 * and created mtpoutfd, so it is valid here. */
+			mtpoutb.fd = mtpoutfd;
+			emitall(&mtpoutb);
+			free(epool.jobs);
+			memset(&epool, 0, sizeof(epool));
+		}
 	}
-	if(emit){
-		emitall();
-		free(epool.jobs);
-		memset(&epool, 0, sizeof(epool));
-	} else {
+	if(!emit)
 		fprint(2, "%d tensors validated\n", st.ntensors);
-	}
 }
 
 static struct {
@@ -2393,6 +2453,11 @@ threadmain(int argc, char **argv)
 	JSONfmtinstall();
 	configparse();
 	configvalidate();
+	/* A -S sidecar requires MTP layers to fill it. An MTP model with no -S is
+	 * fine: sidecar generation is simply skipped. Checked before any output file
+	 * is created so a bad -S strands nothing. */
+	expect(mtpsidecar == nil || ai.mtp_nlayers > 0,
+		"-S sidecar requested but model has no MTP layers (mtp_nlayers == 0)");
 	v3lutsinit();
 	if(outpath != nil)
 		tokenizerparse();
@@ -2404,6 +2469,14 @@ threadmain(int argc, char **argv)
 		bytetableemit();
 		mergesemit();
 		modelplan(1);
+		if(mtpsidecar != nil)
+			close(mtpoutfd);
+		quantstatsprint();
+	} else if(mtpsidecar != nil){
+		/* MTP-only: no main model, just the drafter sidecar. */
+		mtpsidecaremit();
+		modelplan(1);
+		close(mtpoutfd);
 		quantstatsprint();
 	}
 	if(pleout != nil)

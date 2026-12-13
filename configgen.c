@@ -51,7 +51,7 @@ static Key keys[] = {
 	{"model_type",                         "CModelType",             "nil"},
 	{"moe_intermediate_size",              "CMoeDff",                "&ai.moe_dff"},
 	{"mtp_num_hidden_layers",              "CMtpLayers",             "&ai.mtp_nlayers"},
-	{"mtp_use_dedicated_embeddings",       "CBool",                  "&ai.mtp_dedicated_embed"},
+	{"mtp_use_dedicated_embeddings",       "CBool",                  "nil"},
 	{"ngram_size",                         "CPleNgram",              "&ai.plengram"},
 	{"ngram_vocab_size_base",              "-1",                     "nil"},
 	{"norm_topk_prob",                     "CBool",                  "&ai.norm_topk_prob"},

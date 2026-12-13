@@ -14,6 +14,7 @@ static int mtp_fixed = 0;
 static int draftvocab = 32768;
 static int usegpu = 0;
 static char *plepath;
+static char *mtpfile;
 static char *pplfile;
 static char *logitsout;
 static char *logitscmp;
@@ -21,7 +22,7 @@ static char *logitscmp;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/infer [-T temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-M mtp_k] [-V draft_vocab] [-F] [-G] [-Q quant|bf16] [-E plefile|none] [-s sysprompt] [-P pplfile] [-L logits_out] [-K logits_ref] -m model [sysprompt] [prompt]\n");
+	fprint(2, "usage: ai/infer [-T temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-M mtp_k] [-V draft_vocab] [-F] [-G] [-Q quant|bf16] [-E plefile|none] [-W mtpfile] [-s sysprompt] [-P pplfile] [-L logits_out] [-K logits_ref] -m model [sysprompt] [prompt]\n");
 	threadexitsall("usage");
 }
 
@@ -73,6 +74,9 @@ argparse(int argc, char **argv)
 		break;
 	case 'E':
 		plepath = EARGF(usage());
+		break;
+	case 'W':
+		mtpfile = EARGF(usage());
 		break;
 	case 'm':
 		config.model = EARGF(usage());
@@ -518,7 +522,7 @@ threadmain(int argc, char **argv)
 	poolinit(config.nthreads);
 	tpool = nsec();
 
-	if(aiload(&model, config.model) < 0)
+	if(aiload(&model, config.model, mtpfile) < 0)
 		sysfatal("failed to load model %s: %r", config.model);
 	model.krowb = (config.kvprec == KVBF16) ? 2 * (vlong)model.dhead : KVKROWBYTES(model.dhead);
 	model.vrowb = (config.kvprec == KVBF16) ? 2 * (vlong)model.dhead : KVVROWBYTES(model.dhead);

@@ -78,6 +78,15 @@ Beginning of the file is a 4096-byte header block:
 * layer_types [128]byte (array of uint8 flags: 0=LAYER_FULL_ATTN, 1=LAYER_LINEAR_ATTN)
 * padding to 4096 bytes
 
+**Note (MTP sidecar; header slots reserved):** MTP weights no longer live in the main
+`.ai` file — they are emitted to a separate sidecar and loaded opt-in via `-W`. The
+header uint32 slots that formerly held `mtp_nlayers` and `mtp_dedicated_embed` are now
+written as 0 and ignored on load, kept only for layout stability. `mtp_dedicated_embed`
+is dead (write-only everywhere) and is being dropped from the `AI` struct entirely.
+**When the format is next broken for any other reason, physically delete these reserved
+header slots instead of carrying them forward.** (Heads up: this header spec is stale —
+it predates MTP, PLE, the hyper-connection fields, and the current quant kinds.)
+
 After the header block:
 
 1. Vocabulary string pool (`strpool`): `nstrpool` bytes of raw characters with embedded null terminators.

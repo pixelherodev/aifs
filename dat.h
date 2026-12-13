@@ -20,6 +20,7 @@ typedef struct V3XAct V3XAct;
 typedef struct V3ActLut V3ActLut;
 
 #define AIMAGIC 0x49414f4e
+#define MTPMAGIC 0x4d414f4e /* "NOAM": standalone MTP/drafter sidecar */
 #define KVKROWBYTES(d) ((vlong)(d) + 4)
 #define KVVROWBYTES(d) (((vlong)(d) >> 1) + 4)
 #define PREFILLABORT -2	/* aiprefill: stop requested between chunks; not a failure */
@@ -121,7 +122,7 @@ struct AI {
 	uchar layer_moe[128];
 	float partial_rotary_factor;
 	u32int ropedim;
-	u32int attn_output_gate, shared_dff, mtp_nlayers, mtp_dedicated_embed;
+	u32int attn_output_gate, shared_dff, mtp_nlayers;
 	u32int specstart;
 	u32int clssplit;
 
