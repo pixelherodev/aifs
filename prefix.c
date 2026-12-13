@@ -400,9 +400,16 @@ static int
 prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong mtpkvbytes)
 {
 	if(s->gpusessid > 0){
-		uchar *kvbuf = malloc((ulong)kvbytes);
-		uchar *mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
-		int ok = (kvbuf != nil && (mtpkvbytes == 0 || mtpkvbuf != nil)
+		uchar *kvbuf, *mtpkvbuf;
+		int ok;
+
+		/* restore before touching disk or s->mtp_h: a failed restore
+		 * must not waste the snapshot reads or half-mutate the session */
+		if(gpusessionrestore(s->gpusessid) < 0)
+			return -1;
+		kvbuf = malloc((ulong)kvbytes);
+		mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
+		ok = (kvbuf != nil && (mtpkvbytes == 0 || mtpkvbuf != nil)
 			&& ioif(fd, kvbuf, kvbytes, 0) == 0
 			&& ioif(fd, mtpkvbuf, mtpkvbytes, 0) == 0
 			&& ioif(fd, pstore.tmpl->gdnconv, hdr->convsize, 0) == 0
@@ -411,8 +418,6 @@ prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong
 			&& ioif(fd, pstore.tmpl->idxkraw, hdr->idxkrawsize, 0) == 0
 			&& ioif(fd, pstore.tmpl->mtpidxkraw, hdr->mtpidxkrawsize, 0) == 0
 			&& ioif(fd, s->mtp_h, hdr->mtphsize, 0) == 0);
-		if(ok && gpusessionrestore(s->gpusessid) < 0)
-			ok = 0;
 		if(ok){
 			gpu.snapkvrestore(s, kvbuf, mtpkvbuf, (int)hdr->pos, (int)hdr->mtppos);
 			gpu.snaprestore(s, pstore.tmpl);
