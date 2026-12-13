@@ -2810,6 +2810,7 @@ static const char *ocl_source_p2 =
 "\n"
 "    if (kvbf16) {\n"
 
+"    if (active) {\n"
 "    for (int pb = p0; pb < p1; pb++) {\n"
 
 "    ulong pslot = kvslotbase + (ulong)pb;\n"
@@ -2886,6 +2887,7 @@ static const char *ocl_source_p2 =
 
 "    }\n"
 
+"    }\n"
 "    } else {\n"
 
 "    for (int pb = p0; pb < p1; pb += 8) {\n"
