@@ -737,7 +737,8 @@ prefixsavehashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 		sysdup = malloc(keylen + 1);
 		if(sysdup == nil)
 			return nil;
-		memmove(sysdup, key, keylen + 1);
+		memmove(sysdup, key, keylen);
+		sysdup[keylen] = '\0';
 	}
 	if(prefixslotfill(pc, s, h1, h2, sysdup, keylen, kvbytes, mtpkvbytes) < 0){
 		fprint(2, "aifs: in-memory prefix cache alloc failed (%lld bytes)\n", kvbytes + mtpkvbytes);
