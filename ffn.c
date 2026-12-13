@@ -527,8 +527,8 @@ moectxinit(MoeCtx *c, AISession *s, LayerWeights *lw, float *dst, int doshared,
 	 * never written, so fusion requires every expert to agree. */
 	c->w2fusedok = (lw->ew2 != nil);
 	for(i = 0; i < (int)ai->nexperts && c->w2fusedok; i++){
-		int s = 0;
-		c->w2fusedok = (actprepkind(lw->ew2[i].kind, c->moedim, &s) == ACT_V3Q8);
+		int w2str = 0;
+		c->w2fusedok = (actprepkind(lw->ew2[i].kind, c->moedim, &w2str) == ACT_V3Q8);
 	}
 	c->dst = dst;
 	c->doshared = doshared;
