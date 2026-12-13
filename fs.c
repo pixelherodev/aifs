@@ -1478,8 +1478,13 @@ runturn(Session *s, char *pbuf)
 	if(ret < 0){
 		poolsetgenerating(0);
 		qlock(&srvstate.lk);
-		if(ret != PREFILLABORT)
+		if(ret != PREFILLABORT){
+			/* chunks written before the failure leave partial KV and
+			 * recurrent state behind pos0; reset to stay consistent */
+			if(s->session.pos > pos0)
+				resetsession(s);
 			respappend(s, "error: prefill failed\n", 22);
+		}
 		else {
 			/* chunks before the abort already wrote KV and the recurrent
 			 * state; only a full reset keeps the session consistent */
