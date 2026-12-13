@@ -1126,7 +1126,7 @@ handlectl(Session *s, char *data, long count)
 			qlock(&srvstate.lk);
 			if((c->flags & CTL_IDLE) && s->closing)
 				err = "session closed";
-			else if((c->flags & CTL_IDLE) && (s->generating || s->pending))
+			else if((c->flags & CTL_IDLE) && (s->generating || s->pending || s->npromptfids > 0))
 				err = "session busy";
 			else
 				err = c->fn(s, cb, &doclose);
