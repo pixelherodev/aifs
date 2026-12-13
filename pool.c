@@ -81,6 +81,11 @@ boundsinitai(AI *ai, int nactive)
 	int tid, g, t0, t1, nt, qh0, qh1, nqg, gtid;
 
 	memset(pool.bounds, 0, sizeof(pool.bounds));
+	/* Sharded embedding tables are laid out per shard, and embedrow
+	 * indexes pool.bounds[i] by shard i; running with a thread count
+	 * other than nshards would silently select the wrong rows. */
+	if(ai->tokenembeddingtable.shards != nil)
+		assert(ai->nshards == nactive);
 	for(tid = 0; tid < nactive; tid++)
 		initcommonbounds(ai, tid, nactive, &pool.bounds[tid]);
 
