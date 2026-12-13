@@ -463,7 +463,7 @@ scratchinitmoe(AIRunState *st, AI *ai)
 	st->moe_ucnt   = calloc(ai->nexperts, sizeof(int));
 	st->w2q8       = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * bstr);
 	st->xblut      = sbrk64((vlong)MOE_CHUNK * sizeof(V3ActLut));
-	st->w2lut      = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * (w2luts < 16384 ? w2luts : 16384));
+	st->w2lut      = sbrk64((vlong)MOE_CHUNK * ai->nexperts_used * w2luts);
 	if(st->moe_logits.data == (void*)-1 || st->moe_hb.data == (void*)-1 ||
 	   st->moe_idx == nil || st->moe_w == nil ||
 	   st->moe_utok == nil || st->moe_uslot == nil ||
