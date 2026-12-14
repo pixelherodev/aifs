@@ -2573,7 +2573,15 @@ dflashmaybeconvert(void)
 		putu32s(&p, 1, targetids[i]);
 	expect(write(mtpoutfd, hdr, sizeof hdr) == sizeof hdr, "DFlash2 header write failed: %r");
 
-	wq = (quantmode == QMODEFIXED) ? quantkind : Q8_K64;
+	if(mtpexplicit){
+		if(mtpmode == MTPQ8)
+			wq = Q8_K64;
+		else if(mtpmode == MTPQ3)
+			wq = Z7_K128;
+		else
+			wq = Q4_K128;
+	} else
+		wq = (quantmode == QMODEFIXED) ? quantkind : Q8_K64;
 	print("DFlash2 sidecar: %s (%ud layers, d=%ud, dff=%ud, blk=%ud, swin=%ud, taps=%ud, quant=%d)\n",
 		path, nlayers, dmodel, dff, blk, swin, ntids, wq);
 
