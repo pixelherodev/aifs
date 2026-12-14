@@ -698,6 +698,7 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 		}
 		moerouterhook(&mh, 1);
 		pool.gpucpulayer = layer;
+		pool.moecoldnext = 0;
 		barriersync(0, nactive, localsense, nil, &pool.metrics[0].syncgpu);
 		moecoldstep(s, lw, st->xbq8, bstride, (float*)st->xb2.data, 0, nactive, localsense);
 		w0 = nsec();

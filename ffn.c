@@ -604,6 +604,103 @@ moeroutercpuparse(int tid, int nactive, int *localsense)
 	barriersync(tid, nactive, localsense, moeroutergroup, &pool.metrics[tid].syncrouter);
 }
 
+static float coldacc[MAXTHREADS][16 * 2048];
+
+static int
+moecoldexp(MoeCtx *c)
+{
+	AIRunState *st = c->st;
+	int nu = st->moe_nu, dim = (int)c->dim, moedim = (int)c->moedim;
+	int cnt = c->cnt, w2str = c->w2str, u, r0, r1, nrows, j, t, ti;
+	float *acc = coldacc[c->tid];
+	float hb2loc[16 * 2 * 128], hbloc[128], w2outbuf[16 * 128];
+	uchar w2q8raw[16 * 8 * sizeof(V3XAct) + 64], *w2q8 = align64(w2q8raw);
+	float *outs[16], *uouts[16], *xs[16], *w2outs[16];
+	void *acts[16], *w2acts[16];
+	uvlong c0;
+
+	if(cnt <= 0 || cnt > 16 || dim > 2048 || moedim > 1024 || (moedim & 127) != 0)
+		return 0;
+	if(nu < c->nactive || c->lw->ew1[0].shards != nil || c->lw->ew2[0].shards != nil || !c->w2fusedok)
+		return 0;
+
+	memset(acc, 0, (ulong)(cnt * dim) * sizeof(float));
+	for(;;){
+		int expert, nitems;
+		u16int *toks;
+		uchar *slots;
+
+		u = (int)ainc(&pool.moecoldnext) - 1;
+		if(u >= nu)
+			break;
+		expert = st->moe_uexp[u];
+		nitems = st->moe_ucnt[u];
+		assert(nitems > 0 && nitems <= 16);
+		toks = st->moe_utok + u * MOE_CHUNK;
+		slots = st->moe_uslot + u * MOE_CHUNK;
+
+		for(r0 = 0; r0 < moedim; r0 += 128){
+			Tensor w1, w3, hb2sub, hbsub;
+			r1 = r0 + 128;
+			nrows = r1 - r0;
+			w1 = tensorslicerows(&c->lw->ew1[expert], r0, r1);
+			w3 = tensorslicerows(&c->lw->ew3[expert], r0, r1);
+			for(j = 0; j < nitems; j++){
+				t = (int)toks[j];
+				xs[j] = (float*)st->xb.data + (vlong)t * dim;
+				outs[j] = hb2loc + j * 2 * 128;
+				uouts[j] = outs[j] + nrows;
+				if(c->actkind != ACT_NONE)
+					acts[j] = c->actbuf + (vlong)t * c->actstride;
+			}
+			cycles(&c0);
+			gemmbatch(outs, &w1, xs, acts, c->actkind, nitems);
+			gemmbatch(uouts, &w3, xs, acts, c->actkind, nitems);
+			cycleadd(&pool.metrics[c->tid].cyclesswiglu, c0);
+			for(j = 0; j < nitems; j++){
+				hb2sub = tensorvec(outs[j], F32, 2 * nrows);
+				hbsub = tensorvec(hbloc, F32, nrows);
+				cycles(&c0);
+				swiglu(&hbsub, &hb2sub);
+				quantizev3act(w2q8 + (vlong)j * w2str + (vlong)(r0 >> 7) * (vlong)sizeof(V3XAct), hbloc, nrows);
+				cycleadd(&pool.metrics[c->tid].cyclesact, c0);
+			}
+		}
+
+		for(j = 0; j < nitems; j++){
+			w2acts[j] = w2q8 + (vlong)j * w2str;
+			w2outs[j] = w2outbuf + j * 128;
+		}
+		for(r0 = 0; r0 < dim; r0 += 128){
+			Tensor w2;
+			r1 = r0 + 128;
+			if(r1 > dim)
+				r1 = dim;
+			w2 = tensorslicerows(&c->lw->ew2[expert], r0, r1);
+			cycles(&c0);
+			gemmbatch(w2outs, &w2, nil, w2acts, ACT_V3Q8, nitems);
+			cycleadd(&pool.metrics[c->tid].cyclesw2, c0);
+			for(j = 0; j < nitems; j++){
+				t = (int)toks[j];
+				vecaddscaled(acc + t * dim + r0, w2outs[j], r1 - r0, st->moe_w[t * c->nused + (int)slots[j]]);
+			}
+		}
+	}
+
+	barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncswiglu);
+	if(c->b->r1 > c->b->r0){
+		int nr = c->b->r1 - c->b->r0;
+		for(t = 0; t < cnt; t++){
+			float *dp = c->dst + (vlong)t * dim + c->b->r0;
+			memmove(dp, coldacc[0] + t * dim + c->b->r0, (ulong)nr * sizeof(float));
+			for(ti = 1; ti < c->nactive; ti++)
+				vecaddscaled(dp, coldacc[ti] + t * dim + c->b->r0, nr, 1.0f);
+		}
+	}
+	barriersync(c->tid, c->nactive, c->sense, nil, &pool.metrics[c->tid].syncffn);
+	return 1;
+}
+
 void
 moecoldstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *dst,
 	int tid, int nactive, int *localsense)
@@ -631,6 +728,10 @@ moecoldstep(AISession *s, LayerWeights *lw, uchar *preq8, int preq8str, float *d
 		}
 	}
 	w0 = wallstart(tid);
+	if(moecoldexp(&c)){
+		metricstep(tid, M_MOEW13, s, lw, &w0, 0);
+		return;
+	}
 	moew13(&c);
 	metricstep(tid, M_MOEW13, s, lw, &w0, 0);
 	if(c.b->r1 > c.b->r0){

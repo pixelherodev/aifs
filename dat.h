@@ -553,6 +553,7 @@ struct ParallelPool {
 	int gpuargmax;
 	int gpuwantp1;
 	volatile int gpucpulayer;
+	long moecoldnext;
 	int pledone;
 	int gpuargmaxout[MTP_MAX_DRAFT + 1];
 	float gpup1out;
