@@ -321,6 +321,7 @@ enum {
 	GPROFMOECOMMIT,
 	GPROFMTPFC,
 	GPROFCLS,
+	GPROFDFLASH,
 	GPROFPLE,
 	GPROFXFER,
 	GPROFNBUCKETS,
@@ -350,6 +351,7 @@ static const char *gprofnames[GPROFNBUCKETS] = {
 	"MoE Commit+HC",
 	"MTP FC",
 	"Final+Wcls",
+	"DFlash2",
 	"PLE Layer",
 	"Host-GPU Xfer",
 };
@@ -1435,7 +1437,7 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 					+ 2 * (long long)m->mtpnlayers * m->idxcompress * m->idxheaddim * sizeof(float);
 		}
 		if(nlinear > 0)
-			need += (long long)nlinear * m->nvheads * m->dk * m->dv * sizeof(float)
+			need += (long long)nlinear * m->nvheads * m->dk * m->dv * sizeof(unsigned short)
 				+ (long long)nlinear * m->convdim * (m->K - 1) * sizeof(float);
 		if(pleconvsz > 0)
 			need += pleconvsz;
@@ -1459,7 +1461,7 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 	}
 	if(nlinear > 0){
 		cl_int err;
-		gs->statesz = (size_t)nlinear * (size_t)m->nvheads * (size_t)m->dk * (size_t)m->dv * sizeof(float);
+		gs->statesz = (size_t)nlinear * (size_t)m->nvheads * (size_t)m->dk * (size_t)m->dv * sizeof(unsigned short);
 		gs->convsz = (size_t)nlinear * (size_t)m->convdim * (size_t)(m->K - 1) * sizeof(float);
 		gs->gdn_state = clbufalloc_retry(CL_MEM_READ_WRITE, gs->statesz, NULL, sid, &err);
 		if(gs->gdn_state == NULL){ gpuwarn("gpusessioninit gdn_state", err); goto initfail; }
@@ -1799,8 +1801,26 @@ gpusnapxfer(int sessid, float *gdnstate, long long statesz, float *gdnconv, long
 	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
 	if(gdnstate != NULL && gs->gdn_state != NULL && statesz > 0){
-		if(tohost) clread(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnapsave gdn_state");
-		else clwrite(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnaprestore gdn_state");
+		size_t n = (size_t)statesz / sizeof(float);
+		unsigned short *tmp = malloc(n * sizeof(unsigned short));
+		size_t i;
+		if(tmp == NULL)
+			cldie("gpusnapxfer gdn_state OOM", -1);
+		if(tohost){
+			clread(gs->gdn_state, CL_TRUE, 0, n * sizeof(unsigned short), tmp, "gpusnapsave gdn_state");
+			for(i = 0; i < n; i++){
+				unsigned int u = (unsigned int)tmp[i] << 16;
+				memcpy(&gdnstate[i], &u, sizeof(float));
+			}
+		} else {
+			for(i = 0; i < n; i++){
+				unsigned int u;
+				memcpy(&u, &gdnstate[i], sizeof(float));
+				tmp[i] = (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+			}
+			clwrite(gs->gdn_state, CL_TRUE, 0, n * sizeof(unsigned short), tmp, "gpusnaprestore gdn_state");
+		}
+		free(tmp);
 	}
 	if(gdnconv != NULL && gs->gdn_conv != NULL && convsz > 0){
 		if(tohost) clread(gs->gdn_conv, CL_TRUE, 0, (size_t)convsz, gdnconv, "gpusnapsave gdn_conv");
@@ -4818,6 +4838,7 @@ gpudflashctx(int sessid, int startpos, int ntok)
 	if(!gpudflashready() || sessid <= 0 || ntok <= 0)
 		return;
 	pthread_mutex_lock(&gpulock);
+	gpuprof.bucket = GPROFDFLASH;
 	gs = &gpusessions[sessid - 1];
 	if(!gs->used || gs->evicted || gs->df_kcache == NULL){
 		pthread_mutex_unlock(&gpulock);
@@ -4873,6 +4894,7 @@ gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, 
 	if(!gpudflashready() || sessid <= 0 || blk < 2)
 		return;
 	pthread_mutex_lock(&gpulock);
+	gpuprof.bucket = GPROFDFLASH;
 	gs = &gpusessions[sessid - 1];
 	dim = df->dmodel;
 	dff = df->dff;
