@@ -170,3 +170,4 @@ int gpudflashready(void);
 void gpudflashctx(int sessid, int startpos, int ntok);
 void gpudflashctxbatch(int *sessids, int *startpos, int *ntoks, int *tokoffs, int nbatch, int tot);
 void gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki);
+void gpudflashdraftbatch(int *sessids, float *xembed, int *ctxpos, int *blks, int nbatch, float *predhout, float *topkv, int *topki);

@@ -676,6 +676,7 @@ struct GpuOps {
 	void (*dflashctx)(AISession *s, int startpos, int ntok);
 	void (*dflashctxbatch)(AISession **sess, int *startpos, int *ntoks, int *tokoffs, int nbatch, int tot);
 	void (*dflashdraft)(AISession *s, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki);
+	void (*dflashdraftbatch)(AISession **sess, float *xembed, int *ctxpos, int *blks, int nbatch, float *predhout, float *topkv, int *topki);
 };
 
 extern ParallelPool pool;

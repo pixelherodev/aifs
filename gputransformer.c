@@ -1029,6 +1029,21 @@ gpudflashsessdraft(AISession *s, float *xembed, int ctxpos, int blk, float *pred
 	gpudflashdraft(s->gpusessid, xembed, ctxpos, blk, predhout, topkv, topki);
 }
 
+static void
+gpudflashsessdraftbatch(AISession **sess, float *xembed, int *ctxpos, int *blks, int nbatch, float *predhout, float *topkv, int *topki)
+{
+	int sids[MAXSPECBATCH], b;
+
+	if(nbatch <= 0 || nbatch > MAXSPECBATCH || !gpudflashready())
+		return;
+	for(b = 0; b < nbatch; b++){
+		if(!gpudflashsessready(sess[b]))
+			return;
+		sids[b] = sess[b]->gpusessid;
+	}
+	gpudflashdraftbatch(sids, xembed, ctxpos, blks, nbatch, predhout, topkv, topki);
+}
+
 void
 gputransformerinit(void)
 {
@@ -1062,4 +1077,5 @@ gputransformerinit(void)
 	gpu.dflashctx = gpudflashsessctx;
 	gpu.dflashctxbatch = gpudflashsessctxbatch;
 	gpu.dflashdraft = gpudflashsessdraft;
+	gpu.dflashdraftbatch = gpudflashsessdraftbatch;
 }

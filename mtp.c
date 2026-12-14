@@ -1184,47 +1184,98 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 		return 0;
 	}
 
-	for(b = 0; b < ng; b++){
-		AISession *s = gsess[b];
-		u32int ltok[MTP_MAX_DRAFT + 1];
-		int usedflash = (ai->dflash != nil && s->mtp_k > 0 && gpu.dflashready != nil && gpu.dflashready(s));
-		int kb = 0, nd = 0, fromng = 0;
+	{
+		u32int ltok[MAXBATCH][MTP_MAX_DRAFT + 1];
+		AISession *dfsess[MAXSPECBATCH];
+		int dfmap[MAXSPECBATCH], dfctxpos[MAXSPECBATCH], dfblks[MAXSPECBATCH];
+		int ndf = 0, dftot = 0, dfpredtot = 0, j;
 
-		if(!(s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64
-			&& gpu.spineready != nil && gpu.spineready(s)))
-			usegputopk = 0;
+		for(b = 0; b < ng; b++){
+			AISession *s = gsess[b];
+			int usedflash = (ai->dflash != nil && s->mtp_k > 0 && gpu.dflashready != nil && gpu.dflashready(s));
+			int kb = 0, nd = 0, fromng = 0;
 
-		if(ng <= MAXSPECBATCH && usedflash){
-			int base = (TOKBUDGET / ng) - 1;
-			int rem = TOKBUDGET % ng;
-			kb = base + (b < rem ? 1 : 0);
-			if(kb > s->mtp_k)
-				kb = s->mtp_k;
-			if(kb > (int)ai->dflash->block_size - 1)
-				kb = (int)ai->dflash->block_size - 1;
-			if(kb > MTP_MAX_DRAFT)
-				kb = MTP_MAX_DRAFT;
-			if(gpos[b] + 1 + kb > (int)ai->maxseq)
-				kb = (int)ai->maxseq - gpos[b] - 1;
-			if(kb < 0)
-				kb = 0;
+			if(!(s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64
+				&& gpu.spineready != nil && gpu.spineready(s)))
+				usegputopk = 0;
+
+			if(ng <= MAXSPECBATCH && usedflash){
+				int base = (TOKBUDGET / ng) - 1;
+				int rem = TOKBUDGET % ng;
+				kb = base + (b < rem ? 1 : 0);
+				if(kb > s->mtp_k)
+					kb = s->mtp_k;
+				if(kb > (int)ai->dflash->block_size - 1)
+					kb = (int)ai->dflash->block_size - 1;
+				if(kb > MTP_MAX_DRAFT)
+					kb = MTP_MAX_DRAFT;
+				if(gpos[b] + 1 + kb > (int)ai->maxseq)
+					kb = (int)ai->maxseq - gpos[b] - 1;
+				if(kb < 0)
+					kb = 0;
+			}
+			ltok[b][0] = gtok0[b];
+			gndraft[b] = 0;
+			gfromng[b] = 0;
+			if(kb > 0){
+				nd = (!s->ngramskip) ? ngramdraft(s, ltok[b], qdist[b], kb) : 0;
+				if(nd > 0){
+					fromng = 1;
+					gndraft[b] = nd;
+					gfromng[b] = fromng;
+				} else {
+					dfsess[ndf] = s;
+					dfmap[ndf] = b;
+					dfctxpos[ndf] = gpos[b];
+					dfblks[ndf] = kb + 1;
+					dftot += kb + 1;
+					dfpredtot += kb;
+					ndf++;
+				}
+			}
 		}
-		ltok[0] = gtok0[b];
-		if(kb > 0){
-			nd = (!s->ngramskip) ? ngramdraft(s, ltok, qdist[b], kb) : 0;
-			if(nd > 0)
-				fromng = 1;
-			else
-				nd = dflashdraft(s, ltok, qdist[b], kb);
-			if(nd < 0)
+
+		if(ndf > 0){
+			DFlashModel *df = ai->dflash;
+			int dim = (int)ai->dmodel, t, eoff = 0, poff = 0;
+			float *xembed = malloc((ulong)((vlong)dftot * dim * sizeof(float)));
+			float *predh = malloc((ulong)((vlong)dfpredtot * dim * sizeof(float)));
+			float *topkv = malloc((ulong)((vlong)dfpredtot * 256 * sizeof(float)));
+			int *topki = malloc((ulong)((vlong)dfpredtot * 256 * sizeof(int)));
+			if(xembed == nil || predh == nil || topkv == nil || topki == nil){
+				free(xembed);
+				free(predh);
+				free(topkv);
+				free(topki);
 				return -1;
+			}
+			for(j = 0; j < ndf; j++){
+				int sb = dfmap[j], blk = dfblks[j];
+				tensorcopyf32(xembed + (vlong)eoff * dim, embedrow(ai, ltok[sb][0]), ai->tokenembeddingtable.kind, dim);
+				for(t = 1; t < blk; t++)
+					tensorcopyf32(xembed + (vlong)(eoff + t) * dim, embedrow(ai, df->mask_token_id), ai->tokenembeddingtable.kind, dim);
+				eoff += blk;
+			}
+			gpu.dflashdraftbatch(dfsess, xembed, dfctxpos, dfblks, ndf, predh, topkv, topki);
+			for(j = 0; j < ndf; j++){
+				int sb = dfmap[j], kb = dfblks[j] - 1;
+				gndraft[sb] = dflashselect(dfsess[j], ltok[sb], qdist[sb], kb,
+					predh + (vlong)poff * dim, topkv + (vlong)poff * 256, topki + (vlong)poff * 256);
+				poff += kb;
+			}
+			free(xembed);
+			free(predh);
+			free(topkv);
+			free(topki);
 		}
-		gtoff[b] = tot;
-		gntok[b] = 1 + nd;
-		gndraft[b] = nd;
-		gfromng[b] = fromng;
-		for(d = 0; d <= nd; d++)
-			flattoks[tot++] = ltok[d];
+
+		for(b = 0; b < ng; b++){
+			int nd = gndraft[b];
+			gtoff[b] = tot;
+			gntok[b] = 1 + nd;
+			for(d = 0; d <= nd; d++)
+				flattoks[tot++] = ltok[b][d];
+		}
 	}
 
 	if(aiforwardbatch(gsess, flattoks, gpos, gntok, ng, usegputopk, batchlogits) == nil)
