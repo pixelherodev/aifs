@@ -2195,8 +2195,6 @@ static const char *ocl_source_p2 =
 "                out_qk[qkbase + (ulong)j] = dec * dqk;\n"
 "            }\n"
 "        }\n"
-"        for (int j = t + 1 + lane; j < 64; j += 32)\n"
-"            out_qk[qkbase + (ulong)j] = 0.0f;\n"
 "    }\n"
 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
 "\n"
