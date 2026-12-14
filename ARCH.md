@@ -4,6 +4,8 @@
 
 The engine is engineered for high-throughput CPU inference on multi-core x86-64 hardware (e.g. AMD Threadripper with 32+ cores). Inference execution is parallelized using a lightweight barrier-synchronized thread pool (`ParallelPool`) communicating through shared memory and fine-grained sense-reversing barriers.
 
+This document covers the CPU execution path. The GPU offload spine (OpenCL; `gpu_ocl.c`, `gpu_kernels.h`, `gputransformer.c`), which drives the qwen4 GDN/MoE/PLE phases, uses its own event-based synchronization and is out of scope here. The on-disk model format is specified in format.md; measured CPU performance history lives in PERF.md.
+
 ```
        +-------------------------------------------------------------+
        |               Layer Input Activations (xb)                  |
@@ -102,6 +104,7 @@ The minimal necessary and sufficient set of barrier synchronization points per t
 | `syncnorm` | End of RMSNorm | Guarantees normalized vector `xb` is fully reduced and broadcast. | All threads reading `st->xb` in `attnproj`. |
 | `syncropenorm` | End of `attnnormrope` | Ensures all Q, K, and V projections, per-head RMSNorm, and RoPE rotations are complete. | `attncore` (where any Q head can attend to any K/V head across the full sequence). |
 | `syncattncore` | End of `attncore` | Ensures all attention output heads are accumulated into `st->xb`. | `attnout` (where `wo` GEMV reads the full concatenated vector `st->xb`). |
+| `syncrouter` | MoE router (ffn.c, MoE layers only) | Guarantees every thread's gate logits are complete before top-k selection, and the token-to-expert grouping is complete before dispatch. | `moeroutertopk` / `moegroupexperts`, then the expert hook. |
 | `syncswiglu` | Middle of FFN | Guarantees fused SwiGLU activation $W_1(x) \odot \text{silu}(W_3(x))$ is finished in `st->hb`. | `w2` Down-projection GEMV. |
 | `syncffn` | End of FFN | Guarantees down-projection and residual addition to `st->x` are complete. | Next layer's initial RMSNorm. |
 
@@ -120,7 +123,7 @@ When `nactive < 4` (e.g. single-threaded mode `nactive == 1` or 2 cores):
 
 ## 5. AVX2 Vectorization & SSE Transition Discipline
 
-In `softmax_avx2` and custom assembly routines:
+In `attnsmvec_avx2` (softmax) and the other hand-written kernels (`avx.s`, `avx512.s`):
 - **AVX/SSE Mixed Execution State:** Executing a legacy 128-bit SSE instruction (e.g. non-VEX `ADDSS`, `MOVSS`) when the CPU is in AVX state causes the hardware to zero out bits 128..255 of the destination register (`YMM`).
 - **Reduction Ordering:** In 2-pass/3-pass kernels (like `softmax`), any 256-bit accumulator register (e.g. `Y7`) MUST undergo full horizontal reduction (`VEXTRACTF128` + `VHADDPS`) down to scalar (`X7`) **prior** to entering the scalar remainder tail loop.
 - **Tail Accumulation:** Once reduced to scalar `X7`, scalar remainder operations (`ADDSS X5, X7`) safely accumulate directly into the scalar float accumulator without corrupting or relying on upper vector lanes.
