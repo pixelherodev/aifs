@@ -1267,6 +1267,8 @@ allockvpair(GpuSession *gs, cl_mem *kc, cl_mem *vc, size_t ksz, size_t vsz, cons
 	gpuvrambytes += (long long)(ksz + vsz);
 }
 
+static void evict_lru_locked(long long need, int exclude_sid);
+
 int
 gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconvsz, int kvprec)
 {
@@ -1313,6 +1315,37 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 	} else {
 		gs->krowb = (size_t)m->dhead + 4;
 		gs->vrowb = (size_t)(m->dhead >> 1) + 4;
+	}
+	/* Evict LRU idle sessions before allocating: without this, a new
+	 * session on a full GPU hit cldie inside clbufnew instead of reclaiming
+	 * VRAM. Sizes mirror the allocations below - keep in sync. The shared
+	 * MTP bak rings are excluded: they are sized MTP_MAX_DRAFT_GPU * per-session
+	 * state and only grow on the first session init. exclude_sid guards the
+	 * fresh slot: used=1 with lastuse 0 would otherwise make it the victim. */
+	{
+		long long need = 0;
+		size_t maxblks = 0;
+		if(m->idxnheads > 0 && m->idxcompress > 0 && m->idxheaddim > 0)
+			maxblks = (size_t)(gs->capseq / m->idxcompress);
+		if(nfull > 0){
+			need += (long long)nfull * m->nkvheads * gs->capseq * (gs->krowb + gs->vrowb);
+			if(maxblks > 0)
+				need += (long long)nfull * maxblks * m->idxheaddim * sizeof(unsigned short)
+					+ (long long)nfull * m->idxcompress * m->idxheaddim * sizeof(float);
+		}
+		if(m->mtpnlayers > 0){
+			need += (long long)m->mtpnlayers * m->nkvheads * gs->capseq * (gs->krowb + gs->vrowb);
+			if(maxblks > 0)
+				need += (long long)m->mtpnlayers * maxblks * m->idxheaddim * sizeof(unsigned short)
+					+ 2 * (long long)m->mtpnlayers * m->idxcompress * m->idxheaddim * sizeof(float);
+		}
+		if(nlinear > 0)
+			need += (long long)nlinear * m->nvheads * m->dk * m->dv * sizeof(float)
+				+ (long long)nlinear * m->convdim * (m->K - 1) * sizeof(float);
+		if(pleconvsz > 0)
+			need += pleconvsz;
+		if(need > 0)
+			evict_lru_locked(need, sid);
 	}
 
 	{
