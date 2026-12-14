@@ -317,6 +317,7 @@ enum {
 	GPROFATTNROPE,
 	GPROFATTNCORE,
 	GPROFATTNWO,
+	GPROFFFNNORM,
 	GPROFSHARED,
 	GPROFMOEEW13,
 	GPROFMOEEW2,
@@ -347,6 +348,7 @@ static const char *gprofnames[GPROFNBUCKETS] = {
 	"Attn RoPE+KV",
 	"Attn Core",
 	"Attn Wo",
+	"FFN Norm/HC",
 	"Shared FFN",
 	"Hot MoE W13+Act",
 	"Hot MoE W2+Scat",
@@ -2655,7 +2657,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 	devbufensure(&devxb, xbbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, q8tot, CL_MEM_READ_WRITE);
 
-	gpuprof.bucket = lc->islinear ? GPROFGDNNORM : GPROFATTNNORM;
+	gpuprof.bucket = GPROFFFNNORM;
 	if(m->hccount > 0)
 		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->mlphcnorm, lc->mlphcdown, lc->mlphcup, lc->mlphcinj, ntok, 1, 1);
 	else
@@ -3079,10 +3081,11 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 
 		gpuprof.bucket = GPROFGDNGNORM;
 		{
-			size_t ngsz[2] = { (size_t)m->nvheads * 32, (size_t)ntok };
-			size_t nlsz[2] = { 32, 1 };
+			size_t nhpad = ((size_t)m->nvheads + 7UL) & ~7UL;
+			size_t ngsz[3] = { 32, nhpad, (size_t)ntok };
+			size_t nlsz[3] = { 32, 8, 1 };
 			ClArg na[] = { AMEM(devyq8.mem), AMEM(devgy.mem), AMEM(scratcho2.mem), AMEM(lnbuf), AINT(m->valdim), AINT(m->nvheads), AFLT(m->eps), AINT(m->gdnsigmoid) };
-			cllaunch(k_gdn_gated_norm_quant, "gdn_gated_norm_quant", 2, ngsz, nlsz, na, 8, NULL);
+			cllaunch(k_gdn_gated_norm_quant, "gdn_gated_norm_quant", 3, ngsz, nlsz, na, 8, NULL);
 		}
 	}
 
