@@ -90,6 +90,7 @@ static cl_kernel k_gemv_f32_ab;
 static cl_kernel kmoegatef32;
 static cl_kernel k_gdn_conv1d;
 static cl_kernel k_gdn_rec_panel;
+static cl_kernel k_gdn_replay_bak;
 static cl_kernel k_gdn_chunk_prep;
 static cl_kernel k_gdn_chunk_state;
 static cl_kernel k_gdn_gated_norm_quant;
@@ -181,7 +182,7 @@ static DevBuf devattnml, devattnacc;
 static DevBuf devidxqk, devqsascores, devqsatopblk, devqsaublk, devqsaumask, devqsaucnt;
 static DevBuf devgdnw, devgdnu, devgdnqdec, devgdnkdec, devgdnqk, devgdnglast;
 static DevBuf devhcnorm, devhcq8, devhcmid, devhcgate, devhcinj;
-static DevBuf gdnstatebak, gdnconvbak, pleconvbak, idxkrawbak;
+static DevBuf gdnstatebak, gdnkbak, gdndeltabak, gdndecaybak, gdnconvbak, pleconvbak, idxkrawbak;
 static GpuDFlashCfg gpudflash;
 static GpuDFlashLayerCfg *gpudflashlayers;
 static DevBuf devdftaps, devdfx, devdfxn, devdfxc, devdfproj, devdfq, devdfk, devdfv, devdfa, devdfhb1, devdfhb3, devdfq8;
@@ -578,6 +579,7 @@ initkernels(void)
 		{ &kmoegatef32,            "moegatef32", 0 },
 		{ &k_gdn_conv1d,           "gdn_conv1d", 0 },
 		{ &k_gdn_rec_panel,        "gdnrecpanel", 0 },
+		{ &k_gdn_replay_bak,       "gdn_replay_bak", 0 },
 		{ &k_gdn_chunk_prep,       "gdn_chunk_prep", 0 },
 		{ &k_gdn_chunk_state,      "gdn_chunk_state", 0 },
 		{ &k_gdn_gated_norm_quant, "gdn_gated_norm_quant", 0 },
@@ -1439,7 +1441,7 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 					+ 2 * (long long)m->mtpnlayers * m->idxcompress * m->idxheaddim * sizeof(float);
 		}
 		if(nlinear > 0)
-			need += (long long)nlinear * m->nvheads * m->dk * m->dv * sizeof(unsigned short)
+			need += (long long)nlinear * m->nvheads * m->dk * m->dv * sizeof(float)
 				+ (long long)nlinear * m->convdim * (m->K - 1) * sizeof(float);
 		if(pleconvsz > 0)
 			need += pleconvsz;
@@ -1463,7 +1465,7 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 	}
 	if(nlinear > 0){
 		cl_int err;
-		gs->statesz = (size_t)nlinear * (size_t)m->nvheads * (size_t)m->dk * (size_t)m->dv * sizeof(unsigned short);
+		gs->statesz = (size_t)nlinear * (size_t)m->nvheads * (size_t)m->dk * (size_t)m->dv * sizeof(float);
 		gs->convsz = (size_t)nlinear * (size_t)m->convdim * (size_t)(m->K - 1) * sizeof(float);
 		gs->gdn_state = clbufalloc_retry(CL_MEM_READ_WRITE, gs->statesz, NULL, sid, &err);
 		if(gs->gdn_state == NULL){ gpuwarn("gpusessioninit gdn_state", err); goto initfail; }
@@ -1474,7 +1476,11 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 		gs->vrambytes += (long long)(gs->statesz + gs->convsz);
 		gpuvrambytes += (long long)(gs->statesz + gs->convsz);
 		if(hasbak){
-			devbufensure(&gdnstatebak, (size_t)MTP_MAX_DRAFT_GPU * gs->statesz, CL_MEM_READ_WRITE);
+			size_t nlh = (size_t)nlinear * (size_t)m->nvheads;
+			devbufensure(&gdnstatebak, gs->statesz, CL_MEM_READ_WRITE);
+			devbufensure(&gdnkbak, (size_t)MTP_MAX_DRAFT_GPU * nlh * (size_t)m->dk * sizeof(float), CL_MEM_READ_WRITE);
+			devbufensure(&gdndeltabak, (size_t)MTP_MAX_DRAFT_GPU * nlh * (size_t)m->dv * sizeof(float), CL_MEM_READ_WRITE);
+			devbufensure(&gdndecaybak, (size_t)MTP_MAX_DRAFT_GPU * nlh * sizeof(float), CL_MEM_READ_WRITE);
 			devbufensure(&gdnconvbak, (size_t)MTP_MAX_DRAFT_GPU * gs->convsz, CL_MEM_READ_WRITE);
 		}
 	}
@@ -1803,26 +1809,8 @@ gpusnapxfer(int sessid, float *gdnstate, long long statesz, float *gdnconv, long
 	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
 	if(gdnstate != NULL && gs->gdn_state != NULL && statesz > 0){
-		size_t n = (size_t)statesz / sizeof(float);
-		unsigned short *tmp = malloc(n * sizeof(unsigned short));
-		size_t i;
-		if(tmp == NULL)
-			cldie("gpusnapxfer gdn_state OOM", -1);
-		if(tohost){
-			clread(gs->gdn_state, CL_TRUE, 0, n * sizeof(unsigned short), tmp, "gpusnapsave gdn_state");
-			for(i = 0; i < n; i++){
-				unsigned int u = (unsigned int)tmp[i] << 16;
-				memcpy(&gdnstate[i], &u, sizeof(float));
-			}
-		} else {
-			for(i = 0; i < n; i++){
-				unsigned int u;
-				memcpy(&u, &gdnstate[i], sizeof(float));
-				tmp[i] = (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-			}
-			clwrite(gs->gdn_state, CL_TRUE, 0, n * sizeof(unsigned short), tmp, "gpusnaprestore gdn_state");
-		}
-		free(tmp);
+		if(tohost) clread(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnapsave gdn_state");
+		else clwrite(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnaprestore gdn_state");
 	}
 	if(gdnconv != NULL && gs->gdn_conv != NULL && convsz > 0){
 		if(tohost) clread(gs->gdn_conv, CL_TRUE, 0, (size_t)convsz, gdnconv, "gpusnapsave gdn_conv");
@@ -1871,9 +1859,17 @@ gpugdnrollback(int sessid, int slot)
 	assert(slot >= 0 && slot < MTP_MAX_DRAFT_GPU);
 	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
-	if(gs->has_bak && gdnstatebak.mem != NULL && gs->statesz > 0){
-		err = clEnqueueCopyBuffer(gpuq, gdnstatebak.mem, gs->gdn_state, (size_t)slot * gs->statesz, 0, gs->statesz, 0, NULL, NULL);
-		if(err != CL_SUCCESS) cldie("gpugdnrollback gdn_state", err);
+	if(gs->has_bak && gdnstatebak.mem != NULL && gdnkbak.mem != NULL && gs->statesz > 0){
+		GpuModelCfg *m = &gpumodel;
+		size_t gsz[2] = { (size_t)((m->dv + 15) >> 4) * 16, (size_t)gs->nlinear * (size_t)m->nvheads * 8 };
+		size_t lsz[2] = { 16, 8 };
+		ClArg a[] = {
+			AMEM(gs->gdn_state), AMEM(gdnstatebak.mem),
+			AMEM(gdnkbak.mem), AMEM(gdndeltabak.mem), AMEM(gdndecaybak.mem),
+			AINT(gs->nlinear), AINT(m->nvheads), AINT(m->dk), AINT(m->dv), AINT(slot),
+		};
+		gpuprof.bucket = GPROFGDNREC;
+		cllaunch(k_gdn_replay_bak, "gdn_replay_bak", 2, gsz, lsz, a, 10, NULL);
 	}
 	if(gs->has_bak && gdnconvbak.mem != NULL && gs->convsz > 0){
 		err = clEnqueueCopyBuffer(gpuq, gdnconvbak.mem, gs->gdn_conv, (size_t)slot * gs->convsz, 0, gs->convsz, 0, NULL, NULL);
@@ -3066,15 +3062,19 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 				cllaunch(k_gdn_chunk_state, "gdn_chunk_state", 2, sgsz, slsz, sa, 14, NULL);
 			}
 		} else {
+			cl_mem kbak = (gs->has_bak && gdnkbak.mem != NULL) ? gdnkbak.mem : buf_dummy;
+			cl_mem delbak = (gs->has_bak && gdndeltabak.mem != NULL) ? gdndeltabak.mem : buf_dummy;
+			cl_mem decbak = (gs->has_bak && gdndecaybak.mem != NULL) ? gdndecaybak.mem : buf_dummy;
 			size_t gsz[2] = { (size_t)((m->dv + 15) >> 4) * 16, (size_t)m->nvheads * 8 };
 			size_t lsz[2] = { 16, 8 };
 			ClArg a[] = {
-				AMEM(gs->gdn_state), AMEM(sbak), AMEM(scratcho1.mem), AMEM(devga.mem), AMEM(devgb.mem),
+				AMEM(gs->gdn_state), AMEM(sbak), AMEM(kbak), AMEM(delbak), AMEM(decbak),
+				AMEM(scratcho1.mem), AMEM(devga.mem), AMEM(devgb.mem),
 				AMEM(dtbuf), AMEM(albuf), AMEM(devgy.mem),
 				AINT(lidx), AINT(gs->nlinear), AINT(m->convdim), AINT(m->valdim),
 				AINT(m->nvheads), AINT(m->dk), AINT(m->dv), AINT(ntok), AINT(vflag),
 			};
-			cllaunch(k_gdn_rec_panel, "gdn_rec_panel", 2, gsz, lsz, a, 17, NULL);
+			cllaunch(k_gdn_rec_panel, "gdn_rec_panel", 2, gsz, lsz, a, 20, NULL);
 		}
 
 		gpuprof.bucket = GPROFGDNGNORM;
