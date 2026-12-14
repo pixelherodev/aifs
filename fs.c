@@ -1567,6 +1567,10 @@ turnabortprefill(ActiveTurn *at, int ret)
 	s->done = 1;
 	s->generating = 0;
 	drainwaiters(s);
+#ifdef USE_GPU
+	if(s->session.gpusessid > 0)
+		gpusessionpin(s->session.gpusessid, 0);
+#endif
 	decrefsess(s);
 	qunlock(&srvstate.lk);
 
@@ -1807,6 +1811,10 @@ turnfinish(ActiveTurn *at)
 	if(!stopnow)
 		turnsaveprefix(s, at->pbuf, at->gentokens, at->ngen);
 
+#ifdef USE_GPU
+	if(s->session.gpusessid > 0)
+		gpusessionpin(s->session.gpusessid, 0);
+#endif
 	qlock(&srvstate.lk);
 	s->done = 1;
 	s->generating = 0;
@@ -1873,8 +1881,13 @@ schedadmit(ActiveTurn *slots, int *nactive, int maxslots)
 			metricsresetprefill();
 			hadactive = 1;
 		}
-		if(turnbegin(&slots[*nactive], s, pbuf) == 0)
+		if(turnbegin(&slots[*nactive], s, pbuf) == 0){
+#ifdef USE_GPU
+			if(s->session.gpusessid > 0)
+				gpusessionpin(s->session.gpusessid, 1);
+#endif
 			(*nactive)++;
+		}
 	}
 }
 

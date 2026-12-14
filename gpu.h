@@ -117,6 +117,7 @@ void gpuxupload(float *x, int width, int ntok, int expand);
 int gpuhaserr(void);
 void gpuerrclear(void);
 int gpusessionrestore(int sessid);
+void gpusessionpin(int sessid, int pinned);
 void gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify);
 void gpuplelayerbatch(int *sessids, int *ntoks, int nbatch, int layer, float *pleemb);
 void gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout);

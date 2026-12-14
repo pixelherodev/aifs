@@ -40,6 +40,7 @@ struct GpuSession {
 	cl_mem df_kcache, df_vcache;
 	long long vrambytes;
 	int evicted;
+	int pinned;
 	unsigned long long lastuse;
 	void *hostbuf[SESSNBUFS];
 	size_t bufsz[SESSNBUFS];
@@ -1653,7 +1654,7 @@ evict_idle_sessions_locked(long long need, int exclude_sid)
 		int i;
 		for(i = 0; i < MAXGPUSESSIONS; i++){
 			GpuSession *gs = &gpusessions[i];
-			if(!gs->used || gs->evicted || (i + 1) == exclude_sid)
+			if(!gs->used || gs->evicted || gs->pinned || (i + 1) == exclude_sid)
 				continue;
 			if(gs->lastuse < bestuse){
 				bestuse = gs->lastuse;
@@ -1735,6 +1736,17 @@ gpusessionrestore(int sessid)
 		sessid, (double)gs->vrambytes / (1024.0 * 1024.0 * 1024.0));
 	pthread_mutex_unlock(&gpulock);
 	return 0;
+}
+
+void
+gpusessionpin(int sessid, int pinned)
+{
+	if(!gpuenabled || sessid <= 0 || sessid > MAXGPUSESSIONS)
+		return;
+	pthread_mutex_lock(&gpulock);
+	if(gpusessions[sessid - 1].used)
+		gpusessions[sessid - 1].pinned = pinned ? 1 : 0;
+	pthread_mutex_unlock(&gpulock);
 }
 
 void
@@ -3404,7 +3416,7 @@ enum {
 	MOEKVHEADROOM = 256LL * 1024 * 1024,
 };
 
-#define MOESLABSZ (512ULL * 1024 * 1024)
+#define MOESLABSZ (768ULL * 1024 * 1024)
 
 typedef struct MoeExpSrc MoeExpSrc;
 struct MoeExpSrc {
