@@ -536,6 +536,8 @@ enum {
 
 enum {
 	MAXBATCH = 8,
+	MAXSPECBATCH = 4,
+	TOKBUDGET = 8,
 	PREFILL_CHUNK = MOE_CHUNK,
 	PREFILLCOLDCHUNK = 256,
 	PREFILLINTERLEAVE = 256,
@@ -556,8 +558,10 @@ struct ParallelPool {
 	float *logitsout;
 
 	int batchn;
+	int batchspec;
 	AISession *batchsess[MAXBATCH];
 	int batchpos[MAXBATCH];
+	int batchntok[MAXBATCH];
 	float *batchlogits;
 
 	int taskmode;
@@ -661,6 +665,7 @@ struct GpuOps {
 	void (*snapkvsave)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
 	void (*snapkvrestore)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
 	void (*gdnrollback)(AISession *s, int slot);
+	void (*gdnrollbackslot)(AISession *s, int bslot, int slot);
 	void (*mtpidxsync)(AISession *s, int restore);
 	int  (*spineready)(AISession *s);
 	int  (*mtpready)(AISession *s);
@@ -669,6 +674,7 @@ struct GpuOps {
 	int  (*mtp)(AISession *s, int tid, int nactive, int *localsense);
 	int  (*dflashready)(AISession *s);
 	void (*dflashctx)(AISession *s, int startpos, int ntok);
+	void (*dflashctxbatch)(AISession **sess, int *startpos, int *ntoks, int *tokoffs, int nbatch, int tot);
 	void (*dflashdraft)(AISession *s, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki);
 };
 

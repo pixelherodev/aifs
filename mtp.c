@@ -1133,9 +1133,10 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 	static vlong batchlogitscap;
 	AI *ai;
 	AISession *gsess[MAXBATCH];
-	u32int gtok[MAXBATCH];
-	int gpos[MAXBATCH];
-	int b, ng = 0;
+	u32int gtok0[MAXBATCH], flattoks[MAXBATCH * 4];
+	SampleDist qdist[MAXSPECBATCH][MTP_MAX_DRAFT];
+	int gpos[MAXBATCH], gntok[MAXBATCH], gtoff[MAXBATCH], gndraft[MAXBATCH], gfromng[MAXBATCH], dfntok[MAXBATCH];
+	int b, d, ng = 0, tot = 0, usegputopk = 1;
 	vlong need;
 
 	assert(sess != nil && tokout != nil && nbatch >= 2 && nbatch <= MAXBATCH);
@@ -1165,9 +1166,8 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 		else if(ai->thinkstart > 0 && t == ai->thinkstart)
 			s->inthink = 1;
 		rephistpush(s, t);
-		tokhistpush(s, s->pos, t);
 		gsess[ng] = s;
-		gtok[ng] = t;
+		gtok0[ng] = t;
 		gpos[ng] = (int)s->pos;
 		ng++;
 	}
@@ -1175,21 +1175,156 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 	if(ng == 0)
 		return 0;
 	if(ng == 1){
-		if(aiforward(gsess[0], &gtok[0], 1, gpos[0]) == nil)
+		if(aiforward(gsess[0], &gtok0[0], 1, gpos[0]) == nil)
 			return -1;
+		tokhistpush(gsess[0], (u32int)gpos[0], gtok0[0]);
 		gsess[0]->pos++;
 		gsess[0]->mtp_pending_tok = aisample(gsess[0]);
 		gsess[0]->mtp_has_pending = 1;
 		return 0;
 	}
 
-	if(aiforwardbatch(gsess, gtok, gpos, ng, batchlogits) == nil)
-		return -1;
 	for(b = 0; b < ng; b++){
-		gsess[b]->pos++;
-		gsess[b]->mtp_h_valid = 0;
-		gsess[b]->mtp_pending_tok = samplelogits(gsess[b], batchlogits + (vlong)b * ai->nvocab);
-		gsess[b]->mtp_has_pending = 1;
+		AISession *s = gsess[b];
+		u32int ltok[MTP_MAX_DRAFT + 1];
+		int usedflash = (ai->dflash != nil && s->mtp_k > 0 && gpu.dflashready != nil && gpu.dflashready(s));
+		int kb = 0, nd = 0, fromng = 0;
+
+		if(!(s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64
+			&& gpu.spineready != nil && gpu.spineready(s)))
+			usegputopk = 0;
+
+		if(ng <= MAXSPECBATCH && usedflash){
+			int base = (TOKBUDGET / ng) - 1;
+			int rem = TOKBUDGET % ng;
+			kb = base + (b < rem ? 1 : 0);
+			if(kb > s->mtp_k)
+				kb = s->mtp_k;
+			if(kb > (int)ai->dflash->block_size - 1)
+				kb = (int)ai->dflash->block_size - 1;
+			if(kb > MTP_MAX_DRAFT)
+				kb = MTP_MAX_DRAFT;
+			if(gpos[b] + 1 + kb > (int)ai->maxseq)
+				kb = (int)ai->maxseq - gpos[b] - 1;
+			if(kb < 0)
+				kb = 0;
+		}
+		ltok[0] = gtok0[b];
+		if(kb > 0){
+			nd = (!s->ngramskip) ? ngramdraft(s, ltok, qdist[b], kb) : 0;
+			if(nd > 0)
+				fromng = 1;
+			else
+				nd = dflashdraft(s, ltok, qdist[b], kb);
+			if(nd < 0)
+				return -1;
+		}
+		gtoff[b] = tot;
+		gntok[b] = 1 + nd;
+		gndraft[b] = nd;
+		gfromng[b] = fromng;
+		for(d = 0; d <= nd; d++)
+			flattoks[tot++] = ltok[d];
 	}
+
+	if(aiforwardbatch(gsess, flattoks, gpos, gntok, ng, usegputopk, batchlogits) == nil)
+		return -1;
+
+	for(b = 0; b < ng; b++){
+		AISession *s = gsess[b];
+		int off = gtoff[b], nd = gndraft[b];
+		u32int *tb = flattoks + off;
+
+		if(nd == 0){
+			tokhistpush(s, (u32int)gpos[b], tb[0]);
+			s->pos++;
+			s->mtp_h_valid = 0;
+			if(usegputopk)
+				s->mtp_pending_tok = samplegputopk(s, pool.gputopkv + off * 256, pool.gputopki + off * 256, 256);
+			else
+				s->mtp_pending_tok = samplelogits(s, batchlogits + (vlong)off * ai->nvocab);
+			s->mtp_has_pending = 1;
+			dfntok[b] = 1;
+			continue;
+		}
+
+		{
+			int nacc = 0, hiteos = 0, ncommit;
+			int stochastic = (s->config.° > 0.0f && s->config.topk != 1);
+			u32int target;
+
+			s->mtp_qhead = 0;
+			s->mtp_qtail = 0;
+			for(d = 0; d < nd; d++){
+				int accepted;
+				s->mtp_drafted_pos[d]++;
+				if(stochastic){
+					SampleDist pdist;
+					if(usegputopk)
+						distfromgpu(s, pool.gputopkv + (off + d) * 256, pool.gputopki + (off + d) * 256, 256, &pdist);
+					else
+						distfromlogits(s, batchlogits + (vlong)(off + d) * ai->nvocab, (int)ai->nvocab, 1, &pdist);
+					accepted = specaccept(s, tb[1 + d], &qdist[b][d], &pdist, &target);
+					if(accepted)
+						target = tb[1 + d];
+				} else {
+					if(usegputopk)
+						target = samplegputopk(s, pool.gputopkv + (off + d) * 256, pool.gputopki + (off + d) * 256, 256);
+					else
+						target = samplelogits(s, batchlogits + (vlong)(off + d) * ai->nvocab);
+					accepted = (target == tb[1 + d]);
+				}
+				if(accepted){
+					s->mtp_queue[s->mtp_qtail++] = tb[1 + d];
+					s->mtp_accepted_pos[d]++;
+					nacc++;
+					if(tb[1 + d] == ai->eos || tb[1 + d] == ai->imend){
+						hiteos = 1;
+						break;
+					}
+					rephistpush(s, tb[1 + d]);
+					if(ai->thinkend > 0 && tb[1 + d] == ai->thinkend){
+						s->inthink = 0;
+						if(s->config.phasesplit)
+							break;
+					} else if(ai->thinkstart > 0 && tb[1 + d] == ai->thinkstart){
+						s->inthink = 1;
+					}
+				} else {
+					s->mtp_pending_tok = target;
+					s->mtp_has_pending = 1;
+					break;
+				}
+			}
+			ncommit = hiteos ? (nacc - 1) : nacc;
+			s->mtp_drafted += nd;
+			s->mtp_accepted += nacc;
+			s->mtp_ema_acc = 0.8f * s->mtp_ema_acc + 0.2f * ((float)nacc / (float)nd);
+
+			if(ncommit < nd){
+				if(ai->arch == AQWEN4 && ai->plefd >= 0)
+					memmove(s->pletokhist, s->plehistbak[ncommit], sizeof(s->pletokhist));
+				if(gpu.gdnrollbackslot != nil)
+					gpu.gdnrollbackslot(s, b, ncommit);
+			}
+			if(!hiteos && !s->mtp_has_pending){
+				if(usegputopk)
+					s->mtp_pending_tok = samplegputopk(s, pool.gputopkv + (off + ncommit) * 256, pool.gputopki + (off + ncommit) * 256, 256);
+				else
+					s->mtp_pending_tok = samplelogits(s, batchlogits + (vlong)(off + ncommit) * ai->nvocab);
+				s->mtp_has_pending = 1;
+			}
+			s->ngramskip = (gfromng[b] && nacc == 0) ? 1 : 0;
+			for(d = 0; d <= ncommit; d++)
+				tokhistpush(s, (u32int)(gpos[b] + d), tb[d]);
+			s->pos += 1 + ncommit;
+			s->mtp_pos = (int)s->pos - 1;
+			s->mtp_h_valid = 0;
+			dfntok[b] = 1 + ncommit;
+		}
+	}
+
+	if(tot > ng && ai->dflash != nil && gpu.dflashctxbatch != nil)
+		gpu.dflashctxbatch(gsess, gpos, dfntok, gtoff, ng, tot);
 	return 0;
 }

@@ -442,6 +442,12 @@ gpusessgdnrollback(AISession *s, int slot)
 }
 
 static void
+gpusessgdnrollbackslot(AISession *s, int bslot, int slot)
+{
+	gpugdnrollbackslot(s->gpusessid, bslot, slot);
+}
+
+static void
 gpusessmtpidxsync(AISession *s, int restore)
 {
 	gpumtpidxsync(s->gpusessid, restore);
@@ -561,9 +567,9 @@ gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int 
 			int sids[MAXBATCH];
 			gpubatchsessids(sids);
 			if(lw->type == LAYER_LINEAR_ATTN)
-				gpugdnlayerbatch(sids, pool.batchn, layer, lidx, (float*)st->xb.data, xbq8, bstride, nil);
+				gpugdnlayerbatch(sids, pool.batchntok, pool.batchn, layer, lidx, (float*)st->xb.data, xbq8, bstride, nil);
 			else
-				gpuattnlayerbatch(sids, pool.batchpos, pool.batchn, layer, fidx, (float*)st->xb.data, xbq8, bstride, nil);
+				gpuattnlayerbatch(sids, pool.batchpos, pool.batchntok, pool.batchn, layer, fidx, (float*)st->xb.data, xbq8, bstride, nil);
 		} else if(lw->type == LAYER_LINEAR_ATTN){
 			gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, (float*)st->xb.data, xbq8, bstride, nil);
 		} else {
@@ -602,17 +608,17 @@ gpufinalstep(AISession *s, int tid, int nactive, int *localsense)
 		float *xbout = (isbatch || (ai->arch == AQWEN4 && !isprefill)) ? nil : (float*)st->xb.data;
 		float *hcxout = (!isbatch && ai->arch == AQWEN4 && ai->mtp_nlayers > 0) ? (float*)st->hcx.data : nil;
 		gpufinalclsrun(s, 0, pool.ntokens, !pool.verify_mode && !isbatch && pool.ntokens == 1,
-			xbout, hcxout, logits, pool.verify_mode ? pool.gpuargmax : 0, 0);
+			xbout, hcxout, logits, (pool.verify_mode || isbatch) ? pool.gpuargmax : 0, 0);
 		if(!isbatch && !pool.verify_mode && ai->mtp_nlayers > 0 && s->mtp_h != nil){
 			float *hsrc = (ai->arch == AQWEN4) ? (float*)st->hcx.data : (float*)st->xb.data;
 			vlong hdim = mtphdim(ai);
 			memmove(s->mtp_h, hsrc + ((vlong)(pool.ntokens - 1) * hdim), (ulong)hdim * sizeof(float));
 			s->mtp_h_valid = 1;
 		}
-		if(isbatch && ai->dflash != nil && gpudflashready()){
+		if(isbatch && !pool.batchspec && ai->dflash != nil && gpudflashready()){
 			int sids[MAXBATCH], b;
 			gpubatchsessids(sids);
-			gpudflashctxbatch(sids, pool.batchpos, pool.batchn);
+			gpudflashctxbatch(sids, pool.batchpos, nil, nil, pool.batchn, pool.batchn);
 			for(b = 0; b < pool.batchn; b++){
 				if(pool.batchsess[b]->mtp_k > 0)
 					pool.batchsess[b]->dflash_ctx_pos = pool.batchpos[b] + 1;
@@ -626,7 +632,7 @@ gpufinalstep(AISession *s, int tid, int nactive, int *localsense)
 			gpumoepromesync(isprefill);
 			pool.wall.moepromo += nsec() - pw0;
 		}
-		if(pool.verify_mode)
+		if(pool.verify_mode || pool.batchspec)
 			pool.wall.stepverify++;
 		else if(!isprefill)
 			pool.wall.stepdecode++;
@@ -699,9 +705,9 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 		int sids[MAXBATCH];
 		gpubatchsessids(sids);
 		if(lw->type == LAYER_LINEAR_ATTN)
-			gpugdnlayerbatch(sids, pool.batchn, layer, lidx, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
+			gpugdnlayerbatch(sids, pool.batchntok, pool.batchn, layer, lidx, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
 		else
-			gpuattnlayerbatch(sids, pool.batchpos, pool.batchn, layer, fidx, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
+			gpuattnlayerbatch(sids, pool.batchpos, pool.batchntok, pool.batchn, layer, fidx, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
 	} else if(lw->type == LAYER_LINEAR_ATTN){
 		gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
 	} else {
@@ -814,7 +820,7 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 		if(tid != 0){
 			if(doasyncple){
 				if(pool.batchn > 1)
-					plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchn, tid - 1, nactive - 1);
+					plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, tid - 1, nactive - 1);
 				else
 					plelookupwork(s, pool.tokens, pool.ntokens, tid - 1, nactive - 1);
 				__atomic_add_fetch(&pool.pledone, 1, __ATOMIC_RELEASE);
@@ -828,19 +834,19 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 						while(__atomic_load_n(&pool.pledone, __ATOMIC_ACQUIRE) < nactive - 1)
 							;
 						if(pool.batchn > 1)
-							plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchn);
+							plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn);
 						else
 							plehistupdate(s, pool.tokens, pool.ntokens, pool.verify_mode);
 					} else if(pool.batchn > 1){
-						plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchn, 0, 1);
-						plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchn);
+						plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, 0, 1);
+						plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn);
 					} else {
 						plelookup(s, pool.tokens, pool.ntokens, pool.verify_mode, 0, 1, localsense);
 					}
 					if(pool.batchn > 1){
 						int sids[MAXBATCH];
 						gpubatchsessids(sids);
-						gpuplelayerbatch(sids, pool.batchn, layer, (float*)st->pleemb.data);
+						gpuplelayerbatch(sids, pool.batchntok, pool.batchn, layer, (float*)st->pleemb.data);
 					} else {
 						gpuplelayer(s->gpusessid, layer, (float*)st->pleemb.data, pool.ntokens, pool.verify_mode);
 					}
@@ -855,13 +861,13 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 		for(layer = 0; layer < (int)ai->nlayers; layer++){
 			if(ai->arch == AQWEN4 && ai->layerple[layer] && ai->plefd >= 0){
 				if(pool.batchn > 1){
-					plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchn, tid, nactive);
+					plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, tid, nactive);
 					barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 					if(tid == 0){
 						int sids[MAXBATCH];
 						gpubatchsessids(sids);
-						plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchn);
-						gpuplelayerbatch(sids, pool.batchn, layer, (float*)st->pleemb.data);
+						plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn);
+						gpuplelayerbatch(sids, pool.batchntok, pool.batchn, layer, (float*)st->pleemb.data);
 					}
 				} else {
 					plelookup(s, pool.tokens, pool.ntokens, pool.verify_mode, tid, nactive, localsense);
@@ -1000,6 +1006,22 @@ gpudflashsessctx(AISession *s, int startpos, int ntok)
 }
 
 static void
+gpudflashsessctxbatch(AISession **sess, int *startpos, int *ntoks, int *tokoffs, int nbatch, int tot)
+{
+	int sids[MAXBATCH], b;
+
+	if(nbatch <= 0 || tot <= 0 || !gpudflashready())
+		return;
+	for(b = 0; b < nbatch; b++)
+		sids[b] = (sess[b] != nil && gpudflashsessready(sess[b])) ? sess[b]->gpusessid : 0;
+	gpudflashctxbatch(sids, startpos, ntoks, tokoffs, nbatch, tot);
+	for(b = 0; b < nbatch; b++){
+		if(sids[b] > 0 && ntoks[b] > 0)
+			sess[b]->dflash_ctx_pos = startpos[b] + ntoks[b];
+	}
+}
+
+static void
 gpudflashsessdraft(AISession *s, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki)
 {
 	if(!gpudflashsessready(s))
@@ -1029,6 +1051,7 @@ gputransformerinit(void)
 	gpu.snapkvsave = gpusesskvsave;
 	gpu.snapkvrestore = gpusesskvrestore;
 	gpu.gdnrollback = gpusessgdnrollback;
+	gpu.gdnrollbackslot = gpusessgdnrollbackslot;
 	gpu.mtpidxsync = gpusessmtpidxsync;
 	gpu.spineready = gpuspineready;
 	gpu.mtpready = gpumtpready;
@@ -1037,5 +1060,6 @@ gputransformerinit(void)
 	gpu.mtp = gputransformermtp;
 	gpu.dflashready = gpudflashsessready;
 	gpu.dflashctx = gpudflashsessctx;
+	gpu.dflashctxbatch = gpudflashsessctxbatch;
 	gpu.dflashdraft = gpudflashsessdraft;
 }

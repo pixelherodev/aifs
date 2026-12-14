@@ -1910,16 +1910,21 @@ scheddecodetick(ActiveTurn *slots, int *nactive)
 		return;
 	}
 
-	/* B >= 2: drain any queued speculative tokens first, then lockstep-batch
-	 * the remaining GPU sessions via aistepbatch(). */
+	/* B >= 2: drain any queued speculative tokens first so all surviving
+	 * sessions enter aistepbatch() in lockstep. */
 	for(i = 0; i < ndec; i++){
 		AISession *as = &dec[i]->s->session;
-		if(as->mtp_qhead < as->mtp_qtail){
+		int done = 0;
+		while(as->mtp_qhead < as->mtp_qtail){
 			vlong tok = aistep(as);
-			if(turnemittok(dec[i], tok))
+			if(turnemittok(dec[i], tok)){
 				turnfinish(dec[i]);
-			continue;
+				done = 1;
+				break;
+			}
 		}
+		if(done)
+			continue;
 		aisamplepending(as);
 		bat[nbat] = dec[i];
 		bsess[nbat] = as;
@@ -1936,8 +1941,18 @@ scheddecodetick(ActiveTurn *slots, int *nactive)
 				turnfinish(bat[i]);
 		} else {
 			for(i = 0; i < nbat; i++){
-				if(turnemittok(bat[i], btoks[i]))
+				AISession *as = bsess[i];
+				if(turnemittok(bat[i], btoks[i])){
 					turnfinish(bat[i]);
+					continue;
+				}
+				while(as->mtp_qhead < as->mtp_qtail){
+					vlong qtok = aistep(as);
+					if(turnemittok(bat[i], qtok)){
+						turnfinish(bat[i]);
+						break;
+					}
+				}
 			}
 		}
 	}

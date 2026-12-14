@@ -521,29 +521,40 @@ plelookupwork(AISession *s, u32int *tokens, int ntokens, int tid, int nactive)
 }
 
 void
-plelookupbatchwork(AISession **sess, u32int *tokens, int nbatch, int tid, int nactive)
+plelookupbatchwork(AISession **sess, u32int *tokens, int *ntoks, int nbatch, int tid, int nactive)
 {
 	AI *ai = sess[0]->ai;
 	int ctxlen = (int)ai->plengram - 1;
 	int nheads = (int)ai->pleheads;
 	int totheads = ctxlen * nheads;
-	int total = nbatch * totheads;
-	int idx;
+	int tottoks = 0, b, idx;
+	int toksess[MAXBATCH * 8], toklocal[MAXBATCH * 8];
 	uchar raw[512];
 
+	for(b = 0; b < nbatch; b++){
+		int k, nt = ntoks[b];
+		for(k = 0; k < nt; k++){
+			assert(tottoks < (int)nelem(toksess));
+			toksess[tottoks] = b;
+			toklocal[tottoks] = k;
+			tottoks++;
+		}
+	}
 	assert(ai->plefd >= 0 && ai->plerowbytes <= sizeof(raw));
-	for(idx = tid; idx < total; idx += nactive){
-		int b = idx / totheads;
+	for(idx = tid; idx < tottoks * totheads; idx += nactive){
+		int t = idx / totheads;
+		int sb = toksess[t];
+		int lt = toklocal[t];
 		int head = idx % totheads;
 		int ng = 2 + head / nheads;
 		int p, saweos = 0;
 		u64int sh[8], mixed, row;
 		vlong off;
-		float *out = (float*)sess[0]->state.pleemb.data + (vlong)b * ai->pleembeddim;
+		float *out = (float*)sess[0]->state.pleemb.data + (vlong)t * ai->pleembeddim;
 
-		sh[0] = (u64int)tokens[b];
+		sh[0] = (u64int)tokens[t];
 		for(p = 1; p < ng; p++){
-			u32int prev = sess[b]->pletokhist[ctxlen - p];
+			u32int prev = (lt >= p) ? tokens[t - p] : sess[sb]->pletokhist[ctxlen - (p - lt)];
 			if(prev == ai->eos)
 				saweos = 1;
 			sh[p] = saweos ? (u64int)ai->eos : (u64int)prev;
@@ -580,12 +591,15 @@ plehistupdate(AISession *s, u32int *tokens, int ntokens, int verify)
 }
 
 void
-plehistupdatebatch(AISession **sess, u32int *tokens, int nbatch)
+plehistupdatebatch(AISession **sess, u32int *tokens, int *ntoks, int nbatch)
 {
-	int b;
+	int b, off = 0;
 
-	for(b = 0; b < nbatch; b++)
-		plehistupdate(sess[b], &tokens[b], 1, 0);
+	for(b = 0; b < nbatch; b++){
+		int nt = ntoks[b];
+		plehistupdate(sess[b], tokens + off, nt, nt > 1);
+		off += nt;
+	}
 }
 
 void
@@ -1050,39 +1064,49 @@ aiforward(AISession *s, u32int *tokens, int ntokens, int startpos)
 }
 
 float*
-aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int nbatch, float *logitsout)
+aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int *ntoks, int nbatch, int usegputopk, float *logitsout)
 {
 	AI *ai;
 	vlong dim, e0;
-	int b, i;
+	int b, i, tot = 0, isspec = 0;
 	u32int targetgen;
 
-	assert(sess != nil && tokens != nil && startpos != nil && logitsout != nil);
+	assert(sess != nil && tokens != nil && startpos != nil && ntoks != nil);
 	assert(nbatch >= 2 && nbatch <= MAXBATCH);
+	assert(usegputopk || logitsout != nil);
 	ai = sess[0]->ai;
 	dim = ai->dmodel;
 
-	pool.session = sess[0];
-	pool.tokens = tokens;
-	pool.ntokens = nbatch;
-	pool.startpos = (u32int)startpos[0];
-	pool.batchn = nbatch;
-	pool.batchlogits = logitsout;
-	pool.verify_mode = 0;
-	pool.logitsout = nil;
 	for(b = 0; b < nbatch; b++){
 		assert(sess[b] != nil && sess[b]->gpusessid > 0);
-		assert(startpos[b] >= 0 && startpos[b] + 1 <= (int)ai->maxseq);
+		assert(ntoks[b] >= 1 && ntoks[b] <= MTP_MAX_DRAFT + 1);
+		assert(startpos[b] >= 0 && startpos[b] + ntoks[b] <= (int)ai->maxseq);
 		pool.batchsess[b] = sess[b];
 		pool.batchpos[b] = startpos[b];
+		pool.batchntok[b] = ntoks[b];
+		if(ntoks[b] > 1)
+			isspec = 1;
+		tot += ntoks[b];
 	}
+	assert(tot <= MOE_CHUNK && tot <= MTP_MAX_DRAFT + 1);
+
+	pool.session = sess[0];
+	pool.tokens = tokens;
+	pool.ntokens = tot;
+	pool.startpos = (u32int)startpos[0];
+	pool.batchn = nbatch;
+	pool.batchspec = isspec;
+	pool.batchlogits = logitsout;
+	pool.verify_mode = 0;
+	pool.gpuargmax = usegputopk ? 2 : 0;
+	pool.logitsout = nil;
 	pool.nactive = pool.nthreads;
 	boundsinitai(ai, pool.nactive);
 
 	e0 = nsec();
-	for(b = 0; b < nbatch; b++)
+	for(b = 0; b < tot; b++)
 		tensorcopyf32((float*)sess[0]->state.x.data + ((vlong)b * dim), embedrow(ai, tokens[b]), ai->tokenembeddingtable.kind, dim);
-	metricstep(0, M_EMBED, sess[0], nil, &e0, nbatch);
+	metricstep(0, M_EMBED, sess[0], nil, &e0, tot);
 
 	poolsetgenerating(1);
 	pool.pledone = 0;
@@ -1092,6 +1116,8 @@ aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int nbatch, floa
 		mwait(&pool.donegen[i], targetgen);
 
 	pool.batchn = 0;
+	pool.batchspec = 0;
 	pool.batchlogits = nil;
+	pool.gpuargmax = 0;
 	return pool.logitsout;
 }
