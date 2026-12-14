@@ -274,8 +274,11 @@ gpufinish(const char *what)
 }
 
 static int gpuactivesid;
+static unsigned long long gpuseq;
 static void evict_idle_sessions_locked(long long need, int exclude_sid);
+static void demote_kv_locked(long long need, int exclude_sid);
 static void evict_lru_locked(long long need, int exclude_sid);
+static int sessrestorelocked(int sessid);
 static void moecacheshrink(long long need);
 static int kvcacheinit(GpuSession *gs, int maxblks);
 static void kvcachefree(GpuSession *gs);
@@ -1429,6 +1432,7 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 
 	memset(gs, 0, sizeof(*gs));
 	gs->used = 1;
+	gs->lastuse = ++gpuseq;
 	gs->nfull = nfull;
 	gs->maxseq = maxseq;
 	gs->capseq = maxseq > 16384 ? 16384 : maxseq;
@@ -1632,8 +1636,6 @@ initfail:
 	}
 }
 
-static unsigned long long gpuseq;
-
 static void
 sessbufs(GpuSession *gs, cl_mem **devp)
 {
@@ -1805,6 +1807,32 @@ kvcachegrow(GpuSession *gs, int needblks)
 	return 0;
 }
 
+static void
+kvcacheinval(GpuSession *gs, int fidx, int sp, int ntok, int comp)
+{
+	int b0, b1, b;
+	int *cblk, *cslot;
+	unsigned int *cage;
+
+	if(gs->kvcblk == NULL || gs->kvcslot == NULL || ntok <= 0 || comp <= 0)
+		return;
+	b0 = sp / comp;
+	b1 = (sp + ntok - 1) / comp;
+	if(b1 >= gs->kvcmaxblks)
+		b1 = gs->kvcmaxblks - 1;
+	cblk = gs->kvcblk + fidx * KVCSLOTS;
+	cage = gs->kvcage + fidx * KVCSLOTS;
+	cslot = gs->kvcslot + fidx * gs->kvcmaxblks;
+	for(b = b0; b <= b1; b++){
+		int s = cslot[b];
+		if(s >= 0){
+			cblk[s] = -1;
+			cage[s] = 0;
+			cslot[b] = -1;
+		}
+	}
+}
+
 static int
 demotekv_locked(int sid)
 {
@@ -1879,14 +1907,20 @@ demotekv_locked(int sid)
 }
 
 static void
-demote_kv_locked(long long need)
+demote_kv_locked(long long need, int exclude_sid)
 {
+	GpuModelCfg *m = &gpumodel;
+
+	if(m->idxnheads <= 0)
+		return;
 	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100){
 		int best = -1, bestcap = -1, i;
 		unsigned long long bestuse = ~0ULL;
 		for(i = 0; i < MAXGPUSESSIONS; i++){
 			GpuSession *gs = &gpusessions[i];
-			if(!gs->used || gs->evicted || !gs->kvresident || gs->kcache == NULL)
+			if(!gs->used || gs->evicted || !gs->kvresident || gs->kcache == NULL || gs->nfull <= 0)
+				continue;
+			if((i + 1) == exclude_sid || gs->capseq <= KVCCAP || gs->kvprec == KVBF16)
 				continue;
 			if(gs->capseq > bestcap || (gs->capseq == bestcap && gs->lastuse < bestuse)){
 				bestcap = gs->capseq;
@@ -1908,31 +1942,23 @@ evict_lru_locked(long long need, int exclude_sid)
 	 * shrinking MoE hot cache slabs (MoE misses are far costlier than
 	 * streaming selected QSA KV blocks over PCIe). */
 	evict_idle_sessions_locked(need, exclude_sid);
-	demote_kv_locked(need);
+	demote_kv_locked(need, exclude_sid);
 	moecacheshrink(need);
 }
 
-int
-gpusessionrestore(int sessid)
+static int
+sessrestorelocked(int sessid)
 {
-	GpuSession *gs;
+	GpuSession *gs = &gpusessions[sessid - 1];
 	cl_mem *devp[SESSNBUFS];
 	cl_mem tmpdev[SESSNBUFS];
 	int i;
 
-	if(!gpuenabled || sessid <= 0)
-		return 0;
-	assert(sessid <= MAXGPUSESSIONS);
-	pthread_mutex_lock(&gpulock);
-	gs = &gpusessions[sessid - 1];
-	if(!gs->used){
-		pthread_mutex_unlock(&gpulock);
+	if(!gs->used)
 		return -1;
-	}
 	if(!gs->evicted){
 		gs->lastuse = ++gpuseq;
 		gpuactivesid = sessid;
-		pthread_mutex_unlock(&gpulock);
 		return 0;
 	}
 	evict_lru_locked(gs->vrambytes, sessid);
@@ -1950,7 +1976,6 @@ gpusessionrestore(int sessid)
 			for(i = 0; i < SESSNBUFS; i++)
 				if(tmpdev[i] != NULL)
 					clReleaseMemObject(tmpdev[i]);
-			pthread_mutex_unlock(&gpulock);
 			return -1;
 		}
 	}
@@ -1967,8 +1992,21 @@ gpusessionrestore(int sessid)
 	gpuactivesid = sessid;
 	fprintf(stderr, "gpu_ocl: restored session %d (%.2f GiB) from host RAM\n",
 		sessid, (double)gs->vrambytes / (1024.0 * 1024.0 * 1024.0));
-	pthread_mutex_unlock(&gpulock);
 	return 0;
+}
+
+int
+gpusessionrestore(int sessid)
+{
+	int r;
+
+	if(!gpuenabled || sessid <= 0)
+		return 0;
+	assert(sessid <= MAXGPUSESSIONS);
+	pthread_mutex_lock(&gpulock);
+	r = sessrestorelocked(sessid);
+	pthread_mutex_unlock(&gpulock);
+	return r;
 }
 
 void
@@ -1991,6 +2029,7 @@ gpusessionreset(int sessid)
 		return;
 	pthread_mutex_lock(&gpulock);
 	gs = &gpusessions[sessid - 1];
+	kvcacheclear(gs);
 	if(gs->evicted){
 		/* Device pointers are NULL while evicted, so zero_dev_buf below
 		 * would no-op and the next restore would resurrect the prior
@@ -2011,7 +2050,6 @@ gpusessionreset(int sessid)
 	zero_dev_buf(gs->pleconv, gs->pleconvsz);
 	zero_dev_buf(gs->idxkraw, gs->idxkrawsz);
 	zero_dev_buf(gs->mtpidxkraw, gs->mtpidxkrawsz);
-	kvcacheclear(gs);
 	gpuflush("gpusessionreset clFlush");
 	pthread_mutex_unlock(&gpulock);
 }
@@ -2044,6 +2082,8 @@ gpusessionfree(int sessid)
 		fprintf(stderr, "gpu_ocl: session %d KV block cache: %llu/%llu hits (%.1f%%)\n",
 			sessid, gs->kvchits, tot, 100.0 * (double)gs->kvchits / (double)tot);
 	}
+	if(gs->hostkcache != NULL || gs->hostvcache != NULL)
+		gpufinish("gpusessionfree dramkv");
 	free(gs->hostkcache);
 	free(gs->hostvcache);
 	gs->hostkcache = NULL;
@@ -2070,6 +2110,10 @@ gpusnapxfer(int sessid, float *gdnstate, long long statesz, float *gdnconv, long
 	if(!gpuenabled || sessid <= 0)
 		return;
 	pthread_mutex_lock(&gpulock);
+	if(sessrestorelocked(sessid) < 0){
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
 	gs = &gpusessions[sessid - 1];
 	if(gdnstate != NULL && gs->gdn_state != NULL && statesz > 0){
 		if(tohost) clread(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnapsave gdn_state");
@@ -2347,6 +2391,7 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 			free(nhv);
 			goto fail;
 		}
+		gpufinish("gpusessionensurecap dramkv");
 		for(si = 0; si < nsl; si++){
 			if(gs->hostkcache != NULL)
 				memcpy(nhk + si * newks, gs->hostkcache + si * oldks, oldks);
@@ -2390,6 +2435,10 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 		return;
 	assert(sessid <= MAXGPUSESSIONS);
 	pthread_mutex_lock(&gpulock);
+	if(sessrestorelocked(sessid) < 0){
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
 	gs = &gpusessions[sessid - 1];
 	pairrow = gs->krowb + gs->vrowb;
 	if(!tohost){
@@ -2406,6 +2455,8 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 		size_t klen = (size_t)npos * gs->krowb, vlen = (size_t)npos * gs->vrowb;
 		size_t kstr = (size_t)gs->capseq * gs->krowb, vstr = (size_t)gs->capseq * gs->vrowb;
 		unsigned char *p = kvpacked;
+		if(tohost)
+			gpufinish("gpusnapkvxfer dramkv");
 		for(l = 0; l < gs->nfull; l++){
 			for(h = 0; h < m->nkvheads; h++){
 				size_t sl = (size_t)l * (size_t)m->nkvheads + (size_t)h;
@@ -2417,6 +2468,23 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 					memcpy(gs->hostvcache + sl * vstr, p + klen, vlen);
 				}
 				p += klen + vlen;
+			}
+		}
+		if(!tohost){
+			int densecap = (m->idxbudget > 0 && m->idxcompress > 0) ? (m->idxbudget + m->idxcompress) : (KVCSLOTS * 4);
+			if(densecap > KVCSLOTS * 4)
+				densecap = KVCSLOTS * 4;
+			kvcacheclear(gs);
+			/* Mirror short prefixes into VRAM so usedirect stays valid below the QSA threshold. */
+			if(npos <= densecap && gs->kcache != NULL && gs->vcache != NULL){
+				size_t ckstr = (size_t)KVCCAP * gs->krowb, cvstr = (size_t)KVCCAP * gs->vrowb;
+				for(l = 0; l < gs->nfull; l++){
+					for(h = 0; h < m->nkvheads; h++){
+						size_t sl = (size_t)l * (size_t)m->nkvheads + (size_t)h;
+						clwrite(gs->kcache, CL_FALSE, sl * ckstr, klen, gs->hostkcache + sl * kstr, "gpusnapkvxfer kcache");
+						clwrite(gs->vcache, CL_FALSE, sl * cvstr, vlen, gs->hostvcache + sl * vstr, "gpusnapkvxfer vcache");
+					}
+				}
 			}
 		}
 	}
@@ -2805,6 +2873,7 @@ kvpinensure(size_t need)
 		return kvpinptr;
 	if(kvpinptr != NULL){
 		clEnqueueUnmapMemObject(gpuq, kvpinbuf, kvpinptr, 0, NULL, NULL);
+		gpufinish("kvpinensure unmap");
 		kvpinptr = NULL;
 	}
 	if(kvpinbuf != NULL){
@@ -2827,6 +2896,27 @@ kvpinensure(size_t need)
 	return kvpinptr;
 }
 
+static unsigned char*
+kvstageensure(size_t need)
+{
+	static unsigned char *host;
+	static size_t cap;
+	unsigned char *p = kvpinensure(need);
+
+	if(p != NULL)
+		return p;
+	if(need <= cap && host != NULL)
+		return host;
+	if(host != NULL)
+		gpufinish("kvstageensure");
+	p = realloc(host, need);
+	if(p == NULL)
+		return NULL;
+	host = p;
+	cap = need;
+	return host;
+}
+
 static void
 kvmapensure(int nblks)
 {
@@ -2845,6 +2935,8 @@ kvublkensure(int n)
 {
 	if(n <= kvublkcap)
 		return;
+	if(kvublkbuf != NULL)
+		gpufinish("kvublkensure");
 	free(kvublkbuf);
 	free(kvuniqbuf);
 	kvublkcap = n + 1024;
@@ -2956,8 +3048,11 @@ kvcachefill_sparse(GpuSession *gs, int fidx, int comp, int maxnblk, int cursp, i
 			int sstride = nmiss * comp + ntail;
 			size_t ktot = (size_t)m->nkvheads * (size_t)sstride * gs->krowb;
 			size_t vtot = (size_t)m->nkvheads * (size_t)sstride * gs->vrowb;
-			unsigned char *pin = kvpinensure(ktot + vtot);
-			unsigned char *kp = pin, *vp = pin + ktot;
+			size_t dstoff = (ktot + vtot + 63UL) & ~63UL;
+			size_t dstbytes = (size_t)nmiss * sizeof(int);
+			unsigned char *pin = kvstageensure(dstoff + dstbytes);
+			unsigned char *kp, *vp;
+			int *dp;
 			int krowu = (int)(gs->krowb >> 2), vrowu = (int)(gs->vrowb >> 2), ccap = KVCCAP;
 			int tailbase = KVCSLOTS * comp;
 			int nwg = nmiss + (ntail > 0 ? 1 : 0);
@@ -2965,11 +3060,25 @@ kvcachefill_sparse(GpuSession *gs, int fidx, int comp, int maxnblk, int cursp, i
 			size_t slsz[2] = { 64UL, 1UL };
 			cl_mem dstbuf = buf_dummy;
 
+			if(pin == NULL){
+				gpuwarn("kvcachefill_sparse oom", CL_OUT_OF_HOST_MEMORY);
+				*outkc = gs->kcache;
+				*outvc = gs->vcache;
+				*outfidx = fidx;
+				*outmaxseq = KVCCAP;
+				*outtaildelta = KVCSLOTS * comp - tail0;
+				return;
+			}
+			kp = pin;
+			vp = pin + ktot;
+			dp = (int *)(pin + dstoff);
 			devbufensure(&devkstage, ktot, CL_MEM_READ_ONLY);
 			devbufensure(&devvstage, vtot, CL_MEM_READ_ONLY);
 			if(nmiss > 0){
-				dstbuf = devbufensure(&devkvmissdst, (size_t)nmiss * sizeof(int), CL_MEM_READ_ONLY);
-				err |= clEnqueueWriteBuffer(gpuq, dstbuf, CL_FALSE, 0, (size_t)nmiss * sizeof(int), missdst, 0, NULL, NULL);
+				/* Stage missdst in pinned memory: CL_FALSE write outlives stack missdst[]. */
+				memcpy(dp, missdst, dstbytes);
+				dstbuf = devbufensure(&devkvmissdst, dstbytes, CL_MEM_READ_ONLY);
+				err |= clEnqueueWriteBuffer(gpuq, dstbuf, CL_FALSE, 0, dstbytes, dp, 0, NULL, NULL);
 			}
 			for(h = 0; h < m->nkvheads; h++){
 				size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
@@ -3027,7 +3136,16 @@ kvcachefill_sparse(GpuSession *gs, int fidx, int comp, int maxnblk, int cursp, i
 		}
 		devbufensure(&devkstage, ktot, CL_MEM_READ_ONLY);
 		devbufensure(&devvstage, vtot, CL_MEM_READ_ONLY);
-		pin = kvpinensure(ktot + vtot);
+		pin = kvstageensure(ktot + vtot);
+		if(pin == NULL){
+			gpuwarn("kvcachefill_sparse packed oom", CL_OUT_OF_HOST_MEMORY);
+			*outkc = devkstage.mem;
+			*outvc = devvstage.mem;
+			*outfidx = 0;
+			*outmaxseq = stagecap;
+			*outtaildelta = tailbase - tail0;
+			return;
+		}
 		kp = pin;
 		vp = pin + ktot;
 		for(h = 0; h < m->nkvheads; h++){
@@ -3941,10 +4059,15 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 			size_t gsz[2] = { (size_t)(m->nheads + m->nkvheads) * (size_t)m->dhead, (size_t)bntok };
 			cl_mem kc, vc;
 			int flags, wfi = fidx, wcap, usedirect = 0;
+			gpuactivesid = sessids[b];
 			gs = &gpusessions[sessids[b] - 1];
 			flags = baseflags | (gs->kvprec == KVBF16 ? 32 : 0);
 			if(!ismtp && !gs->kvresident){
-				int dosparse = (hasidx && gs->kvprec != KVBF16 && (sp + bntok) / m->idxcompress > m->idxbudget / m->idxcompress);
+				/* Once sparse scatter has touched kcache (kvcstep > 0), a rollback back
+				 * below idxbudget cannot use dense direct reads on scrambled slots. */
+				int dosparse = (hasidx && gs->kvprec != KVBF16 &&
+					((sp + bntok) / m->idxcompress > m->idxbudget / m->idxcompress ||
+					 gs->kvcstep > 0 || (sp + bntok) > KVCSLOTS * 4));
 				usedirect = (!dosparse && (sp + bntok) <= KVCSLOTS * 4 && gs->kvcstep == 0);
 				if(usedirect){
 					kc = gs->kcache;
@@ -3990,6 +4113,7 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 				}
 				if(err != CL_SUCCESS)
 					gpuwarn("dramkv read new kv", err);
+				kvcacheinval(gs, fidx, sp, bntok, m->idxcompress > 0 ? m->idxcompress : 4);
 			}
 			tokoff += bntok;
 		}
@@ -4001,10 +4125,15 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 		int bntok = (ntoks != NULL) ? ntoks[b] : 1;
 		int sp = startpos[b];
 		cl_mem kc, vc;
+		int dosparse;
+		gpuactivesid = sessids[b];
 		gs = &gpusessions[sessids[b] - 1];
 		kc = ismtp ? gs->mtp_kcache : gs->kcache;
 		vc = ismtp ? gs->mtp_vcache : gs->vcache;
-		if(hasidx && gs->kvprec != KVBF16 && (sp + bntok) / m->idxcompress > m->idxbudget / m->idxcompress)
+		dosparse = (hasidx && gs->kvprec != KVBF16 &&
+			((sp + bntok) / m->idxcompress > m->idxbudget / m->idxcompress ||
+			 (!ismtp && !gs->kvresident && (gs->kvcstep > 0 || (sp + bntok) > KVCSLOTS * 4))));
+		if(dosparse)
 			attncoresparserun(kc, vc, ismtp ? gs->mtpidxkblk : gs->idxkblk, fidx, gs->capseq, sp, bntok, tokoff, gs->kvprec, (!ismtp && !gs->kvresident) ? gs : NULL, NULL);
 		else
 			attncorerun(kc, vc, fidx, (!ismtp && !gs->kvresident) ? KVCCAP : gs->capseq, sp, bntok, tokoff, gs->kvprec, NULL);
@@ -4344,7 +4473,8 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 				long long cap = (gpuvramtotal * MAXUSAGE) / 100 - gpuvrambytes - MOEKVHEADROOM;
 				if(cap < (long long)slabsz && gpuactivesid > 0){
 					evict_idle_sessions_locked((long long)slabsz + MOEKVHEADROOM, gpuactivesid);
-					demote_kv_locked((long long)slabsz + MOEKVHEADROOM);
+					/* Safe to demote gpuactivesid here: moeslaballoc runs only in gpumoepromesync between steps. */
+					demote_kv_locked((long long)slabsz + MOEKVHEADROOM, 0);
 					cap = (gpuvramtotal * MAXUSAGE) / 100 - gpuvrambytes - MOEKVHEADROOM;
 				}
 				if(cap < (long long)aligned || cap < 64LL * 1024 * 1024)
