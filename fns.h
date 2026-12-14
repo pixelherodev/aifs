@@ -18,10 +18,14 @@ void aisnapfree(AISessionSnapshot *snap);
 int aitokenize(AISession *s, char *text, u32int *tokbuf, int maxbuf);
 char* aidecode(AI *ai, u32int token);
 
+int aiprefillchunk(AISession *s, u32int *tokens, int ntokens);
 int aiprefill(AISession *s, u32int *tokens, int ntokens);
+void aisamplepending(AISession *s);
 vlong aistep(AISession *s);
+int aistepbatch(AISession **sess, int nbatch, vlong *tokout);
 void aiwarmup(AISession *s);
 float* aiforward(AISession *s, u32int *tokens, int ntokens, int startpos);
+float* aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int nbatch, float *logitsout);
 
 /* Tensor Lifecycle, Unpacking & Vector Operations */
 void putu32s(uchar **p, int n, ...);
@@ -90,7 +94,9 @@ vlong pleconvsize(AI *ai);
 vlong idxkrawsize(AI *ai, int nlayers);
 vlong idxkblksize(AI *ai, int nlayers);
 void plelookupwork(AISession *s, u32int *tokens, int ntokens, int tid, int nactive);
+void plelookupbatchwork(AISession **sess, u32int *tokens, int nbatch, int tid, int nactive);
 void plehistupdate(AISession *s, u32int *tokens, int ntokens, int verify);
+void plehistupdatebatch(AISession **sess, u32int *tokens, int nbatch);
 void plelookup(AISession *s, u32int *tokens, int ntokens, int verify, int tid, int nactive, int *localsense);
 void plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense);
 void fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int fidx, int tid, int nactive, int *localsense);
@@ -108,6 +114,7 @@ int aichatsys(AISession *s, char *sysprompt);
 int aichathistory(AISession *s, char **roles, char **texts, int n, int needimend);
 int aichatuser(AISession *s, char *usertext, int needimend);
 int aichatthink(AISession *s);
+int aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nhist, char *usertext, int needimend, u32int **tokout, int *sysendout);
 int aichatprompt(AISession *s, char *sysprompt, char *usertext);
 
 /* Prefix & Disk Snapshot Cache (prefix.c) */

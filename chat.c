@@ -173,6 +173,67 @@ aichatuser(AISession *s, char *usertext, int needimend)
 }
 
 int
+aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nhist, char *usertext, int needimend, u32int **tokout, int *sysendout)
+{
+	u32int *tokbuf;
+	int maxbuf, ntok = 0, sysend = 0, i;
+
+	*tokout = nil;
+	if(sysendout != nil)
+		*sysendout = 0;
+
+	tokbuf = chatallocbuf(s, &maxbuf);
+	if(tokbuf == nil)
+		return -1;
+
+	if(sysprompt != nil && sysprompt[0] != '\0'){
+		ntok = chatpack(s, tokbuf, ntok, maxbuf, "system", sysprompt);
+		if(ntok < 0){
+			free(tokbuf);
+			return -1;
+		}
+		sysend = ntok;
+	}
+	if(needimend){
+		ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->imend);
+		ntok = appendstr(s, tokbuf, ntok, maxbuf, "\n");
+	}
+	for(i = 0; i < nhist; i++){
+		ntok = chatpack(s, tokbuf, ntok, maxbuf, roles[i], texts[i]);
+		if(ntok < 0){
+			free(tokbuf);
+			return -1;
+		}
+	}
+	if(usertext != nil && usertext[0] != '\0'){
+		ntok = chatpack(s, tokbuf, ntok, maxbuf, "user", usertext);
+		ntok = chatpackassistant(s, tokbuf, ntok, maxbuf);
+	}
+	if(s->ai->thinkstart > 0 && s->ai->thinkstart < s->ai->nvocab){
+		ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->thinkstart);
+		if(s->config.nothink){
+			if(s->ai->thinkend > 0 && s->ai->thinkend < s->ai->nvocab){
+				ntok = appendstr(s, tokbuf, ntok, maxbuf, "\n\n");
+				ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->thinkend);
+				ntok = appendstr(s, tokbuf, ntok, maxbuf, "\n\n");
+				s->inthink = 0;
+			}
+		} else {
+			ntok = appendstr(s, tokbuf, ntok, maxbuf, "\n");
+			s->inthink = (s->ai->thinkend > 0 && s->ai->thinkend < s->ai->nvocab);
+		}
+	}
+	if(ntok < 0){
+		free(tokbuf);
+		return -1;
+	}
+	*tokout = tokbuf;
+	if(sysendout != nil)
+		*sysendout = sysend;
+	return ntok;
+}
+
+int
 aichatprompt(AISession *s, char *sysprompt, char *usertext)
 {
 	if(usertext == nil || usertext[0] == '\0')

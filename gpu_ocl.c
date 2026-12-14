@@ -2325,10 +2325,10 @@ attnnwgq(int gqa)
 }
 
 static void
-attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, int kvprec, cl_event *evout)
+attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, int basetok, int kvprec, cl_event *evout)
 {
 	GpuModelCfg *m = &gpumodel;
-	int gqa, nwgq, qperkv, nkvgroups, useflash, slice, tokoff;
+	int gqa, nwgq, qperkv, nkvgroups, useflash, slice, off;
 	int kvbf16 = (kvprec == KVBF16);
 
 	assert(m->dhead == 64 || m->dhead == 128 || m->dhead == 256);
@@ -2348,11 +2348,12 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 	if(slice < ntok)
 		gpuflush("attncorerun pre");
 
-	for(tokoff = 0; tokoff < ntok; tokoff += slice){
-		int cur = (tokoff + slice <= ntok) ? slice : (ntok - tokoff);
-		int cursp = startpos + tokoff;
+	for(off = 0; off < ntok; off += slice){
+		int cur = (off + slice <= ntok) ? slice : (ntok - off);
+		int cursp = startpos + off;
+		int tokoff = basetok + off;
 		int nsplits, ntsg, btok, ntoktiles;
-		cl_event *curev = (tokoff + cur == ntok) ? evout : NULL;
+		cl_event *curev = (off + cur == ntok) ? evout : NULL;
 		size_t nparts;
 		cl_mem pml, pacc;
 
@@ -2436,9 +2437,9 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 				AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
 				AMEM(kc), AMEM(vc), AINT(fidx), AINT(m->nheads), AINT(m->nkvheads), AINT(m->dhead),
 				AINT(maxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits), AINT(qperkv),
-                                AINT(kvbf16),
+				AINT(kvbf16), AINT(tokoff),
 			};
-			cllaunch(kattncoresplit, "attncoresplit", 3, gsz, lsz, a, 17, (nsplits == 1) ? curev : NULL);
+			cllaunch(kattncoresplit, "attncoresplit", 3, gsz, lsz, a, 18, (nsplits == 1) ? curev : NULL);
 		}
 
 		if(nsplits > 1){
@@ -2456,7 +2457,7 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 }
 
 static void
-attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, int startpos, int ntok, int kvprec, cl_event *evout)
+attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, int startpos, int ntok, int basetok, int kvprec, cl_event *evout)
 {
 	enum { QSASLICE = 256 };
 	GpuModelCfg *m = &gpumodel;
@@ -2468,15 +2469,16 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 	int maxblks = maxseq / comp;
 	int qkdim = (m->idxnheads + m->idxkvheads) * m->idxheaddim;
 	int slice = (ntok > QSASLICE) ? QSASLICE : ntok;
-	int tokoff;
+	int off;
 
 	assert(kblk <= 1024);
 	if(slice < ntok)
 		gpuflush("attncoresparserun pre");
 
-	for(tokoff = 0; tokoff < ntok; tokoff += slice){
-		int cur = (tokoff + slice <= ntok) ? slice : (ntok - tokoff);
-		int cursp = startpos + tokoff;
+	for(off = 0; off < ntok; off += slice){
+		int cur = (off + slice <= ntok) ? slice : (ntok - off);
+		int cursp = startpos + off;
+		int tokoff = basetok + off;
 		int maxnblk = (cursp + cur) / comp;
 		int useflash = (cur >= 2 && comp <= 4 && maxnblk <= 65536 && (size_t)(32 * nwgq * 2) <= attnflashmaxwg);
 		int ngrp = (cur + 3) >> 2;
@@ -2489,7 +2491,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 			if(nsplits > maxblksplits)
 				nsplits = maxblksplits;
 		}
-		cl_event *curev = (tokoff + cur == ntok) ? evout : NULL;
+		cl_event *curev = (off + cur == ntok) ? evout : NULL;
 		cl_mem pml = buf_dummy, pacc = buf_dummy;
 
 		devbufensure(&devqsascores, (size_t)cur * (size_t)(maxnblk > 0 ? maxnblk : 1) * sizeof(float), CL_MEM_READ_WRITE);
@@ -2880,8 +2882,8 @@ gpuxupload(float *x, int width, int ntok, int expand)
 	if(err != CL_SUCCESS) gpuwarn("gpuxupload", err);
 }
 
-void
-gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify)
+static void
+gpuplelayerrun(int *sessids, int nbatch, int layer, float *pleemb, int ntok, int verify)
 {
 	GpuSession *gs;
 	GpuModelCfg *m = &gpumodel;
@@ -2889,19 +2891,19 @@ gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify)
 	int edim = m->pleembeddim, dim = m->dmodel, hcdim = m->hccount * dim;
 	int nsbe = (edim + 127) >> 7;
 	int K = m->pleconvk, D = m->plengram;
-	size_t embbytes = (size_t)ntok * (size_t)edim * sizeof(float);
-	size_t valbytes = (size_t)ntok * (size_t)dim * sizeof(float);
-	size_t hcbytes = (size_t)ntok * (size_t)hcdim * sizeof(float);
+	int tot = (nbatch > 1) ? nbatch : ntok;
+	int b;
+	size_t embbytes = (size_t)tot * (size_t)edim * sizeof(float);
+	size_t valbytes = (size_t)tot * (size_t)dim * sizeof(float);
+	size_t hcbytes = (size_t)tot * (size_t)hcdim * sizeof(float);
 	cl_int err;
 
 	assert(!verify || ntok - 1 <= MTP_MAX_DRAFT_GPU);
 	assert((K - 1) * D <= 16);
 	pthread_mutex_lock(&gpulock);
-	gs = &gpusessions[sessid - 1];
-	assert(gs->pleconv != NULL);
 
 	devbufensure(&devxb, embbytes > valbytes ? embbytes : valbytes, CL_MEM_READ_WRITE);
-	devbufensure(&scratchx, (size_t)ntok * (size_t)nsbe * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&scratchx, (size_t)tot * (size_t)nsbe * V3XACTSZ, CL_MEM_READ_WRITE);
 	devbufensure(&devhcgate, hcbytes, CL_MEM_READ_WRITE);
 	devbufensure(&devhcnorm, hcbytes, CL_MEM_READ_WRITE);
 
@@ -2931,16 +2933,16 @@ gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify)
 		return;
 	}
 	gpuprof.bucket = GPROFPLE;
-	enqquantv3(scratchx.mem, devxb.mem, edim, ntok);
+	enqquantv3(scratchx.mem, devxb.mem, edim, tot);
 	enqueuegemm_qkv(devhcgate.mem, hcdim, &gputensors[lc->plekey - 1],
 		devxb.mem, dim, &gputensors[lc->pleval - 1],
-		buf_dummy, 0, NULL, scratchx.mem, ntok);
+		buf_dummy, 0, NULL, scratchx.mem, tot);
 
 	{
 		cl_mem nkw = gpubuf(lc->plenormkey);
 		cl_mem nqw = gpubuf(lc->plenormquery);
 		cl_mem ncw = gpubuf(lc->plenormconv);
-		size_t gsz[2] = { 256, (size_t)m->hccount * (size_t)ntok };
+		size_t gsz[2] = { 256, (size_t)m->hccount * (size_t)tot };
 		size_t lsz[2] = { 256, 1 };
 		ClArg a[] = {
 			AMEM(devhcgate.mem), AMEM(devx.mem), AMEM(devxb.mem),
@@ -2951,18 +2953,37 @@ gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify)
 	}
 	{
 		cl_mem cwbuf = gpubuf(lc->pleconvw);
-		cl_mem cbak = (gs->has_bak && pleconvbak.mem != NULL) ? pleconvbak.mem : buf_dummy;
-		int vflag = (verify && gs->has_bak && pleconvbak.mem != NULL) ? 1 : 0;
 		size_t gsz = ((size_t)hcdim + 255) & ~255UL;
 		size_t lsz = 256;
-		ClArg a[] = {
-			AMEM(devx.mem), AMEM(devhcnorm.mem), AMEM(devhcgate.mem),
-			AMEM(gs->pleconv), AMEM(cwbuf), AMEM(cbak),
-			AINT(hcdim), AINT(K), AINT(D), AINT(ntok), AINT(vflag),
-		};
-		cllaunch(kpleconvadd, "pleconvadd", 1, &gsz, &lsz, a, 11, NULL);
+		for(b = 0; b < nbatch; b++){
+			int bntok = (nbatch > 1) ? 1 : ntok;
+			int bver = (nbatch > 1) ? 0 : verify;
+			int tokoff = (nbatch > 1) ? b : 0;
+			gs = &gpusessions[sessids[b] - 1];
+			assert(gs->pleconv != NULL);
+			cl_mem cbak = (gs->has_bak && pleconvbak.mem != NULL) ? pleconvbak.mem : buf_dummy;
+			int vflag = (bver && gs->has_bak && pleconvbak.mem != NULL) ? 1 : 0;
+			ClArg a[] = {
+				AMEM(devx.mem), AMEM(devhcnorm.mem), AMEM(devhcgate.mem),
+				AMEM(gs->pleconv), AMEM(cwbuf), AMEM(cbak),
+				AINT(hcdim), AINT(K), AINT(D), AINT(bntok), AINT(vflag), AINT(tokoff),
+			};
+			cllaunch(kpleconvadd, "pleconvadd", 1, &gsz, &lsz, a, 12, NULL);
+		}
 	}
 	pthread_mutex_unlock(&gpulock);
+}
+
+void
+gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify)
+{
+	gpuplelayerrun(&sessid, 1, layer, pleemb, ntok, verify);
+}
+
+void
+gpuplelayerbatch(int *sessids, int nbatch, int layer, float *pleemb)
+{
+	gpuplelayerrun(sessids, nbatch, layer, pleemb, 1, 0);
 }
 
 static int
@@ -2997,67 +3018,72 @@ enqdftap(int layer, cl_mem srcxb, int ntok)
 	}
 }
 
-void
-gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
+static void
+gpugdnlayerrun(int *sessids, int nbatch, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
 {
 	GpuSession *gs;
 	GpuModelCfg *m = &gpumodel;
 	GpuLayerCfg *lc = &gpulayers[layer];
 	int nsbd = (m->dmodel + 127) >> 7;
 	int nsbv = (m->valdim + 127) >> 7;
+	int tot = (nbatch > 1) ? nbatch : ntok;
+	int b;
 
 	pthread_mutex_lock(&gpulock);
-	gs = &gpusessions[sessid - 1];
 
-	devbufensure(&devxb, (size_t)ntok * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratchx, (size_t)ntok * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&scratcho1, (size_t)ntok * (size_t)m->convdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratcho2, (size_t)ntok * (size_t)m->valdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devga, (size_t)ntok * (size_t)m->nvheads * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devgb, (size_t)ntok * (size_t)m->nvheads * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devgy, (size_t)ntok * (size_t)m->valdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devyq8, (size_t)ntok * (size_t)nsbv * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&scratcho3, (size_t)ntok * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devxb, (size_t)tot * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&scratchx, (size_t)tot * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&scratcho1, (size_t)tot * (size_t)m->convdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&scratcho2, (size_t)tot * (size_t)m->valdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devga, (size_t)tot * (size_t)m->nvheads * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devgb, (size_t)tot * (size_t)m->nvheads * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devgy, (size_t)tot * (size_t)m->valdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devyq8, (size_t)tot * (size_t)nsbv * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&scratcho3, (size_t)tot * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 
 	gpuprof.bucket = GPROFGDNNORM;
 	if(m->hccount > 0)
-		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->attnhcnorm, lc->attnhcdown, lc->attnhcup, lc->attnhcinj, ntok, 1, 1);
+		enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->attnhcnorm, lc->attnhcdown, lc->attnhcup, lc->attnhcinj, tot, 1, 1);
 	else
-		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, ntok, 1, 1);
-	enqdftap(layer, devxb.mem, ntok);
+		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, tot, 1, 1);
+	enqdftap(layer, devxb.mem, tot);
 
 	gpuprof.bucket = GPROFGDNINPROJ;
 	enqueuegemm_qkv(scratcho1.mem, m->convdim, &gputensors[lc->qkv - 1],
 		scratcho2.mem, m->valdim, &gputensors[lc->z - 1],
-		buf_dummy, 0, NULL, scratchx.mem, ntok);
-	enqgemvab(devga.mem, devgb.mem, lc->a, lc->b, devxb.mem, m->nvheads, m->dmodel, ntok);
+		buf_dummy, 0, NULL, scratchx.mem, tot);
+	enqgemvab(devga.mem, devgb.mem, lc->a, lc->b, devxb.mem, m->nvheads, m->dmodel, tot);
 
 	assert(!verify || ntok - 1 <= MTP_MAX_DRAFT_GPU);
 	gpuprof.bucket = GPROFGDNCONV;
 	{
 		cl_mem cwbuf = gpubuf(lc->convw);
-		cl_mem cbak = (gs->has_bak && gdnconvbak.mem != NULL) ? gdnconvbak.mem : buf_dummy;
 		cl_ulong lidxoff = (cl_ulong)lidx * (cl_ulong)m->convdim * (cl_ulong)(m->K - 1);
-		cl_ulong totconv = (cl_ulong)gs->nlinear * (cl_ulong)m->convdim * (cl_ulong)(m->K - 1);
-		int vflag = (verify && gs->has_bak && gdnconvbak.mem != NULL) ? 1 : 0;
 		size_t gsz = ((size_t)m->convdim + 255) & ~255UL;
 		size_t lsz = 256;
-		ClArg a[] = {
-			AMEM(scratcho1.mem), AMEM(gs->gdn_conv), AMEM(cwbuf), AMEM(cbak),
-			AU64(lidxoff), AU64(totconv), AINT(m->convdim), AINT(m->K), AINT(ntok), AINT(vflag),
-		};
-		cllaunch(k_gdn_conv1d, "gdn_conv1d", 1, &gsz, &lsz, a, 10, NULL);
+		for(b = 0; b < nbatch; b++){
+			int bntok = (nbatch > 1) ? 1 : ntok;
+			int bver = (nbatch > 1) ? 0 : verify;
+			int tokoff = (nbatch > 1) ? b : 0;
+			gs = &gpusessions[sessids[b] - 1];
+			cl_mem cbak = (gs->has_bak && gdnconvbak.mem != NULL) ? gdnconvbak.mem : buf_dummy;
+			cl_ulong totconv = (cl_ulong)gs->nlinear * (cl_ulong)m->convdim * (cl_ulong)(m->K - 1);
+			int vflag = (bver && gs->has_bak && gdnconvbak.mem != NULL) ? 1 : 0;
+			ClArg a[] = {
+				AMEM(scratcho1.mem), AMEM(gs->gdn_conv), AMEM(cwbuf), AMEM(cbak),
+				AU64(lidxoff), AU64(totconv), AINT(m->convdim), AINT(m->K), AINT(bntok), AINT(vflag), AINT(tokoff),
+			};
+			cllaunch(k_gdn_conv1d, "gdn_conv1d", 1, &gsz, &lsz, a, 11, NULL);
+		}
 	}
 
 	assert(m->dk <= 128 && (m->dk & 15) == 0);
 	gpuprof.bucket = GPROFGDNREC;
 	{
-		cl_mem sbak = (gs->has_bak && gdnstatebak.mem != NULL) ? gdnstatebak.mem : buf_dummy;
 		cl_mem dtbuf = gpubuf(lc->dtbias);
 		cl_mem albuf = gpubuf(lc->alog);
 		cl_mem lnbuf = gpubuf(lc->linnorm);
-		int vflag = (verify && gs->has_bak && gdnstatebak.mem != NULL) ? 1 : 0;
-		if(ntok > 16 && !verify && m->dk == 128 && m->dv == 128){
+		if(nbatch == 1 && ntok > 16 && !verify && m->dk == 128 && m->dv == 128){
 			int nchunks = (ntok + 63) >> 6;
 			size_t hvsz = (size_t)m->nvheads * (size_t)ntok * 128UL * sizeof(float);
 			size_t qksz = (size_t)m->nvheads * (size_t)nchunks * 4096UL * sizeof(float);
@@ -3067,6 +3093,7 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 			size_t sgsz[2] = { 16UL, (size_t)(64 * m->nvheads) };
 			size_t slsz[2] = { 16UL, 8UL };
 
+			gs = &gpusessions[sessids[0] - 1];
 			devbufensure(&devgdnw, hvsz, CL_MEM_READ_WRITE);
 			devbufensure(&devgdnu, hvsz, CL_MEM_READ_WRITE);
 			devbufensure(&devgdnqdec, hvsz, CL_MEM_READ_WRITE);
@@ -3093,25 +3120,33 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 				cllaunch(k_gdn_chunk_state, "gdn_chunk_state", 2, sgsz, slsz, sa, 14, NULL);
 			}
 		} else {
-			cl_mem kbak = (gs->has_bak && gdnkbak.mem != NULL) ? gdnkbak.mem : buf_dummy;
-			cl_mem delbak = (gs->has_bak && gdndeltabak.mem != NULL) ? gdndeltabak.mem : buf_dummy;
-			cl_mem decbak = (gs->has_bak && gdndecaybak.mem != NULL) ? gdndecaybak.mem : buf_dummy;
 			size_t gsz[2] = { (size_t)((m->dv + 15) >> 4) * 16, (size_t)m->nvheads * 8 };
 			size_t lsz[2] = { 16, 8 };
-			ClArg a[] = {
-				AMEM(gs->gdn_state), AMEM(sbak), AMEM(kbak), AMEM(delbak), AMEM(decbak),
-				AMEM(scratcho1.mem), AMEM(devga.mem), AMEM(devgb.mem),
-				AMEM(dtbuf), AMEM(albuf), AMEM(devgy.mem),
-				AINT(lidx), AINT(gs->nlinear), AINT(m->convdim), AINT(m->valdim),
-				AINT(m->nvheads), AINT(m->dk), AINT(m->dv), AINT(ntok), AINT(vflag),
-			};
-			cllaunch(k_gdn_rec_panel, "gdn_rec_panel", 2, gsz, lsz, a, 20, NULL);
+			for(b = 0; b < nbatch; b++){
+				int bntok = (nbatch > 1) ? 1 : ntok;
+				int bver = (nbatch > 1) ? 0 : verify;
+				int tokoff = (nbatch > 1) ? b : 0;
+				gs = &gpusessions[sessids[b] - 1];
+				cl_mem sbak = (gs->has_bak && gdnstatebak.mem != NULL) ? gdnstatebak.mem : buf_dummy;
+				cl_mem kbak = (gs->has_bak && gdnkbak.mem != NULL) ? gdnkbak.mem : buf_dummy;
+				cl_mem delbak = (gs->has_bak && gdndeltabak.mem != NULL) ? gdndeltabak.mem : buf_dummy;
+				cl_mem decbak = (gs->has_bak && gdndecaybak.mem != NULL) ? gdndecaybak.mem : buf_dummy;
+				int vflag = (bver && gs->has_bak && gdnstatebak.mem != NULL) ? 1 : 0;
+				ClArg a[] = {
+					AMEM(gs->gdn_state), AMEM(sbak), AMEM(kbak), AMEM(delbak), AMEM(decbak),
+					AMEM(scratcho1.mem), AMEM(devga.mem), AMEM(devgb.mem),
+					AMEM(dtbuf), AMEM(albuf), AMEM(devgy.mem),
+					AINT(lidx), AINT(gs->nlinear), AINT(m->convdim), AINT(m->valdim),
+					AINT(m->nvheads), AINT(m->dk), AINT(m->dv), AINT(bntok), AINT(vflag), AINT(tokoff),
+				};
+				cllaunch(k_gdn_rec_panel, "gdn_rec_panel", 2, gsz, lsz, a, 21, NULL);
+			}
 		}
 
 		gpuprof.bucket = GPROFGDNGNORM;
 		{
 			size_t nhpad = ((size_t)m->nvheads + 7UL) & ~7UL;
-			size_t ngsz[3] = { 32, nhpad, (size_t)ntok };
+			size_t ngsz[3] = { 32, nhpad, (size_t)tot };
 			size_t nlsz[3] = { 32, 8, 1 };
 			ClArg na[] = { AMEM(devyq8.mem), AMEM(devgy.mem), AMEM(scratcho2.mem), AMEM(lnbuf), AINT(m->valdim), AINT(m->nvheads), AFLT(m->eps), AINT(m->gdnsigmoid) };
 			cllaunch(k_gdn_gated_norm_quant, "gdn_gated_norm_quant", 3, ngsz, nlsz, na, 8, NULL);
@@ -3120,99 +3155,119 @@ gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout,
 
 	gpuprof.bucket = GPROFGDNOUTPROJ;
 	if(m->hccount > 0)
-		enqgemmhcinj(devx.mem, scratcho3.mem, &gputensors[lc->outproj - 1], devyq8.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
+		enqgemmhcinj(devx.mem, scratcho3.mem, &gputensors[lc->outproj - 1], devyq8.mem, devhcinj.mem, m->dmodel, m->hccount, tot);
 	else
-		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
+		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->outproj - 1], devyq8.mem, tot, 0, m->dmodel, 1);
 
-	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride, logitsout);
+	finishffnprep(lc, tot, xbout, xbq8out, xbq8stride, logitsout);
 }
 
 void
-gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
+gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
+{
+	gpugdnlayerrun(&sessid, 1, layer, lidx, ntok, verify, xbout, xbq8out, xbq8stride, logitsout);
+}
+
+void
+gpugdnlayerbatch(int *sessids, int nbatch, int layer, int lidx, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
+{
+	gpugdnlayerrun(sessids, nbatch, layer, lidx, 1, 0, xbout, xbq8out, xbq8stride, logitsout);
+}
+
+static void
+gpuattnlayerrun(int *sessids, int *startpos, int nbatch, int layer, int fidx, int ismtp, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
 {
 	GpuSession *gs;
 	GpuModelCfg *m = &gpumodel;
 	GpuLayerCfg *lc = ismtp ? &gpumtplayers[layer] : &gpulayers[layer];
-	cl_mem kc, vc;
 	int qdim = m->nheads * m->dhead;
 	int qindim = m->attngate ? 2 * qdim : qdim;
 	int kvdim = m->nkvheads * m->dhead;
 	int nsbd = (m->dmodel + 127) >> 7;
 	int nsbq = (qdim + 127) >> 7;
 	int hasidx = (m->idxnheads > 0 && lc->idxqk > 0);
-	int flags = (lc->qnorm > 0 ? 1 : 0) | (lc->knorm > 0 ? 2 : 0) |
+	int baseflags = (lc->qnorm > 0 ? 1 : 0) | (lc->knorm > 0 ? 2 : 0) |
 		(lc->bq > 0 ? 4 : 0) | (lc->bk > 0 ? 8 : 0) | (lc->bv > 0 ? 16 : 0);
+	int tot = (nbatch > 1) ? nbatch : ntok;
+	int b;
 
 	pthread_mutex_lock(&gpulock);
-	gs = &gpusessions[sessid - 1];
-	if(gpusessionensurecap(sessid, gs, startpos + ntok) < 0){
-		pthread_mutex_unlock(&gpulock);
-		return;
+	for(b = 0; b < nbatch; b++){
+		int bntok = (nbatch > 1) ? 1 : ntok;
+		gs = &gpusessions[sessids[b] - 1];
+		if(gpusessionensurecap(sessids[b], gs, startpos[b] + bntok) < 0){
+			pthread_mutex_unlock(&gpulock);
+			return;
+		}
 	}
-	kc = ismtp ? gs->mtp_kcache : gs->kcache;
-	vc = ismtp ? gs->mtp_vcache : gs->vcache;
-	if(gs->kvprec == KVBF16)
-		flags |= 32;	/* bit 32: attn_norm_rope_kv stores raw bf16 K/V */
 
-	devbufensure(&devxb, (size_t)ntok * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratchx, (size_t)ntok * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&scratcho1, (size_t)ntok * (size_t)qindim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratcho2, (size_t)ntok * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratcho3, (size_t)ntok * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devq, (size_t)ntok * (size_t)qdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devgy, (size_t)ntok * (size_t)qdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devyq8, (size_t)ntok * (size_t)nsbq * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&devxb, (size_t)tot * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&scratchx, (size_t)tot * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&scratcho1, (size_t)tot * (size_t)qindim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&scratcho2, (size_t)tot * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&scratcho3, (size_t)tot * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devq, (size_t)tot * (size_t)qdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devgy, (size_t)tot * (size_t)qdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devyq8, (size_t)tot * (size_t)nsbq * V3XACTSZ, CL_MEM_READ_WRITE);
 
 	gpuprof.bucket = GPROFATTNNORM;
 	{
 		int wantf32 = (!ismtp && isdftaplayer(layer) >= 0) ? 1 : 0;
 		if(m->hccount > 0)
-			enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->attnhcnorm, lc->attnhcdown, lc->attnhcup, lc->attnhcinj, ntok, wantf32, 1);
+			enqhcread(devxb.mem, scratchx.mem, devx.mem, lc->attnhcnorm, lc->attnhcdown, lc->attnhcup, lc->attnhcinj, tot, wantf32, 1);
 		else
-			enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, ntok, wantf32, 1);
+			enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, tot, wantf32, 1);
 		if(wantf32)
-			enqdftap(layer, devxb.mem, ntok);
+			enqdftap(layer, devxb.mem, tot);
 	}
 
 	gpuprof.bucket = GPROFATTNQKV;
 	enqueuegemm_qkv(scratcho1.mem, qindim, &gputensors[lc->wq - 1],
 		scratcho2.mem, kvdim, &gputensors[lc->wk - 1],
-		scratcho3.mem, kvdim, &gputensors[lc->wv - 1], scratchx.mem, ntok);
+		scratcho3.mem, kvdim, &gputensors[lc->wv - 1], scratchx.mem, tot);
 
 	if(hasidx){
 		gpuprof.bucket = GPROFATTNQSA;
 		int idxqkdim = (m->idxnheads + m->idxkvheads) * m->idxheaddim;
-		int maxblks = gs->capseq / m->idxcompress;
 		cl_mem qnbuf = gpubuf(lc->idxqnorm), knbuf = gpubuf(lc->idxknorm);
 		cl_mem rcbuf = gpubuf(m->ropecos), rsbuf = gpubuf(m->ropesin);
-		cl_mem ikraw = ismtp ? gs->mtpidxkraw : gs->idxkraw;
-		cl_mem ikblk = ismtp ? gs->mtpidxkblk : gs->idxkblk;
-		cl_mem ikbak = (!ismtp && gs->has_bak && idxkrawbak.mem != NULL) ? idxkrawbak.mem : buf_dummy;
-		int vflag = (!ismtp && verify && gs->has_bak && idxkrawbak.mem != NULL) ? 1 : 0;
-		size_t qgsz[2] = { (size_t)m->idxnheads * (size_t)m->idxheaddim, (size_t)ntok };
 		size_t qlsz[2] = { (size_t)m->idxheaddim, 1 };
 		size_t kgsz = (size_t)m->idxheaddim;
 
-		assert(!vflag || ntok - 1 <= MTP_MAX_DRAFT_GPU);
-		devbufensure(&devidxqk, (size_t)ntok * (size_t)idxqkdim * sizeof(float), CL_MEM_READ_WRITE);
-		enqueuegemm(devidxqk.mem, idxqkdim, &gputensors[lc->idxqk - 1], scratchx.mem, ntok, 0, idxqkdim);
-		{
-			ClArg qa[] = {
-				AMEM(devidxqk.mem), AMEM(qnbuf), AMEM(rcbuf), AMEM(rsbuf),
-				AINT(m->idxnheads), AINT(idxqkdim), AINT(m->idxheaddim),
-				AINT(m->ropedim), AFLT(m->eps), AINT(startpos),
-			};
-			cllaunch(kqsaqnormrope, "qsaqnormrope", 2, qgsz, qlsz, qa, 10, NULL);
-		}
-		{
-			ClArg ka[] = {
-				AMEM(devidxqk.mem), AMEM(knbuf), AMEM(rcbuf), AMEM(rsbuf),
-				AMEM(ikraw), AMEM(ikblk), AMEM(ikbak),
-				AINT(fidx), AINT(gs->nfull), AINT(m->idxnheads), AINT(idxqkdim),
-				AINT(m->idxheaddim), AINT(m->idxcompress), AINT(maxblks),
-				AINT(m->ropedim), AFLT(m->eps), AINT(startpos), AINT(ntok), AINT(vflag),
-			};
-			cllaunch(kqsakupdate, "qsakupdate", 1, &kgsz, &kgsz, ka, 19, NULL);
+		devbufensure(&devidxqk, (size_t)tot * (size_t)idxqkdim * sizeof(float), CL_MEM_READ_WRITE);
+		enqueuegemm(devidxqk.mem, idxqkdim, &gputensors[lc->idxqk - 1], scratchx.mem, tot, 0, idxqkdim);
+		for(b = 0; b < nbatch; b++){
+			int bntok = (nbatch > 1) ? 1 : ntok;
+			int bver = (nbatch > 1) ? 0 : verify;
+			int tokoff = (nbatch > 1) ? b : 0;
+			int sp = startpos[b];
+			size_t qgsz[2] = { (size_t)m->idxnheads * (size_t)m->idxheaddim, (size_t)bntok };
+			gs = &gpusessions[sessids[b] - 1];
+			int maxblks = gs->capseq / m->idxcompress;
+			cl_mem ikraw = ismtp ? gs->mtpidxkraw : gs->idxkraw;
+			cl_mem ikblk = ismtp ? gs->mtpidxkblk : gs->idxkblk;
+			cl_mem ikbak = (!ismtp && gs->has_bak && idxkrawbak.mem != NULL) ? idxkrawbak.mem : buf_dummy;
+			int vflag = (!ismtp && bver && gs->has_bak && idxkrawbak.mem != NULL) ? 1 : 0;
+
+			assert(!vflag || bntok - 1 <= MTP_MAX_DRAFT_GPU);
+			{
+				ClArg qa[] = {
+					AMEM(devidxqk.mem), AMEM(qnbuf), AMEM(rcbuf), AMEM(rsbuf),
+					AINT(m->idxnheads), AINT(idxqkdim), AINT(m->idxheaddim),
+					AINT(m->ropedim), AFLT(m->eps), AINT(sp), AINT(tokoff),
+				};
+				cllaunch(kqsaqnormrope, "qsaqnormrope", 2, qgsz, qlsz, qa, 11, NULL);
+			}
+			{
+				ClArg ka[] = {
+					AMEM(devidxqk.mem), AMEM(knbuf), AMEM(rcbuf), AMEM(rsbuf),
+					AMEM(ikraw), AMEM(ikblk), AMEM(ikbak),
+					AINT(fidx), AINT(gs->nfull), AINT(m->idxnheads), AINT(idxqkdim),
+					AINT(m->idxheaddim), AINT(m->idxcompress), AINT(maxblks),
+					AINT(m->ropedim), AFLT(m->eps), AINT(sp), AINT(bntok), AINT(vflag), AINT(tokoff),
+				};
+				cllaunch(kqsakupdate, "qsakupdate", 1, &kgsz, &kgsz, ka, 20, NULL);
+			}
 		}
 	}
 
@@ -3221,32 +3276,64 @@ gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok,
 		cl_mem qnbuf = gpubuf(lc->qnorm), knbuf = gpubuf(lc->knorm);
 		cl_mem bqbuf = gpubuf(lc->bq), bkbuf = gpubuf(lc->bk), bvbuf = gpubuf(lc->bv);
 		cl_mem rcbuf = gpubuf(m->ropecos), rsbuf = gpubuf(m->ropesin);
-		size_t gsz[2] = { (size_t)(m->nheads + m->nkvheads) * (size_t)m->dhead, (size_t)ntok };
 		size_t lsz[2] = { (size_t)m->dhead, 1 };
-		ClArg a[] = {
-			AMEM(devq.mem), AMEM(scratcho1.mem), AMEM(scratcho2.mem), AMEM(scratcho3.mem),
-			AMEM(kc), AMEM(vc), AMEM(qnbuf), AMEM(knbuf), AMEM(bqbuf), AMEM(bkbuf), AMEM(bvbuf),
-			AMEM(rcbuf), AMEM(rsbuf), AINT(fidx), AINT(m->nheads), AINT(m->nkvheads),
-			AINT(m->dhead), AINT(m->ropedim), AINT(gs->capseq), AINT(m->attngate),
-			AINT(flags), AFLT(m->eps), AINT(startpos),
-		};
-		cllaunch(k_attn_norm_rope_kv, "attn_norm_rope_kv", 2, gsz, lsz, a, 23, NULL);
+		for(b = 0; b < nbatch; b++){
+			int bntok = (nbatch > 1) ? 1 : ntok;
+			int tokoff = (nbatch > 1) ? b : 0;
+			int sp = startpos[b];
+			size_t gsz[2] = { (size_t)(m->nheads + m->nkvheads) * (size_t)m->dhead, (size_t)bntok };
+			cl_mem kc, vc;
+			int flags;
+			gs = &gpusessions[sessids[b] - 1];
+			kc = ismtp ? gs->mtp_kcache : gs->kcache;
+			vc = ismtp ? gs->mtp_vcache : gs->vcache;
+			flags = baseflags | (gs->kvprec == KVBF16 ? 32 : 0);
+			ClArg a[] = {
+				AMEM(devq.mem), AMEM(scratcho1.mem), AMEM(scratcho2.mem), AMEM(scratcho3.mem),
+				AMEM(kc), AMEM(vc), AMEM(qnbuf), AMEM(knbuf), AMEM(bqbuf), AMEM(bkbuf), AMEM(bvbuf),
+				AMEM(rcbuf), AMEM(rsbuf), AINT(fidx), AINT(m->nheads), AINT(m->nkvheads),
+				AINT(m->dhead), AINT(m->ropedim), AINT(gs->capseq), AINT(m->attngate),
+				AINT(flags), AFLT(m->eps), AINT(sp), AINT(tokoff),
+			};
+			cllaunch(k_attn_norm_rope_kv, "attn_norm_rope_kv", 2, gsz, lsz, a, 24, NULL);
+		}
 	}
 
 	gpuprof.bucket = GPROFATTNCORE;
-	if(hasidx && gs->kvprec != KVBF16 && (startpos + ntok) / m->idxcompress > m->idxbudget / m->idxcompress)
-		attncoresparserun(kc, vc, ismtp ? gs->mtpidxkblk : gs->idxkblk, fidx, gs->capseq, startpos, ntok, gs->kvprec, NULL);
-	else
-		attncorerun(kc, vc, fidx, gs->capseq, startpos, ntok, gs->kvprec, NULL);
+	for(b = 0; b < nbatch; b++){
+		int bntok = (nbatch > 1) ? 1 : ntok;
+		int tokoff = (nbatch > 1) ? b : 0;
+		int sp = startpos[b];
+		cl_mem kc, vc;
+		gs = &gpusessions[sessids[b] - 1];
+		kc = ismtp ? gs->mtp_kcache : gs->kcache;
+		vc = ismtp ? gs->mtp_vcache : gs->vcache;
+		if(hasidx && gs->kvprec != KVBF16 && (sp + bntok) / m->idxcompress > m->idxbudget / m->idxcompress)
+			attncoresparserun(kc, vc, ismtp ? gs->mtpidxkblk : gs->idxkblk, fidx, gs->capseq, sp, bntok, tokoff, gs->kvprec, NULL);
+		else
+			attncorerun(kc, vc, fidx, gs->capseq, sp, bntok, tokoff, gs->kvprec, NULL);
+	}
 
 	gpuprof.bucket = GPROFATTNWO;
-	enqquantv3(devyq8.mem, devgy.mem, qdim, ntok);
+	enqquantv3(devyq8.mem, devgy.mem, qdim, tot);
 	if(m->hccount > 0)
-		enqgemmhcinj(devx.mem, devxb.mem, &gputensors[lc->wo - 1], devyq8.mem, devhcinj.mem, m->dmodel, m->hccount, ntok);
+		enqgemmhcinj(devx.mem, devxb.mem, &gputensors[lc->wo - 1], devyq8.mem, devhcinj.mem, m->dmodel, m->hccount, tot);
 	else
-		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, ntok, 0, m->dmodel, 1);
+		enqueuegemm_ex(devx.mem, m->dmodel, &gputensors[lc->wo - 1], devyq8.mem, tot, 0, m->dmodel, 1);
 
-	finishffnprep(lc, ntok, xbout, xbq8out, xbq8stride, logitsout);
+	finishffnprep(lc, tot, xbout, xbq8out, xbq8stride, logitsout);
+}
+
+void
+gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
+{
+	gpuattnlayerrun(&sessid, &startpos, 1, layer, fidx, ismtp, ntok, verify, xbout, xbq8out, xbq8stride, logitsout);
+}
+
+void
+gpuattnlayerbatch(int *sessids, int *startpos, int nbatch, int layer, int fidx, float *xbout, void *xbq8out, int xbq8stride, float *logitsout)
+{
+	gpuattnlayerrun(sessids, startpos, nbatch, layer, fidx, 0, 1, 0, xbout, xbq8out, xbq8stride, logitsout);
 }
 
 enum {
@@ -4909,57 +4996,71 @@ gpudflashready(void)
 	return gpuenabled && gpudflash.nlayers > 0 && gpudflash.fc > 0 && gpudflashlayers != NULL;
 }
 
-void
-gpudflashctx(int sessid, int startpos, int ntok)
+static void
+gpudflashctxrun(int *sessids, int *startpos, int nbatch, int ntok)
 {
 	GpuDFlashCfg *df = &gpudflash;
 	GpuSession *gs;
-	int dim, kvdim, tapdim, nsbtap, l;
+	int dim, kvdim, tapdim, nsbtap, l, b, tot = (nbatch > 1) ? nbatch : ntok;
 
-	if(!gpudflashready() || sessid <= 0 || ntok <= 0)
+	if(!gpudflashready() || nbatch <= 0 || tot <= 0)
 		return;
 	pthread_mutex_lock(&gpulock);
 	gpuprof.bucket = GPROFDFLASH;
-	gs = &gpusessions[sessid - 1];
-	if(!gs->used || gs->evicted || gs->df_kcache == NULL){
-		pthread_mutex_unlock(&gpulock);
-		return;
-	}
 	dim = df->dmodel;
 	kvdim = df->nkvheads * df->dhead;
 	tapdim = df->ntargetlayers * dim;
 	nsbtap = (tapdim + 127) >> 7;
 
-	devbufensure(&devdfq8, (size_t)ntok * (size_t)nsbtap * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&devdfx, (size_t)ntok * (size_t)dim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devdfxn, (size_t)ntok * (size_t)dim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devdfk, (size_t)ntok * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&devdfv, (size_t)ntok * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devdfq8, (size_t)tot * (size_t)nsbtap * V3XACTSZ, CL_MEM_READ_WRITE);
+	devbufensure(&devdfx, (size_t)tot * (size_t)dim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devdfxn, (size_t)tot * (size_t)dim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devdfk, (size_t)tot * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
+	devbufensure(&devdfv, (size_t)tot * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
 
-	enqquantv3(devdfq8.mem, devdftaps.mem, tapdim, ntok);
-	enqueuegemm(devdfx.mem, dim, &gputensors[df->fc - 1], devdfq8.mem, ntok, 0, dim);
-	enqrmsnorm(devdfxn.mem, devdfq8.mem, devdfx.mem, df->hidden_norm, dim, df->rmsnorm_eps, ntok, 0, 1);
+	enqquantv3(devdfq8.mem, devdftaps.mem, tapdim, tot);
+	enqueuegemm(devdfx.mem, dim, &gputensors[df->fc - 1], devdfq8.mem, tot, 0, dim);
+	enqrmsnorm(devdfxn.mem, devdfq8.mem, devdfx.mem, df->hidden_norm, dim, df->rmsnorm_eps, tot, 0, 1);
 
 	for(l = 0; l < df->nlayers; l++){
 		GpuDFlashLayerCfg *lc = &gpudflashlayers[l];
 		cl_mem knbuf = gpubuf(lc->k_norm);
-		size_t gsz[2] = { 32, (size_t)ntok * (size_t)df->nkvheads };
 		size_t lsz[2] = { 32, 1 };
 
 		enqueuegemm_qkv(devdfk.mem, kvdim, &gputensors[lc->wk - 1],
 			devdfv.mem, kvdim, &gputensors[lc->wv - 1],
-			buf_dummy, 0, NULL, devdfq8.mem, ntok);
-		{
+			buf_dummy, 0, NULL, devdfq8.mem, tot);
+		for(b = 0; b < nbatch; b++){
+			int bntok = (nbatch > 1) ? 1 : ntok;
+			int tokoff = (nbatch > 1) ? b : 0;
+			size_t gsz[2] = { 32, (size_t)bntok * (size_t)df->nkvheads };
+			if(sessids[b] <= 0)
+				continue;
+			gs = &gpusessions[sessids[b] - 1];
+			if(!gs->used || gs->evicted || gs->df_kcache == NULL)
+				continue;
 			ClArg a[] = {
 				AMEM(gs->df_kcache), AMEM(gs->df_vcache),
 				AMEM(devdfk.mem), AMEM(devdfv.mem), AMEM(knbuf),
 				AINT(l), AINT(df->nkvheads), AINT(df->dhead), AINT(df->sliding_window),
-				AINT(startpos), AINT(ntok), AFLT(df->rope_theta), AFLT(df->rmsnorm_eps),
+				AINT(startpos[b]), AINT(bntok), AFLT(df->rope_theta), AFLT(df->rmsnorm_eps), AINT(tokoff),
 			};
-			cllaunch(k_df_kv_norm_rope_store, "df_kv_norm_rope_store", 2, gsz, lsz, a, 13, NULL);
+			cllaunch(k_df_kv_norm_rope_store, "df_kv_norm_rope_store", 2, gsz, lsz, a, 14, NULL);
 		}
 	}
 	pthread_mutex_unlock(&gpulock);
+}
+
+void
+gpudflashctx(int sessid, int startpos, int ntok)
+{
+	gpudflashctxrun(&sessid, &startpos, 1, ntok);
+}
+
+void
+gpudflashctxbatch(int *sessids, int *startpos, int nbatch)
+{
+	gpudflashctxrun(sessids, startpos, nbatch, 1);
 }
 
 void

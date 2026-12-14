@@ -534,6 +534,13 @@ enum {
 	TASK_LOAD = 3,
 };
 
+enum {
+	MAXBATCH = 8,
+	PREFILL_CHUNK = MOE_CHUNK,
+	PREFILLCOLDCHUNK = 256,
+	PREFILLINTERLEAVE = 256,
+};
+
 struct ParallelPool {
 	int nthreads;
 	int nactive;
@@ -547,6 +554,11 @@ struct ParallelPool {
 	int ntokens;
 	u32int startpos;
 	float *logitsout;
+
+	int batchn;
+	AISession *batchsess[MAXBATCH];
+	int batchpos[MAXBATCH];
+	float *batchlogits;
 
 	int taskmode;
 	int verify_mode;

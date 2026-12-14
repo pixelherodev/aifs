@@ -521,6 +521,45 @@ plelookupwork(AISession *s, u32int *tokens, int ntokens, int tid, int nactive)
 }
 
 void
+plelookupbatchwork(AISession **sess, u32int *tokens, int nbatch, int tid, int nactive)
+{
+	AI *ai = sess[0]->ai;
+	int ctxlen = (int)ai->plengram - 1;
+	int nheads = (int)ai->pleheads;
+	int totheads = ctxlen * nheads;
+	int total = nbatch * totheads;
+	int idx;
+	uchar raw[512];
+
+	assert(ai->plefd >= 0 && ai->plerowbytes <= sizeof(raw));
+	for(idx = tid; idx < total; idx += nactive){
+		int b = idx / totheads;
+		int head = idx % totheads;
+		int ng = 2 + head / nheads;
+		int p, saweos = 0;
+		u64int sh[8], mixed, row;
+		vlong off;
+		float *out = (float*)sess[0]->state.pleemb.data + (vlong)b * ai->pleembeddim;
+
+		sh[0] = (u64int)tokens[b];
+		for(p = 1; p < ng; p++){
+			u32int prev = sess[b]->pletokhist[ctxlen - p];
+			if(prev == ai->eos)
+				saweos = 1;
+			sh[p] = saweos ? (u64int)ai->eos : (u64int)prev;
+		}
+		mixed = sh[0] * ai->plemult[0];
+		for(p = 1; p < ng; p++)
+			mixed ^= sh[p] * ai->plemult[p];
+		row = (mixed % ai->plevocabs[head]) + ai->pleoffsets[head];
+		off = (vlong)PLEHDRBYTES + (vlong)row * ai->plerowbytes;
+		if(preadfull(ai->plefd, raw, ai->plerowbytes, off) < 0)
+			sysfatal("plelookupbatch: pread row %llud failed: %r", row);
+		pledequantrow(out + (vlong)head * ai->plerowdim, raw, ai->plekind, ai->plerowdim);
+	}
+}
+
+void
 plehistupdate(AISession *s, u32int *tokens, int ntokens, int verify)
 {
 	AI *ai = s->ai;
@@ -538,6 +577,15 @@ plehistupdate(AISession *s, u32int *tokens, int ntokens, int verify)
 			memmove(s->plehistbak[t], curhist, sizeof(curhist));
 	}
 	memmove(s->pletokhist, curhist, sizeof(curhist));
+}
+
+void
+plehistupdatebatch(AISession **sess, u32int *tokens, int nbatch)
+{
+	int b;
+
+	for(b = 0; b < nbatch; b++)
+		plehistupdate(sess[b], &tokens[b], 1, 0);
 }
 
 void
@@ -889,9 +937,12 @@ transformerstep(int tid, int nactive)
 		if(gpu.forward(s, tid, nactive, &localsense))
 			return;
 		/* GPU sessions skip allocating CPU KV/GDN buffers; never fall through to layerstep with nil caches. */
-		if(s->gpusessid > 0 && s->kcache.data == nil){
-			if(tid == 0 && st->logits.data != nil)
-				memset(st->logits.data, 0, (ulong)ai->nvocab * sizeof(float));
+		if(pool.batchn > 1 || (s->gpusessid > 0 && s->kcache.data == nil)){
+			if(tid == 0){
+				pool.logitsout = nil;
+				if(st->logits.data != nil)
+					memset(st->logits.data, 0, (ulong)ai->nvocab * sizeof(float));
+			}
 			return;
 		}
 	}
@@ -992,6 +1043,55 @@ aiforward(AISession *s, u32int *tokens, int ntokens, int startpos)
 	assert(ntokens > 0 && ntokens <= MOE_CHUNK && ntokens <= s->ai->maxseq);
 	assert(startpos >= 0 && startpos + ntokens <= s->ai->maxseq);
 
+	pool.batchn = 0;
+	pool.batchlogits = nil;
 	embedandrun(s, tokens, ntokens, startpos);
+	return pool.logitsout;
+}
+
+float*
+aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int nbatch, float *logitsout)
+{
+	AI *ai;
+	vlong dim, e0;
+	int b, i;
+	u32int targetgen;
+
+	assert(sess != nil && tokens != nil && startpos != nil && logitsout != nil);
+	assert(nbatch >= 2 && nbatch <= MAXBATCH);
+	ai = sess[0]->ai;
+	dim = ai->dmodel;
+
+	pool.session = sess[0];
+	pool.tokens = tokens;
+	pool.ntokens = nbatch;
+	pool.startpos = (u32int)startpos[0];
+	pool.batchn = nbatch;
+	pool.batchlogits = logitsout;
+	pool.verify_mode = 0;
+	pool.logitsout = nil;
+	for(b = 0; b < nbatch; b++){
+		assert(sess[b] != nil && sess[b]->gpusessid > 0);
+		assert(startpos[b] >= 0 && startpos[b] + 1 <= (int)ai->maxseq);
+		pool.batchsess[b] = sess[b];
+		pool.batchpos[b] = startpos[b];
+	}
+	pool.nactive = pool.nthreads;
+	boundsinitai(ai, pool.nactive);
+
+	e0 = nsec();
+	for(b = 0; b < nbatch; b++)
+		tensorcopyf32((float*)sess[0]->state.x.data + ((vlong)b * dim), embedrow(ai, tokens[b]), ai->tokenembeddingtable.kind, dim);
+	metricstep(0, M_EMBED, sess[0], nil, &e0, nbatch);
+
+	poolsetgenerating(1);
+	pool.pledone = 0;
+	targetgen = ++pool.taskgen;
+	transformerstep(0, pool.nactive);
+	for(i = 1; i < pool.nactive; i++)
+		mwait(&pool.donegen[i], targetgen);
+
+	pool.batchn = 0;
+	pool.batchlogits = nil;
 	return pool.logitsout;
 }

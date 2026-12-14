@@ -526,6 +526,15 @@ gpuq8stride(vlong dim)
 }
 
 static void
+gpubatchsessids(int *out)
+{
+	int b;
+
+	for(b = 0; b < pool.batchn; b++)
+		out[b] = pool.batchsess[b]->gpusessid;
+}
+
+static void
 gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int ismtp, int tid, int nactive, int *localsense)
 {
 	AI *ai = s->ai;
@@ -548,10 +557,18 @@ gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int 
 		vlong w0 = nsec();
 
 		cycles(&t0);
-		if(lw->type == LAYER_LINEAR_ATTN)
+		if(pool.batchn > 1){
+			int sids[MAXBATCH];
+			gpubatchsessids(sids);
+			if(lw->type == LAYER_LINEAR_ATTN)
+				gpugdnlayerbatch(sids, pool.batchn, layer, lidx, (float*)st->xb.data, xbq8, bstride, nil);
+			else
+				gpuattnlayerbatch(sids, pool.batchpos, pool.batchn, layer, fidx, (float*)st->xb.data, xbq8, bstride, nil);
+		} else if(lw->type == LAYER_LINEAR_ATTN){
 			gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, (float*)st->xb.data, xbq8, bstride, nil);
-		else
+		} else {
 			gpuattnlayer(s->gpusessid, layer, fidx, ismtp, pool.startpos, cnt, pool.verify_mode && !ismtp, (float*)st->xb.data, xbq8, bstride, nil);
+		}
 		cycles(&t1);
 		pool.metrics[0].cyclesgpu += (t1 - t0);
 		metricstep(0, lw->type == LAYER_LINEAR_ATTN ? M_GPUGDN : M_GPUATTN, s, lw, &w0, 0);
@@ -577,21 +594,30 @@ gpufinalstep(AISession *s, int tid, int nactive, int *localsense)
 	AI *ai = s->ai;
 	AIRunState *st = &s->state;
 	vlong dim = ai->dmodel;
-	int isprefill = (!pool.verify_mode && pool.ntokens > 1);
+	int isbatch = (pool.batchn > 1);
+	int isprefill = (!pool.verify_mode && !isbatch && pool.ntokens > 1);
 
 	if(tid == 0){
-		float *logits = pool.verify_mode ? pool.verify_logits : isprefill ? nil : (float*)st->logits.data;
-		float *xbout = (ai->arch == AQWEN4 && !isprefill) ? nil : (float*)st->xb.data;
-		float *hcxout = (ai->arch == AQWEN4 && ai->mtp_nlayers > 0) ? (float*)st->hcx.data : nil;
-		gpufinalclsrun(s, 0, pool.ntokens, !pool.verify_mode && pool.ntokens == 1,
+		float *logits = isbatch ? pool.batchlogits : pool.verify_mode ? pool.verify_logits : isprefill ? nil : (float*)st->logits.data;
+		float *xbout = (isbatch || (ai->arch == AQWEN4 && !isprefill)) ? nil : (float*)st->xb.data;
+		float *hcxout = (!isbatch && ai->arch == AQWEN4 && ai->mtp_nlayers > 0) ? (float*)st->hcx.data : nil;
+		gpufinalclsrun(s, 0, pool.ntokens, !pool.verify_mode && !isbatch && pool.ntokens == 1,
 			xbout, hcxout, logits, pool.verify_mode ? pool.gpuargmax : 0, 0);
-		if(!pool.verify_mode && ai->mtp_nlayers > 0 && s->mtp_h != nil){
+		if(!isbatch && !pool.verify_mode && ai->mtp_nlayers > 0 && s->mtp_h != nil){
 			float *hsrc = (ai->arch == AQWEN4) ? (float*)st->hcx.data : (float*)st->xb.data;
 			vlong hdim = mtphdim(ai);
 			memmove(s->mtp_h, hsrc + ((vlong)(pool.ntokens - 1) * hdim), (ulong)hdim * sizeof(float));
 			s->mtp_h_valid = 1;
 		}
-		if(!pool.verify_mode && ai->dflash != nil && s->mtp_k > 0 && gpudflashready() && s->gpusessid > 0){
+		if(isbatch && ai->dflash != nil && gpudflashready()){
+			int sids[MAXBATCH], b;
+			gpubatchsessids(sids);
+			gpudflashctxbatch(sids, pool.batchpos, pool.batchn);
+			for(b = 0; b < pool.batchn; b++){
+				if(pool.batchsess[b]->mtp_k > 0)
+					pool.batchsess[b]->dflash_ctx_pos = pool.batchpos[b] + 1;
+			}
+		} else if(!isbatch && !pool.verify_mode && ai->dflash != nil && s->mtp_k > 0 && gpudflashready() && s->gpusessid > 0){
 			gpudflashctx(s->gpusessid, pool.startpos, pool.ntokens);
 			s->dflash_ctx_pos = pool.startpos + pool.ntokens;
 		}
@@ -669,10 +695,18 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 
 	w0 = nsec();
 	cycles(&t0);
-	if(lw->type == LAYER_LINEAR_ATTN)
+	if(pool.batchn > 1){
+		int sids[MAXBATCH];
+		gpubatchsessids(sids);
+		if(lw->type == LAYER_LINEAR_ATTN)
+			gpugdnlayerbatch(sids, pool.batchn, layer, lidx, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
+		else
+			gpuattnlayerbatch(sids, pool.batchpos, pool.batchn, layer, fidx, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
+	} else if(lw->type == LAYER_LINEAR_ATTN){
 		gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
-	else
+	} else {
 		gpuattnlayer(s->gpusessid, layer, fidx, ismtp, pool.startpos, cnt, pool.verify_mode && !ismtp, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
+	}
 	cycles(&t1);
 	pool.metrics[0].cyclesgpu += (t1 - t0);
 	metricstep(0, lw->type == LAYER_LINEAR_ATTN ? M_GPUGDN : M_GPUATTN, s, lw, &w0, 0);
@@ -749,9 +783,20 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 	if(!gpuspineready(s))
 		return 0;
 	if(tid == 0){
+		int fail = 0, b;
 		gpuerrclear();
-		__atomic_store_n(&gpurestorefail, gpusessionrestore(s->gpusessid) < 0, __ATOMIC_RELEASE);
-		if(!__atomic_load_n(&gpurestorefail, __ATOMIC_RELAXED))
+		if(pool.batchn > 1){
+			for(b = 0; b < pool.batchn; b++){
+				if(gpusessionrestore(pool.batchsess[b]->gpusessid) < 0){
+					fail = 1;
+					break;
+				}
+			}
+		} else {
+			fail = (gpusessionrestore(s->gpusessid) < 0);
+		}
+		__atomic_store_n(&gpurestorefail, fail, __ATOMIC_RELEASE);
+		if(!fail)
 			gpuxupload((float*)st->x.data, (int)ai->dmodel, pool.ntokens, 1);
 	}
 	/* Negative knowledge: a bare `return 0` on tid 0 used to strand the
@@ -768,7 +813,10 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 
 		if(tid != 0){
 			if(doasyncple){
-				plelookupwork(s, pool.tokens, pool.ntokens, tid - 1, nactive - 1);
+				if(pool.batchn > 1)
+					plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchn, tid - 1, nactive - 1);
+				else
+					plelookupwork(s, pool.tokens, pool.ntokens, tid - 1, nactive - 1);
 				__atomic_add_fetch(&pool.pledone, 1, __ATOMIC_RELEASE);
 			}
 			gpucoldworker(s, ai->layers, bstride, tid, nactive, localsense);
@@ -779,11 +827,23 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 					if(doasyncple && layer == ai->plelayer){
 						while(__atomic_load_n(&pool.pledone, __ATOMIC_ACQUIRE) < nactive - 1)
 							;
-						plehistupdate(s, pool.tokens, pool.ntokens, pool.verify_mode);
+						if(pool.batchn > 1)
+							plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchn);
+						else
+							plehistupdate(s, pool.tokens, pool.ntokens, pool.verify_mode);
+					} else if(pool.batchn > 1){
+						plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchn, 0, 1);
+						plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchn);
 					} else {
 						plelookup(s, pool.tokens, pool.ntokens, pool.verify_mode, 0, 1, localsense);
 					}
-					gpuplelayer(s->gpusessid, layer, (float*)st->pleemb.data, pool.ntokens, pool.verify_mode);
+					if(pool.batchn > 1){
+						int sids[MAXBATCH];
+						gpubatchsessids(sids);
+						gpuplelayerbatch(sids, pool.batchn, layer, (float*)st->pleemb.data);
+					} else {
+						gpuplelayer(s->gpusessid, layer, (float*)st->pleemb.data, pool.ntokens, pool.verify_mode);
+					}
 					pool.wall.ple += nsec() - pw0;
 				}
 				gpufastmoelayer(s, &ai->layers[layer], layer, layer, st->full_idx[layer], st->gdn_idx[layer], 0, bstride, nactive, localsense);
@@ -794,9 +854,20 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 	} else {
 		for(layer = 0; layer < (int)ai->nlayers; layer++){
 			if(ai->arch == AQWEN4 && ai->layerple[layer] && ai->plefd >= 0){
-				plelookup(s, pool.tokens, pool.ntokens, pool.verify_mode, tid, nactive, localsense);
-				if(tid == 0)
-					gpuplelayer(s->gpusessid, layer, (float*)st->pleemb.data, pool.ntokens, pool.verify_mode);
+				if(pool.batchn > 1){
+					plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchn, tid, nactive);
+					barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
+					if(tid == 0){
+						int sids[MAXBATCH];
+						gpubatchsessids(sids);
+						plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchn);
+						gpuplelayerbatch(sids, pool.batchn, layer, (float*)st->pleemb.data);
+					}
+				} else {
+					plelookup(s, pool.tokens, pool.ntokens, pool.verify_mode, tid, nactive, localsense);
+					if(tid == 0)
+						gpuplelayer(s->gpusessid, layer, (float*)st->pleemb.data, pool.ntokens, pool.verify_mode);
+				}
 			}
 			gpulayerstep(s, &ai->layers[layer], layer, st->full_idx[layer], st->gdn_idx[layer], 0, tid, nactive, localsense);
 		}

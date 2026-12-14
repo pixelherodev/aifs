@@ -117,8 +117,11 @@ int gpuhaserr(void);
 void gpuerrclear(void);
 int gpusessionrestore(int sessid);
 void gpuplelayer(int sessid, int layer, float *pleemb, int ntok, int verify);
+void gpuplelayerbatch(int *sessids, int nbatch, int layer, float *pleemb);
 void gpugdnlayer(int sessid, int layer, int lidx, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout);
+void gpugdnlayerbatch(int *sessids, int nbatch, int layer, int lidx, float *xbout, void *xbq8out, int xbq8stride, float *logitsout);
 void gpuattnlayer(int sessid, int layer, int fidx, int ismtp, int startpos, int ntok, int verify, float *xbout, void *xbq8out, int xbq8stride, float *logitsout);
+void gpuattnlayerbatch(int *sessids, int *startpos, int nbatch, int layer, int fidx, float *xbout, void *xbq8out, int xbq8stride, float *logitsout);
 void gpureadffnin(float *xbout, void *xbq8out, int xbq8stride, int ntok);
 void gpumoecacheinit(int nlayers, int nexperts, int dmodel, int moedff);
 void gpumoecachereg(int layer, int expert,
@@ -164,4 +167,5 @@ void gpudflashinit(GpuDFlashCfg *cfg);
 void gpudflashlayerreg(int layer, GpuDFlashLayerCfg *lc);
 int gpudflashready(void);
 void gpudflashctx(int sessid, int startpos, int ntok);
+void gpudflashctxbatch(int *sessids, int *startpos, int nbatch);
 void gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki);

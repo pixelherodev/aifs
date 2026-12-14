@@ -3,11 +3,6 @@
 #include "dat.h"
 #include "fns.h"
 
-enum {
-	PREFILL_CHUNK = MOE_CHUNK,
-	PREFILLCOLDCHUNK = 256,
-};
-
 typedef struct SampleCand SampleCand;
 struct SampleCand {
 	float v;
@@ -530,7 +525,7 @@ mtprun(AISession *s, u32int *tokens, int ntokens, int mtppos, float *hin, float 
 	pool.draftvocab = 0;
 }
 
-static int
+int
 aiprefillchunk(AISession *s, u32int *tokens, int ntokens)
 {
 	AI *ai = s->ai;
@@ -1066,6 +1061,16 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft, 
 	return 0;
 }
 
+void
+aisamplepending(AISession *s)
+{
+	assert(s != nil && s->state.logits.data != nil);
+	if(!s->mtp_has_pending && s->mtp_qhead == s->mtp_qtail){
+		s->mtp_pending_tok = aisample(s);
+		s->mtp_has_pending = 1;
+	}
+}
+
 vlong
 aistep(AISession *s)
 {
@@ -1081,7 +1086,7 @@ aistep(AISession *s)
 	usedflash = (ai->dflash != nil && s->mtp_k > 0 && gpu.dflashready != nil && gpu.dflashready(s));
 	usemtp = (!usedflash && ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid);
 	usespec = usedflash || usemtp;
-	tok[0] = (usespec && s->mtp_has_pending) ? s->mtp_pending_tok : aisample(s);
+	tok[0] = s->mtp_has_pending ? s->mtp_pending_tok : aisample(s);
 	s->mtp_has_pending = 0;
 	if(tok[0] == ai->eos || tok[0] == ai->imend)
 		return (vlong)tok[0];
@@ -1119,4 +1124,72 @@ aistep(AISession *s)
 	if(ndraft < 0 || mtpverifycommit(s, tok, qdist, ndraft, fromngram) < 0)
 		return -1;
 	return (vlong)tok[0];
+}
+
+int
+aistepbatch(AISession **sess, int nbatch, vlong *tokout)
+{
+	static float *batchlogits;
+	static vlong batchlogitscap;
+	AI *ai;
+	AISession *gsess[MAXBATCH];
+	u32int gtok[MAXBATCH];
+	int gpos[MAXBATCH];
+	int b, ng = 0;
+	vlong need;
+
+	assert(sess != nil && tokout != nil && nbatch >= 2 && nbatch <= MAXBATCH);
+	ai = sess[0]->ai;
+	need = (vlong)MAXBATCH * (vlong)ai->nvocab;
+	if(batchlogitscap < need){
+		float *nb = realloc(batchlogits, (ulong)need * sizeof(float));
+		if(nb == nil)
+			return -1;
+		batchlogits = nb;
+		batchlogitscap = need;
+	}
+
+	for(b = 0; b < nbatch; b++){
+		AISession *s = sess[b];
+		u32int t;
+
+		assert(s != nil && s->pos > 0 && s->pos < ai->maxseq);
+		assert(s->mtp_qhead == s->mtp_qtail && s->mtp_has_pending);
+		t = s->mtp_pending_tok;
+		s->mtp_has_pending = 0;
+		tokout[b] = (vlong)t;
+		if(t == ai->eos || t == ai->imend)
+			continue;
+		if(ai->thinkend > 0 && t == ai->thinkend)
+			s->inthink = 0;
+		else if(ai->thinkstart > 0 && t == ai->thinkstart)
+			s->inthink = 1;
+		rephistpush(s, t);
+		tokhistpush(s, s->pos, t);
+		gsess[ng] = s;
+		gtok[ng] = t;
+		gpos[ng] = (int)s->pos;
+		ng++;
+	}
+
+	if(ng == 0)
+		return 0;
+	if(ng == 1){
+		if(aiforward(gsess[0], &gtok[0], 1, gpos[0]) == nil)
+			return -1;
+		gsess[0]->pos++;
+		gsess[0]->mtp_pending_tok = aisample(gsess[0]);
+		gsess[0]->mtp_has_pending = 1;
+		return 0;
+	}
+
+	if(aiforwardbatch(gsess, gtok, gpos, ng, batchlogits) == nil)
+		return -1;
+	for(b = 0; b < ng; b++){
+		gsess[b]->pos++;
+		gsess[b]->mtp_h_valid = 0;
+		gsess[b]->mtp_pending_tok = samplelogits(gsess[b], batchlogits + (vlong)b * ai->nvocab);
+		gsess[b]->mtp_has_pending = 1;
+	}
+	return 0;
 }

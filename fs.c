@@ -130,7 +130,6 @@ struct ServerState {
 	AIRunState scratch;
 	Chunk *chunks;
 	AISessionSnapshot snap;
-	u32int *gentokens;
 
 	int nextid;
 	int nsessions;
@@ -1495,80 +1494,43 @@ metricslogappend(char *line)
 		srvstate.metricscount++;
 }
 
-static int
-turnprefill(Session *s, char *pbuf, vlong *pos0out, int *cachehitout)
-{
-	char *sys;
-	ulong syslen;
-	int hit, ret;
-
-	*pos0out = (vlong)s->session.pos;
-	*cachehitout = 0;
-	if(s->first){
-		sys = s->session.config.sysprompt;
-		syslen = sys != nil ? strlen(sys) : 0;
-		prefixhash(s->session.ai, config.model, sys != nil ? sys : "", syslen, &s->turnh1, &s->turnh2);
-		if(sys != nil && sys[0] != '\0'){
-			hit = prefixload(&s->session, sys);
-			if(hit == 0){
-				ret = aichatsys(&s->session, sys);
-				if(ret < 0)
-					return ret;
-				prefixsave(&s->session, sys);
-			}
-			if(hit > 0){
-				*cachehitout = 1;
-				*pos0out = (vlong)s->session.pos;
-				fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
-			}
-		}
-	}
-	if(s->nhist > 0){
-		char **roles, **texts;
-		int i;
-
-		roles = malloc(s->nhist * sizeof(char*));
-		texts = malloc(s->nhist * sizeof(char*));
-		if(roles == nil || texts == nil){
-			free(roles);
-			free(texts);
-			freehist(s);
-			return -1;
-		}
-		for(i = 0; i < s->nhist; i++){
-			roles[i] = s->hist[i].role;
-			texts[i] = s->hist[i].text;
-			prefixhashbytes(&s->turnh1, &s->turnh2, strcmp(roles[i], "user") == 0 ? "\x01" : "\x02", 1);
-			prefixhashbytes(&s->turnh1, &s->turnh2, texts[i], strlen(texts[i]));
-		}
-		ret = aichathistory(&s->session, roles, texts, s->nhist, !s->first);
-		free(roles);
-		free(texts);
-		freehist(s);
-		if(ret < 0)
-			return ret;
-		ret = aichatuser(&s->session, pbuf, 0);
-		if(ret < 0)
-			return ret;
-	} else {
-		ret = aichatuser(&s->session, pbuf, !s->first);
-		if(ret < 0)
-			return ret;
-	}
-	return aichatthink(&s->session);
-}
+typedef struct ActiveTurn ActiveTurn;
+struct ActiveTurn {
+	Session *s;
+	char *pbuf;
+	u32int *gentokens;
+	u32int *pftoks;
+	int pfntok;
+	int pfoff;
+	int pfsysend;
+	int pfcachehit;
+	vlong tstart;
+	vlong tprefill;
+	vlong pos0;
+	vlong nprefill;
+	vlong ngen;
+	int maxs;
+	int thinkphase;
+	int thinktokens;
+	int outputtokens;
+	char *pmbuf;
+	int plen;
+	int inprefill;
+};
 
 static void
-turnsaveprefix(Session *s, char *pbuf, vlong ngen)
+turnsaveprefix(Session *s, char *pbuf, u32int *gentokens, vlong ngen)
 {
 	char *str, *snappath;
 	int i;
 
+	if(gentokens == nil)
+		return;
 	prefixhashbytes(&s->turnh1, &s->turnh2, "\x01", 1);
 	prefixhashbytes(&s->turnh1, &s->turnh2, pbuf, strlen(pbuf));
 	prefixhashbytes(&s->turnh1, &s->turnh2, "\x02", 1);
 	for(i = 0; i < (int)ngen; i++){
-		str = aidecode(s->session.ai, srvstate.gentokens[i]);
+		str = aidecode(s->session.ai, gentokens[i]);
 		if(str != nil && str[0] != '\0')
 			prefixhashbytes(&s->turnh1, &s->turnh2, str, strlen(str));
 	}
@@ -1584,134 +1546,252 @@ turnsaveprefix(Session *s, char *pbuf, vlong ngen)
 }
 
 static void
-runturn(Session *s, char *pbuf)
+turnabortprefill(ActiveTurn *at, int ret)
 {
-	vlong tok, ngen, tstart, tprefill, tend, pos0, nprefill;
-	int i, maxs, stopnow, cachehit, plen, ret, thinkphase, thinktokens, outputtokens;
-	char *str, *mbuf, *pmbuf, *mline;
+	Session *s = at->s;
 
-	tstart = nsec();
-	metricsresetprefill();
-	poolsetgenerating(1);
-	ret = turnprefill(s, pbuf, &pos0, &cachehit);
-	if(ret < 0){
-		poolsetgenerating(0);
-		qlock(&srvstate.lk);
-		if(ret != PREFILLABORT){
-			/* chunks written before the failure leave partial KV and
-			 * recurrent state behind pos0; reset to stay consistent */
-			if(s->session.pos > pos0)
-				resetsession(s);
-			respappend(s, "error: prefill failed\n", 22);
-		}
-		else {
-			/* chunks before the abort already wrote KV and the recurrent
-			 * state; only a full reset keeps the session consistent */
+	qlock(&srvstate.lk);
+	if(ret != PREFILLABORT){
+		/* chunks written before the failure leave partial KV and
+		 * recurrent state behind pos0; reset to stay consistent */
+		if(s->session.pos > at->pos0)
 			resetsession(s);
-			fprint(2, "aifs: prefill aborted; session reset\n");
+		respappend(s, "error: prefill failed\n", 22);
+	} else {
+		/* chunks before the abort already wrote KV and the recurrent
+		 * state; only a full reset keeps the session consistent */
+		resetsession(s);
+		fprint(2, "aifs: prefill aborted; session reset\n");
+	}
+	s->prefill = 0;
+	s->done = 1;
+	s->generating = 0;
+	drainwaiters(s);
+	decrefsess(s);
+	qunlock(&srvstate.lk);
+
+	free(at->pftoks);
+	free(at->gentokens);
+	free(at->pmbuf);
+	free(at->pbuf);
+	memset(at, 0, sizeof(*at));
+}
+
+static int
+turnbegin(ActiveTurn *at, Session *s, char *pbuf)
+{
+	char *sys = nil;
+	char **roles = nil, **texts = nil;
+	ulong syslen;
+	int hit = 0, nhist = 0, ntok, i;
+
+	memset(at, 0, sizeof(*at));
+	at->s = s;
+	at->pbuf = pbuf;
+	at->tstart = nsec();
+	at->pos0 = (vlong)s->session.pos;
+
+	if(s->first){
+		sys = s->session.config.sysprompt;
+		syslen = sys != nil ? strlen(sys) : 0;
+		prefixhash(s->session.ai, config.model, sys != nil ? sys : "", syslen, &s->turnh1, &s->turnh2);
+		if(sys != nil && sys[0] != '\0'){
+			hit = prefixload(&s->session, sys);
+			if(hit > 0){
+				at->pfcachehit = 1;
+				at->pos0 = (vlong)s->session.pos;
+				fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
+				sys = nil;
+			}
 		}
-		s->prefill = 0;
-		s->done = 1;
-		s->generating = 0;
-		drainwaiters(s);
-		qunlock(&srvstate.lk);
-		return;
 	}
 
-	tprefill = nsec();
-	nprefill = (vlong)s->session.pos - pos0;
-	s->pos0 = pos0;
-	pmbuf = nil;
-	plen = 0;
-	if(nprefill > 0){
-		pmbuf = malloc(METRICSCAP / 2);
-		if(pmbuf != nil)
-			plen = metricsformatprefill(pmbuf, METRICSCAP / 2, &srvstate.model, nprefill, tstart, tprefill, cachehit);
+	if(s->nhist > 0){
+		nhist = s->nhist;
+		roles = malloc(nhist * sizeof(char*));
+		texts = malloc(nhist * sizeof(char*));
+		if(roles == nil || texts == nil){
+			free(roles);
+			free(texts);
+			freehist(s);
+			turnabortprefill(at, -1);
+			return -1;
+		}
+		for(i = 0; i < nhist; i++){
+			roles[i] = s->hist[i].role;
+			texts[i] = s->hist[i].text;
+			prefixhashbytes(&s->turnh1, &s->turnh2, strcmp(roles[i], "user") == 0 ? "\x01" : "\x02", 1);
+			prefixhashbytes(&s->turnh1, &s->turnh2, texts[i], strlen(texts[i]));
+		}
 	}
-	metricsreset();
+
+	ntok = aichatpackturn(&s->session, sys, roles, texts, nhist, pbuf, !s->first, &at->pftoks, &at->pfsysend);
+	free(roles);
+	free(texts);
+	if(nhist > 0)
+		freehist(s);
+	if(ntok <= 0 || (vlong)s->session.pos + ntok > s->session.maxseq){
+		if(ntok > 0)
+			fprint(2, "aifs: prefill rejected: pos %ud + %d tokens would exceed maxseq %d\n",
+				s->session.pos, ntok, s->session.maxseq);
+		turnabortprefill(at, -1);
+		return -1;
+	}
+
+	at->gentokens = mallocz((vlong)s->session.maxseq * sizeof(u32int), 0);
+	at->pfntok = ntok;
+	at->pfoff = 0;
+	at->inprefill = 1;
+	return 0;
+}
+
+static int
+turnprefillstep(ActiveTurn *at, int hasdecoders)
+{
+	Session *s = at->s;
+	int stopnow, maxchunk, chunk;
+
+	qlock(&srvstate.lk);
+	stopnow = s->stop || s->closing || s->session.abort;
+	qunlock(&srvstate.lk);
+	if(stopnow){
+		turnabortprefill(at, PREFILLABORT);
+		return -1;
+	}
+
+	maxchunk = hasdecoders ? PREFILLINTERLEAVE : PREFILL_CHUNK;
+#ifdef USE_GPU
+	if(at->pfoff == 0 && at->pfntok > PREFILLCOLDCHUNK && gpumoecachecold())
+		maxchunk = PREFILLCOLDCHUNK;
+#endif
+	chunk = at->pfntok - at->pfoff;
+	if(at->pfsysend > 0 && at->pfoff < at->pfsysend && at->pfoff + chunk > at->pfsysend)
+		chunk = at->pfsysend - at->pfoff;
+	if(chunk > maxchunk)
+		chunk = maxchunk;
+
+	if(aiprefillchunk(&s->session, at->pftoks + at->pfoff, chunk) < 0){
+		turnabortprefill(at, -1);
+		return -1;
+	}
+	at->pfoff += chunk;
+	if(at->pfsysend > 0 && at->pfoff == at->pfsysend){
+		prefixsave(&s->session, s->session.config.sysprompt);
+		at->pfsysend = 0;
+	}
+	if(at->pfoff < at->pfntok)
+		return 0;
+
+	/* Prefill complete: sample the first pending token before any other session
+	 * can overwrite the shared scratch logits buffer. */
+	aisamplepending(&s->session);
+	free(at->pftoks);
+	at->pftoks = nil;
+	at->tprefill = nsec();
+	at->nprefill = (vlong)s->session.pos - at->pos0;
+	s->pos0 = at->pos0;
+	if(at->nprefill > 0){
+		at->pmbuf = malloc(METRICSCAP / 2);
+		if(at->pmbuf != nil)
+			at->plen = metricsformatprefill(at->pmbuf, METRICSCAP / 2, &srvstate.model,
+				at->nprefill, at->tstart, at->tprefill, at->pfcachehit);
+	}
+	if(!hasdecoders)
+		metricsreset();
 	metricsresetmtp(&s->session);
 
 	s->first = 0;
 	s->turn++;
-
-	maxs = s->session.config.maxsteps;
-	if(maxs <= 0 || maxs > s->session.maxseq)
-		maxs = s->session.maxseq;
+	at->maxs = s->session.config.maxsteps;
+	if(at->maxs <= 0 || at->maxs > s->session.maxseq)
+		at->maxs = s->session.maxseq;
+	/* aichatpackturn() prefills <think>\n when thinking is enabled on models
+	 * with a thinkstart token, so decode starts inside the think phase.
+	 * Boundary tokens flip thinkphase without being counted. */
+	at->thinkphase = (!s->session.config.nothink
+		&& srvstate.model.thinkstart > 0
+		&& srvstate.model.thinkstart < srvstate.model.nvocab);
+	at->inprefill = 0;
 
 	qlock(&srvstate.lk);
 	s->prefill = 0;
 	qunlock(&srvstate.lk);
+	return 0;
+}
 
-	ngen = 0;
-	/* aichatthink() prefills <think>\n when thinking is enabled on models
-	 * with a thinkstart token, so decode starts inside the think phase.
-	 * Boundary tokens flip thinkphase without being counted. */
-	thinkphase = (!s->session.config.nothink
-		&& srvstate.model.thinkstart > 0
-		&& srvstate.model.thinkstart < srvstate.model.nvocab);
-	thinktokens = 0;
-	outputtokens = 0;
-	for(i = 0; i < maxs; i++){
-		qlock(&srvstate.lk);
-		stopnow = s->stop || s->closing;
-		qunlock(&srvstate.lk);
-		if(stopnow)
-			break;
+static int
+turnemittok(ActiveTurn *at, vlong tok)
+{
+	Session *s = at->s;
+	char *str;
 
-		tok = aistep(&s->session);
-		if(tok < 0)
-			break;
-		if((u32int)tok == srvstate.model.eos || (u32int)tok == srvstate.model.imend)
-			break;
+	if(tok < 0)
+		return 1;
+	if((u32int)tok == srvstate.model.eos || (u32int)tok == srvstate.model.imend)
+		return 1;
 
-		srvstate.gentokens[ngen++] = (u32int)tok;
-		/* Emit think boundary tokens as private-use sentinels (U+E000 ends
-		 * thought, U+E001 starts it) instead of their decoded text. The
-		 * bridge parser detects boundaries on these markers; literal tag
-		 * text is ambiguous, because the model can generate the tag
-		 * characters inside thoughts or answers while reasoning about them. */
-		if((u32int)tok == srvstate.model.thinkend && srvstate.model.thinkend > 0){
-			str = "\xEE\x80\x80";
-			thinkphase = 0;
-		} else if((u32int)tok == srvstate.model.thinkstart && srvstate.model.thinkstart > 0){
-			str = "\xEE\x80\x81";
-			thinkphase = 1;
-		} else {
-			str = aidecode(&srvstate.model, (u32int)tok);
-			if(thinkphase)
-				thinktokens++;
-			else
-				outputtokens++;
-		}
-		if(str != nil && str[0] != '\0'){
-			qlock(&srvstate.lk);
-			respappend(s, str, strlen(str));
-			drainwaiters(s);
-			qunlock(&srvstate.lk);
-		}
-		if(s->session.pos >= s->session.maxseq)
-			break;
+	if(at->gentokens != nil && at->ngen < s->session.maxseq)
+		at->gentokens[at->ngen] = (u32int)tok;
+	at->ngen++;
+	/* Emit think boundary tokens as private-use sentinels (U+E000 ends
+	 * thought, U+E001 starts it) instead of their decoded text. The
+	 * bridge parser detects boundaries on these markers; literal tag
+	 * text is ambiguous, because the model can generate the tag
+	 * characters inside thoughts or answers while reasoning about them. */
+	if((u32int)tok == srvstate.model.thinkend && srvstate.model.thinkend > 0){
+		str = "\xEE\x80\x80";
+		at->thinkphase = 0;
+	} else if((u32int)tok == srvstate.model.thinkstart && srvstate.model.thinkstart > 0){
+		str = "\xEE\x80\x81";
+		at->thinkphase = 1;
+	} else {
+		str = aidecode(&srvstate.model, (u32int)tok);
+		if(at->thinkphase)
+			at->thinktokens++;
+		else
+			at->outputtokens++;
 	}
+	if(str != nil && str[0] != '\0'){
+		qlock(&srvstate.lk);
+		respappend(s, str, strlen(str));
+		drainwaiters(s);
+		qunlock(&srvstate.lk);
+	}
+	if(at->ngen >= at->maxs || s->session.pos >= s->session.maxseq)
+		return 1;
+	return 0;
+}
 
-	tend = nsec();
+static void
+turnfinish(ActiveTurn *at)
+{
+	Session *s = at->s;
+	vlong tend = nsec();
+	char *mbuf, *mline;
+	int stopnow;
+
 	mbuf = malloc(METRICSCAP);
 	if(mbuf != nil){
-		if(pmbuf != nil && plen > 0){
-			memmove(mbuf, pmbuf, plen);
-			metricsformat(mbuf + plen, METRICSCAP - plen, &srvstate.model, &s->session, nprefill, ngen, tstart, tprefill, tend, cachehit);
+		if(at->pmbuf != nil && at->plen > 0){
+			memmove(mbuf, at->pmbuf, at->plen);
+			metricsformat(mbuf + at->plen, METRICSCAP - at->plen, &srvstate.model, &s->session,
+				at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit);
 		} else {
-			metricsformat(mbuf, METRICSCAP, &srvstate.model, &s->session, nprefill, ngen, tstart, tprefill, tend, cachehit);
+			metricsformat(mbuf, METRICSCAP, &srvstate.model, &s->session,
+				at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit);
 		}
 	}
-	free(pmbuf);
+	free(at->pmbuf);
+	at->pmbuf = nil;
 	mline = malloc(512);
 	if(mline != nil)
-		metricsformatline(mline, 512, s->id, s->turn, tend, &srvstate.model, &s->session, nprefill, ngen, tstart, tprefill, tend, cachehit);
+		metricsformatline(mline, 512, s->id, s->turn, tend, &srvstate.model, &s->session,
+			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit);
 	metricsresetmtp(&s->session);
 
 	qlock(&srvstate.lk);
-	s->thinktokens = thinktokens;
-	s->outputtokens = outputtokens;
+	s->thinktokens = at->thinktokens;
+	s->outputtokens = at->outputtokens;
 	if(mbuf != nil){
 		free(s->metricsbuf);
 		s->metricsbuf = mbuf;
@@ -1725,22 +1805,151 @@ runturn(Session *s, char *pbuf)
 	qunlock(&srvstate.lk);
 
 	if(!stopnow)
-		turnsaveprefix(s, pbuf, ngen);
+		turnsaveprefix(s, at->pbuf, at->gentokens, at->ngen);
 
-	poolsetgenerating(0);
 	qlock(&srvstate.lk);
 	s->done = 1;
 	s->generating = 0;
 	drainwaiters(s);
+	decrefsess(s);
 	qunlock(&srvstate.lk);
+
+	free(at->pftoks);
+	free(at->gentokens);
+	free(at->pbuf);
+	memset(at, 0, sizeof(*at));
+}
+
+static void
+schedcompact(ActiveTurn *slots, int *nactive)
+{
+	int i, w = 0;
+
+	for(i = 0; i < *nactive; i++){
+		if(slots[i].s != nil){
+			if(w != i)
+				slots[w] = slots[i];
+			w++;
+		}
+	}
+	*nactive = w;
+}
+
+static void
+schedadmit(ActiveTurn *slots, int *nactive, int maxslots)
+{
+	Session *s;
+	char *pbuf;
+	int hadactive = (*nactive > 0);
+
+	while(*nactive < maxslots){
+		qlock(&srvstate.lk);
+		if(srvstate.workhead == nil){
+			qunlock(&srvstate.lk);
+			break;
+		}
+		s = srvstate.workhead;
+		srvstate.workhead = s->wnext;
+		if(srvstate.workhead == nil)
+			srvstate.worktail = nil;
+		s->wnext = nil;
+
+		pbuf = s->promptbuf;
+		s->promptbuf = nil;
+		s->pending = 0;
+		if(s->closing){
+			qunlock(&srvstate.lk);
+			free(pbuf);
+			continue;
+		}
+		s->ref++;
+		s->generating = 1;
+		s->prefill = 1;
+		s->stop = 0;
+		s->session.abort = 0;
+		qunlock(&srvstate.lk);
+
+		if(!hadactive){
+			metricsresetprefill();
+			hadactive = 1;
+		}
+		if(turnbegin(&slots[*nactive], s, pbuf) == 0)
+			(*nactive)++;
+	}
+}
+
+static void
+scheddecodetick(ActiveTurn *slots, int *nactive)
+{
+	ActiveTurn *dec[MAXBATCH], *bat[MAXBATCH];
+	AISession *bsess[MAXBATCH];
+	vlong btoks[MAXBATCH];
+	int i, ndec = 0, nbat = 0, stopnow;
+
+	for(i = 0; i < *nactive; i++){
+		if(slots[i].s == nil || slots[i].inprefill)
+			continue;
+		qlock(&srvstate.lk);
+		stopnow = slots[i].s->stop || slots[i].s->closing;
+		qunlock(&srvstate.lk);
+		if(stopnow){
+			turnfinish(&slots[i]);
+			continue;
+		}
+		dec[ndec++] = &slots[i];
+	}
+	if(ndec == 0){
+		schedcompact(slots, nactive);
+		return;
+	}
+	if(ndec == 1){
+		vlong tok = aistep(&dec[0]->s->session);
+		if(turnemittok(dec[0], tok))
+			turnfinish(dec[0]);
+		schedcompact(slots, nactive);
+		return;
+	}
+
+	/* B >= 2: drain any queued speculative tokens first, then lockstep-batch
+	 * the remaining GPU sessions via aistepbatch(). */
+	for(i = 0; i < ndec; i++){
+		AISession *as = &dec[i]->s->session;
+		if(as->mtp_qhead < as->mtp_qtail){
+			vlong tok = aistep(as);
+			if(turnemittok(dec[i], tok))
+				turnfinish(dec[i]);
+			continue;
+		}
+		aisamplepending(as);
+		bat[nbat] = dec[i];
+		bsess[nbat] = as;
+		nbat++;
+	}
+
+	if(nbat == 1){
+		vlong tok = aistep(bsess[0]);
+		if(turnemittok(bat[0], tok))
+			turnfinish(bat[0]);
+	} else if(nbat >= 2){
+		if(aistepbatch(bsess, nbat, btoks) < 0){
+			for(i = 0; i < nbat; i++)
+				turnfinish(bat[i]);
+		} else {
+			for(i = 0; i < nbat; i++){
+				if(turnemittok(bat[i], btoks[i]))
+					turnfinish(bat[i]);
+			}
+		}
+	}
+	schedcompact(slots, nactive);
 }
 
 void
 threadmain(int argc, char **argv)
 {
 	vlong tstart, tload, tinit, tpool;
-	Session *s;
-	char *pbuf;
+	ActiveTurn slots[MAXBATCH];
+	int nactive = 0, maxslots, pfrr = 0;
 
 	tstart = nsec();
 	argparse(argc, argv);
@@ -1753,6 +1962,7 @@ threadmain(int argc, char **argv)
 	}
 
 	memset(&srvstate, 0, sizeof(srvstate));
+	memset(slots, 0, sizeof(slots));
 	srvstate.workrendez.l = &srvstate.lk;
 
 	poolinit(config.nthreads);
@@ -1779,9 +1989,7 @@ threadmain(int argc, char **argv)
 	if(aisnapinitmodel(&srvstate.model, &srvstate.scratch, &srvstate.snap) < 0)
 		sysfatal("failed to initialize session snapshot: %r");
 	prefixinit(srvstate.scratch.nfull, &srvstate.snap, config.model);
-	srvstate.gentokens = mallocz((vlong)srvstate.model.maxseq * sizeof(u32int), 0);
-	if(srvstate.gentokens == nil)
-		sysfatal("OOM allocating token buffer");
+	maxslots = (usegpu && gpuactive()) ? MAXBATCH : 1;
 
 	aisrv = aisrvtmpl;
 	aisrv.tree = alloctree(nil, nil, DMDIR|0555, destroyfile);
@@ -1805,36 +2013,47 @@ threadmain(int argc, char **argv)
 	}
 
 	for(;;){
-		qlock(&srvstate.lk);
-		while(srvstate.workhead == nil)
-			rsleep(&srvstate.workrendez);
-		s = srvstate.workhead;
-		srvstate.workhead = s->wnext;
-		if(srvstate.workhead == nil)
-			srvstate.worktail = nil;
-		s->wnext = nil;
+		int i, ndec = 0, npf = 0, pfidx = -1;
 
-		pbuf = s->promptbuf;
-		s->promptbuf = nil;
-		s->pending = 0;
-		if(s->closing){
+		if(nactive == 0){
+			poolsetgenerating(0);
+			qlock(&srvstate.lk);
+			while(srvstate.workhead == nil)
+				rsleep(&srvstate.workrendez);
 			qunlock(&srvstate.lk);
-			free(pbuf);
-			continue;
+			poolsetgenerating(1);
 		}
-		s->ref++;
-		s->generating = 1;
-		s->prefill = 1;
-		s->stop = 0;
-		s->session.abort = 0;
-		qunlock(&srvstate.lk);
+		schedadmit(slots, &nactive, maxslots);
+		if(nactive == 0)
+			continue;
 
-		runturn(s, pbuf);
-		free(pbuf);
-
-		qlock(&srvstate.lk);
-		decrefsess(s);
-		qunlock(&srvstate.lk);
+		for(i = 0; i < nactive; i++){
+			if(slots[i].inprefill)
+				npf++;
+			else
+				ndec++;
+		}
+		if(npf > 0){
+			/* Save any single decoder's pending token before prefill overwrites
+			 * the shared scratch.logits buffer. */
+			for(i = 0; i < nactive; i++){
+				if(!slots[i].inprefill)
+					aisamplepending(&slots[i].s->session);
+			}
+			for(i = 0; i < nactive; i++){
+				int k = (pfrr + i) % nactive;
+				if(slots[k].inprefill){
+					pfidx = k;
+					pfrr = (k + 1) % nactive;
+					break;
+				}
+			}
+			if(pfidx >= 0){
+				if(turnprefillstep(&slots[pfidx], ndec > 0) < 0)
+					schedcompact(slots, &nactive);
+			}
+		}
+		scheddecodetick(slots, &nactive);
 	}
 
 	threadexitsall(nil);
