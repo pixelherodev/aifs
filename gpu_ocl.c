@@ -21,6 +21,7 @@ enum {
 	MAXATTNSPLITS = 64,
 	ATTNFLASHSLICE = 48,
 	ATTNFLASHWORKCAP = 4194304,
+	MAXUSAGE = 75,
 };
 
 typedef struct GpuSession GpuSession;
@@ -228,6 +229,36 @@ gpufinish(const char *what)
 		gpuwarn(what, err);
 }
 
+static int gpuactivesid;
+static void evict_lru_locked(long long need, int exclude_sid);
+static void moecacheshrink(long long need);
+
+static cl_mem
+clbufalloc_retry(cl_mem_flags flags, size_t bytes, void *host, int exclude_sid, cl_int *errp)
+{
+	cl_int err = CL_SUCCESS;
+	cl_mem m;
+
+	m = clCreateBuffer(gpuctx, flags, bytes, host, &err);
+	if(err == CL_SUCCESS && m != NULL){
+		if(errp) *errp = CL_SUCCESS;
+		return m;
+	}
+	evict_lru_locked((long long)bytes, exclude_sid);
+	clFinish(gpuq);
+	m = clCreateBuffer(gpuctx, flags, bytes, host, &err);
+	if(err == CL_SUCCESS && m != NULL){
+		if(errp) *errp = CL_SUCCESS;
+		return m;
+	}
+	/* Last resort: reclaim all remaining MoE cache slabs before giving up. */
+	moecacheshrink(gpuvramtotal > 0 ? gpuvramtotal : (long long)bytes);
+	clFinish(gpuq);
+	m = clCreateBuffer(gpuctx, flags, bytes, host, &err);
+	if(errp) *errp = err;
+	return (err == CL_SUCCESS) ? m : NULL;
+}
+
 static cl_mem
 devbufensure(DevBuf *b, size_t need, cl_mem_flags flags)
 {
@@ -235,14 +266,19 @@ devbufensure(DevBuf *b, size_t need, cl_mem_flags flags)
 
 	if(b->mem != NULL && b->cap >= need)
 		return b->mem;
-	if(b->mem != NULL)
+	if(b->mem != NULL){
 		clReleaseMemObject(b->mem);
+		gpuvrambytes -= (long long)b->cap;
+		b->mem = NULL;
+		b->cap = 0;
+	}
 	if(need < 65536)
 		need = 65536;
-	b->mem = clCreateBuffer(gpuctx, flags, need, NULL, &err);
-	if(err != CL_SUCCESS)
+	b->mem = clbufalloc_retry(flags, need, NULL, gpuactivesid, &err);
+	if(b->mem == NULL)
 		cldie("clCreateBuffer scratch failed", err);
 	b->cap = need;
+	gpuvrambytes += (long long)need;
 	return b->mem;
 }
 
@@ -1240,16 +1276,29 @@ zero_dev_buf(cl_mem buf, size_t bytes)
 		cldie("zero_dev_buf clEnqueueFillBuffer", err);
 }
 
-static void
-allockvpair(GpuSession *gs, cl_mem *kc, cl_mem *vc, size_t ksz, size_t vsz, const char *wk, const char *wv)
+static int
+allockvpair(GpuSession *gs, int sid, cl_mem *kc, cl_mem *vc, size_t ksz, size_t vsz, const char *wk, const char *wv)
 {
-	*kc = clbufnew(CL_MEM_READ_WRITE, ksz, NULL, wk);
-	*vc = clbufnew(CL_MEM_READ_WRITE, vsz, NULL, wv);
+	cl_int err;
+
+	*kc = clbufalloc_retry(CL_MEM_READ_WRITE, ksz, NULL, sid, &err);
+	if(*kc == NULL){
+		gpuwarn(wk, err);
+		return -1;
+	}
+	*vc = clbufalloc_retry(CL_MEM_READ_WRITE, vsz, NULL, sid, &err);
+	if(*vc == NULL){
+		gpuwarn(wv, err);
+		clReleaseMemObject(*kc);
+		*kc = NULL;
+		return -1;
+	}
 	gs->vrambytes += (long long)(ksz + vsz);
 	gpuvrambytes += (long long)(ksz + vsz);
+	return 0;
 }
 
-static void evict_lru_locked(long long need, int exclude_sid);
+static void sessbufs(GpuSession *gs, cl_mem **devp);
 
 int
 gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconvsz, int kvprec)
@@ -1331,76 +1380,79 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 	}
 
 	{
-		if(nfull > 0)
-			allockvpair(gs, &gs->kcache, &gs->vcache,
+		if(nfull > 0 && allockvpair(gs, sid, &gs->kcache, &gs->vcache,
 				(size_t)nfull * (size_t)m->nkvheads * (size_t)gs->capseq * gs->krowb,
 				(size_t)nfull * (size_t)m->nkvheads * (size_t)gs->capseq * gs->vrowb,
-				"gpusessioninit kcache", "gpusessioninit vcache");
-		if(m->mtpnlayers > 0)
-			allockvpair(gs, &gs->mtp_kcache, &gs->mtp_vcache,
+				"gpusessioninit kcache", "gpusessioninit vcache") < 0)
+			goto initfail;
+		if(m->mtpnlayers > 0 && allockvpair(gs, sid, &gs->mtp_kcache, &gs->mtp_vcache,
 				(size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)gs->capseq * gs->krowb,
 				(size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)gs->capseq * gs->vrowb,
-				"gpusessioninit mtp_kcache", "gpusessioninit mtp_vcache");
+				"gpusessioninit mtp_kcache", "gpusessioninit mtp_vcache") < 0)
+			goto initfail;
 	}
 	if(nlinear > 0){
+		cl_int err;
 		gs->statesz = (size_t)nlinear * (size_t)m->nvheads * (size_t)m->dk * (size_t)m->dv * sizeof(float);
 		gs->convsz = (size_t)nlinear * (size_t)m->convdim * (size_t)(m->K - 1) * sizeof(float);
-		gs->gdn_state = clbufnew(CL_MEM_READ_WRITE, gs->statesz, NULL, "gpusessioninit gdn_state");
-		gs->gdn_conv = clbufnew(CL_MEM_READ_WRITE, gs->convsz, NULL, "gpusessioninit gdn_conv");
+		gs->gdn_state = clbufalloc_retry(CL_MEM_READ_WRITE, gs->statesz, NULL, sid, &err);
+		if(gs->gdn_state == NULL){ gpuwarn("gpusessioninit gdn_state", err); goto initfail; }
+		gs->gdn_conv = clbufalloc_retry(CL_MEM_READ_WRITE, gs->convsz, NULL, sid, &err);
+		if(gs->gdn_conv == NULL){ gpuwarn("gpusessioninit gdn_conv", err); goto initfail; }
 		zero_dev_buf(gs->gdn_state, gs->statesz);
 		zero_dev_buf(gs->gdn_conv, gs->convsz);
 		gs->vrambytes += (long long)(gs->statesz + gs->convsz);
 		gpuvrambytes += (long long)(gs->statesz + gs->convsz);
 		if(hasbak){
-			size_t oldcap = gdnstatebak.cap + gdnconvbak.cap;
 			devbufensure(&gdnstatebak, (size_t)MTP_MAX_DRAFT_GPU * gs->statesz, CL_MEM_READ_WRITE);
 			devbufensure(&gdnconvbak, (size_t)MTP_MAX_DRAFT_GPU * gs->convsz, CL_MEM_READ_WRITE);
-			gpuvrambytes += (long long)((gdnstatebak.cap + gdnconvbak.cap) - oldcap);
 		}
 	}
 	if(pleconvsz > 0){
+		cl_int err;
 		gs->pleconvsz = (size_t)pleconvsz;
-		gs->pleconv = clbufnew(CL_MEM_READ_WRITE, gs->pleconvsz, NULL, "gpusessioninit pleconv");
+		gs->pleconv = clbufalloc_retry(CL_MEM_READ_WRITE, gs->pleconvsz, NULL, sid, &err);
+		if(gs->pleconv == NULL){ gpuwarn("gpusessioninit pleconv", err); goto initfail; }
 		zero_dev_buf(gs->pleconv, gs->pleconvsz);
 		gs->vrambytes += (long long)gs->pleconvsz;
 		gpuvrambytes += (long long)gs->pleconvsz;
-		if(hasbak){
-			size_t oldcap = pleconvbak.cap;
+		if(hasbak)
 			devbufensure(&pleconvbak, (size_t)MTP_MAX_DRAFT_GPU * gs->pleconvsz, CL_MEM_READ_WRITE);
-			gpuvrambytes += (long long)(pleconvbak.cap - oldcap);
-		}
 	}
 	if(m->idxnheads > 0 && m->idxcompress > 0 && m->idxheaddim > 0){
 		size_t maxblks = (size_t)(gs->capseq / m->idxcompress);
+		cl_int err;
 		if(nfull > 0){
 			size_t bsz = (size_t)nfull * maxblks * (size_t)m->idxheaddim * sizeof(unsigned short);
 			size_t rsz = (size_t)nfull * (size_t)m->idxcompress * (size_t)m->idxheaddim * sizeof(float);
 			gs->idxkrawsz = rsz;
-			gs->idxkblk = clbufnew(CL_MEM_READ_WRITE, bsz, NULL, "gpusessioninit idxkblk");
-			gs->idxkraw = clbufnew(CL_MEM_READ_WRITE, rsz, NULL, "gpusessioninit idxkraw");
+			gs->idxkblk = clbufalloc_retry(CL_MEM_READ_WRITE, bsz, NULL, sid, &err);
+			if(gs->idxkblk == NULL){ gpuwarn("gpusessioninit idxkblk", err); goto initfail; }
+			gs->idxkraw = clbufalloc_retry(CL_MEM_READ_WRITE, rsz, NULL, sid, &err);
+			if(gs->idxkraw == NULL){ gpuwarn("gpusessioninit idxkraw", err); goto initfail; }
 			zero_dev_buf(gs->idxkraw, rsz);
 			gs->vrambytes += (long long)(bsz + rsz);
 			gpuvrambytes += (long long)(bsz + rsz);
-			if(hasbak){
-				size_t oldcap = idxkrawbak.cap;
+			if(hasbak)
 				devbufensure(&idxkrawbak, (size_t)MTP_MAX_DRAFT_GPU * rsz, CL_MEM_READ_WRITE);
-				gpuvrambytes += (long long)(idxkrawbak.cap - oldcap);
-			}
 		}
 		if(m->mtpnlayers > 0){
 			size_t mbsz = (size_t)m->mtpnlayers * maxblks * (size_t)m->idxheaddim * sizeof(unsigned short);
 			size_t mrsz = (size_t)m->mtpnlayers * (size_t)m->idxcompress * (size_t)m->idxheaddim * sizeof(float);
 			gs->mtpidxkrawsz = mrsz;
-			gs->mtpidxkblk = clbufnew(CL_MEM_READ_WRITE, mbsz, NULL, "gpusessioninit mtpidxkblk");
-			gs->mtpidxkraw = clbufnew(CL_MEM_READ_WRITE, mrsz, NULL, "gpusessioninit mtpidxkraw");
-			gs->mtpidxkrawbak = clbufnew(CL_MEM_READ_WRITE, mrsz, NULL, "gpusessioninit mtpidxkrawbak");
+			gs->mtpidxkblk = clbufalloc_retry(CL_MEM_READ_WRITE, mbsz, NULL, sid, &err);
+			if(gs->mtpidxkblk == NULL){ gpuwarn("gpusessioninit mtpidxkblk", err); goto initfail; }
+			gs->mtpidxkraw = clbufalloc_retry(CL_MEM_READ_WRITE, mrsz, NULL, sid, &err);
+			if(gs->mtpidxkraw == NULL){ gpuwarn("gpusessioninit mtpidxkraw", err); goto initfail; }
+			gs->mtpidxkrawbak = clbufalloc_retry(CL_MEM_READ_WRITE, mrsz, NULL, sid, &err);
+			if(gs->mtpidxkrawbak == NULL){ gpuwarn("gpusessioninit mtpidxkrawbak", err); goto initfail; }
 			zero_dev_buf(gs->mtpidxkraw, mrsz);
 			zero_dev_buf(gs->mtpidxkrawbak, mrsz);
 			gs->vrambytes += (long long)(mbsz + 2 * mrsz);
 			gpuvrambytes += (long long)(mbsz + 2 * mrsz);
 		}
 	}
-	if(gpuvramtotal > 0 && gpuvrambytes > (gpuvramtotal * 85) / 100)
+	if(gpuvramtotal > 0 && gpuvrambytes > (gpuvramtotal * (MAXUSAGE-5)) / 100)
 		fprintf(stderr, "gpu_ocl: warning: %.2f / %.2f GiB VRAM allocated across %d session(s); eviction may cause GPU timeouts\n",
 			(double)gpuvrambytes / (1024.0 * 1024.0 * 1024.0),
 			(double)gpuvramtotal / (1024.0 * 1024.0 * 1024.0), nused + 1);
@@ -1408,6 +1460,20 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 	gpuflush("gpusessioninit clFlush");
 	pthread_mutex_unlock(&gpulock);
 	return sid;
+
+initfail:
+	{
+		cl_mem *devp[12];
+		sessbufs(gs, devp);
+		for(i = 0; i < 12; i++){
+			if(*devp[i] != NULL)
+				clReleaseMemObject(*devp[i]);
+		}
+		gpuvrambytes -= gs->vrambytes;
+		memset(gs, 0, sizeof(*gs));
+		pthread_mutex_unlock(&gpulock);
+		return 0;
+	}
 }
 
 static unsigned long long gpuseq;
@@ -1434,11 +1500,17 @@ sess_evict_locked(int sid)
 {
 	GpuSession *gs = &gpusessions[sid - 1];
 	cl_mem *devp[12];
+	void *tmpbuf[12];
+	size_t tmpsz[12];
 	int i;
 
 	if(!gs->used || gs->evicted)
 		return 0;
+	memset(tmpbuf, 0, sizeof(tmpbuf));
+	memset(tmpsz, 0, sizeof(tmpsz));
 	sessbufs(gs, devp);
+	/* Stage all reads into host RAM before releasing any device buffer so a
+	 * mid-eviction read/malloc failure leaves the session intact on GPU. */
 	for(i = 0; i < 12; i++){
 		size_t sz = 0;
 		cl_int err;
@@ -1447,38 +1519,44 @@ sess_evict_locked(int sid)
 		err = clGetMemObjectInfo(*devp[i], CL_MEM_SIZE, sizeof(size_t), &sz, NULL);
 		if(err != CL_SUCCESS || sz == 0){
 			gpuwarn("sess_evict clGetMemObjectInfo", err);
-			return -1;
+			goto evictfail;
 		}
-		gs->bufsz[i] = sz;
-		gs->hostbuf[i] = malloc(sz);
-		if(gs->hostbuf[i] == NULL){
+		tmpbuf[i] = malloc(sz);
+		if(tmpbuf[i] == NULL){
 			gpuwarn("sess_evict oom", -1);
-			return -1;
+			goto evictfail;
 		}
-		err = clEnqueueReadBuffer(gpuq, *devp[i], CL_TRUE, 0, sz, gs->hostbuf[i], 0, NULL, NULL);
+		err = clEnqueueReadBuffer(gpuq, *devp[i], CL_TRUE, 0, sz, tmpbuf[i], 0, NULL, NULL);
 		if(err != CL_SUCCESS){
 			gpuwarn("sess_evict clEnqueueReadBuffer", err);
-			free(gs->hostbuf[i]);
-			gs->hostbuf[i] = NULL;
-			return -1;
+			goto evictfail;
 		}
-		clReleaseMemObject(*devp[i]);
-		*devp[i] = NULL;
+		tmpsz[i] = sz;
+	}
+	for(i = 0; i < 12; i++){
+		if(*devp[i] != NULL){
+			clReleaseMemObject(*devp[i]);
+			*devp[i] = NULL;
+		}
+		gs->hostbuf[i] = tmpbuf[i];
+		gs->bufsz[i] = tmpsz[i];
 	}
 	gs->evicted = 1;
 	gpuvrambytes -= gs->vrambytes;
 	fprintf(stderr, "gpu_ocl: evicted session %d (%.2f GiB) to host RAM\n",
 		sid, (double)gs->vrambytes / (1024.0 * 1024.0 * 1024.0));
 	return 0;
+
+evictfail:
+	for(i = 0; i < 12; i++)
+		free(tmpbuf[i]);
+	return -1;
 }
 
-static void moecacheshrink(long long need);
-
 static void
-evict_lru_locked(long long need, int exclude_sid)
+evict_idle_sessions_locked(long long need, int exclude_sid)
 {
-	moecacheshrink(need);
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 85) / 100){
+	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100){
 		int best = -1;
 		unsigned long long bestuse = ~0ULL;
 		int i;
@@ -1498,11 +1576,23 @@ evict_lru_locked(long long need, int exclude_sid)
 	}
 }
 
+static void
+evict_lru_locked(long long need, int exclude_sid)
+{
+	/* Prefer evicting idle KV caches to host RAM over dropping hot MoE expert
+	 * slabs: streaming ~2 GiB of KV back takes <1s, whereas cold MoE cache
+	 * costs multiple seconds per prompt. Shrink MoE slabs only if no idle
+	 * sessions remain and VRAM is still over MAXUSAGE. */
+	evict_idle_sessions_locked(need, exclude_sid);
+	moecacheshrink(need);
+}
+
 int
 gpusessionrestore(int sessid)
 {
 	GpuSession *gs;
 	cl_mem *devp[12];
+	cl_mem tmpdev[12];
 	int i;
 
 	if(!gpuenabled || sessid <= 0)
@@ -1516,27 +1606,40 @@ gpusessionrestore(int sessid)
 	}
 	if(!gs->evicted){
 		gs->lastuse = ++gpuseq;
+		gpuactivesid = sessid;
 		pthread_mutex_unlock(&gpulock);
 		return 0;
 	}
 	evict_lru_locked(gs->vrambytes, sessid);
+	memset(tmpdev, 0, sizeof(tmpdev));
 	sessbufs(gs, devp);
+	/* Allocate all device buffers before freeing hostbuf so a partial OOM
+	 * leaves the evicted session intact in host RAM with zero leaked VRAM. */
 	for(i = 0; i < 12; i++){
 		cl_int err;
 		if(gs->hostbuf[i] == NULL || gs->bufsz[i] == 0)
 			continue;
-		*devp[i] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, gs->bufsz[i], gs->hostbuf[i], &err);
-		if(err != CL_SUCCESS){
+		tmpdev[i] = clbufalloc_retry(CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, gs->bufsz[i], gs->hostbuf[i], sessid, &err);
+		if(tmpdev[i] == NULL){
 			gpuwarn("gpusessionrestore clCreateBuffer", err);
+			for(i = 0; i < 12; i++)
+				if(tmpdev[i] != NULL)
+					clReleaseMemObject(tmpdev[i]);
 			pthread_mutex_unlock(&gpulock);
 			return -1;
 		}
-		free(gs->hostbuf[i]);
-		gs->hostbuf[i] = NULL;
+	}
+	for(i = 0; i < 12; i++){
+		if(tmpdev[i] != NULL){
+			*devp[i] = tmpdev[i];
+			free(gs->hostbuf[i]);
+			gs->hostbuf[i] = NULL;
+		}
 	}
 	gs->evicted = 0;
 	gpuvrambytes += gs->vrambytes;
 	gs->lastuse = ++gpuseq;
+	gpuactivesid = sessid;
 	fprintf(stderr, "gpu_ocl: restored session %d (%.2f GiB) from host RAM\n",
 		sessid, (double)gs->vrambytes / (1024.0 * 1024.0 * 1024.0));
 	pthread_mutex_unlock(&gpulock);
@@ -1609,6 +1712,8 @@ gpusessionfree(int sessid)
 	 * and make future allocations overcommit. */
 	if(!gs->evicted)
 		gpuvrambytes -= gs->vrambytes;
+	if(gpuactivesid == sessid)
+		gpuactivesid = 0;
 	memset(gs, 0, sizeof(*gs));
 	pthread_mutex_unlock(&gpulock);
 }
@@ -1779,7 +1884,7 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 	} items[6];
 	cl_mem nb[6];
 	int nitems = 0, i;
-	long long delta = 0;
+	long long delta = 0, peakneed = 0;
 
 	if(needpos <= oldcap)
 		return 0;
@@ -1822,10 +1927,14 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 				items[nitems++] = (typeof(items[0])){ &gs->mtpidxkblk, (size_t)m->mtpnlayers, oldblks * blkrow, newblks * blkrow };
 		}
 	}
-	for(i = 0; i < nitems; i++)
+	for(i = 0; i < nitems; i++){
 		delta += (long long)(items[i].nslice * (items[i].newstride - items[i].oldstride));
-	if(delta > 0)
-		evict_lru_locked(delta, sessid);
+		peakneed += (long long)(items[i].nslice * items[i].newstride);
+	}
+	/* All new buffers are allocated before any old buffer is released so the
+	 * swap stays atomic; evict for peakneed (full new size), not delta. */
+	if(peakneed > 0)
+		evict_lru_locked(peakneed, sessid);
 
 	memset(nb, 0, sizeof(nb));
 	for(i = 0; i < nitems; i++){
@@ -1833,8 +1942,8 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		size_t org[3] = { 0, 0, 0 };
 		size_t reg[3] = { items[i].oldstride, items[i].nslice, 1 };
 		size_t newsz = items[i].nslice * items[i].newstride;
-		nb[i] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, newsz, NULL, &err);
-		if(err != CL_SUCCESS){
+		nb[i] = clbufalloc_retry(CL_MEM_READ_WRITE, newsz, NULL, sessid, &err);
+		if(nb[i] == NULL){
 			gpuwarn("gpusessionensurecap clCreateBuffer", err);
 			goto fail;
 		}
@@ -3277,7 +3386,11 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 			cl_mem m;
 			size_t slabsz = MOESLABSZ;
 			if(gpuvramtotal > 0){
-				long long cap = (gpuvramtotal * 85) / 100 - gpuvrambytes - MOEKVHEADROOM;
+				long long cap = (gpuvramtotal * MAXUSAGE) / 100 - gpuvrambytes - MOEKVHEADROOM;
+				if(cap < (long long)slabsz && gpuactivesid > 0){
+					evict_idle_sessions_locked((long long)slabsz + MOEKVHEADROOM, gpuactivesid);
+					cap = (gpuvramtotal * MAXUSAGE) / 100 - gpuvrambytes - MOEKVHEADROOM;
+				}
 				if(cap < (long long)aligned || cap < 64LL * 1024 * 1024)
 					return -1;
 				if((size_t)cap < slabsz)
@@ -3308,7 +3421,7 @@ moecacheshrink(long long need)
 
 	if(!moecache.enabled || moecache.nslots <= 0)
 		return;
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * 85) / 100){
+	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100){
 		int dropk = -1, busy = 0, i;
 		cl_mem mem;
 
