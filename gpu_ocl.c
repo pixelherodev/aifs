@@ -46,7 +46,6 @@ struct GpuTensor {
 	int cols;
 	int gsize;
 	int ngroups;
-	long long blkbytes;
 	long long doff;
 	cl_mem buf;
 };
@@ -64,16 +63,10 @@ static cl_program gpuprog128;
 
 static cl_kernel k_q8_t1;
 static cl_kernel k_q8_t1_nosk;
-static cl_kernel k_q8_tn;
-static cl_kernel k_q8_tn_nosk;
-static cl_kernel k_q8_t8;
-static cl_kernel k_q8_t8_nosk;
 static cl_kernel k_q8_t8_xmx;
 static cl_kernel k_q8_t8_nosk_xmx;
 static cl_kernel k_q8_t32_xmx;
 static cl_kernel k_q8_qkv_t1;
-static cl_kernel k_q8_qkv_tn;
-static cl_kernel k_q8_qkv_t8;
 static cl_kernel k_q8_qkv_t8_xmx;
 static cl_kernel k_q8_qkv_t32_xmx;
 static cl_kernel k_q4_t1;
@@ -105,7 +98,6 @@ static cl_kernel kscatteraddcommit;
 static cl_kernel khcscatteraddcommit;
 static cl_kernel krepackz7inplace;
 static cl_kernel krepackd25hinplace;
-static cl_kernel k_vec_add_scaled;
 static cl_kernel kgrz7ew13, kgrz7ew13sw, kgrz7ew2, kgrd25hew13, kgrd25hew13sw, kgrd25hew2;
 static cl_kernel kgrq4ew13, kgrq4ew13sw, kgrq4ew2, kgrq8ew13, kgrq8ew13sw, kgrq8ew2;
 static cl_kernel k_vec_add_moe_shared;
@@ -502,16 +494,10 @@ initkernels(void)
 	} ktab[] = {
 		{ &k_q8_t1,                "gemv_q8_k64_t1", 0 },
 		{ &k_q8_t1_nosk,           "gemv_q8_k64_t1_nosk", 0 },
-		{ &k_q8_tn,                "gemm_q8_k64_tn", 0 },
-		{ &k_q8_tn_nosk,           "gemm_q8_k64_tn_nosk", 0 },
-		{ &k_q8_t8,                "gemm_q8_k64_t8", 0 },
-		{ &k_q8_t8_nosk,           "gemm_q8_k64_t8_nosk", 0 },
 		{ &k_q8_t8_xmx,            "gemm_q8_k64_t8_xmx", 0 },
 		{ &k_q8_t8_nosk_xmx,       "gemm_q8_k64_t8_nosk_xmx", 0 },
 		{ &k_q8_t32_xmx,           "gemm_q8_k64_t32_xmx", 0 },
 		{ &k_q8_qkv_t1,            "gemv_q8_k64_qkv_t1", 0 },
-		{ &k_q8_qkv_tn,            "gemm_q8_k64_qkv_tn", 0 },
-		{ &k_q8_qkv_t8,            "gemm_q8_k64_qkv_t8", 0 },
 		{ &k_q8_qkv_t8_xmx,        "gemm_q8_k64_qkv_t8_xmx", 0 },
 		{ &k_q8_qkv_t32_xmx,       "gemm_q8_k64_qkv_t32_xmx", 0 },
 		{ &k_q4_t1,                "gemv_q4_k128_t1", 0 },
@@ -550,7 +536,6 @@ initkernels(void)
 		{ &khcscatteraddcommit,    "hcscatteraddcommit", 0 },
 		{ &krepackz7inplace,       "repackz7inplace", 0 },
 		{ &krepackd25hinplace,     "repackd25hinplace", 0 },
-		{ &k_vec_add_scaled,       "vec_add_scaled", 0 },
 		{ &kgrz7ew13,              "groupedz7ew13", 1 },
 		{ &kgrz7ew13sw,            "groupedz7ew13sw", 1 },
 		{ &kgrz7ew2,               "groupedz7ew2", 1 },
@@ -769,7 +754,6 @@ gputensoradd(int kind, int rows, int cols, int gsize, int ngroups, long long blk
 	gt->cols = cols;
 	gt->gsize = gsize;
 	gt->ngroups = ngroups;
-	gt->blkbytes = blkbytes;
 	gt->doff = (blkbytes + 63) & ~63LL;
 	gt->buf = buf;
 	gpuvrambytes += totbytes;
@@ -873,14 +857,13 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
 			cllaunch(k_q8_t32_xmx, "q8_t32_xmx", 3, gsz, lsz, a, 10, NULL);
 		} else {
-			int t8 = (ntok >= 2);
-			size_t gsz[3] = { gx, 4, (size_t)(t8 ? ((ntok + 7) / 8) : ((ntok + 3) / 4)) };
+			size_t gsz[3] = { gx, 4, (size_t)((ntok + 7) / 8) };
 			if(nosk){
 				ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
-				cllaunch(t8 ? k_q8_t8_nosk_xmx : k_q8_tn_nosk, t8 ? "q8_t8_nosk_xmx" : "q8_tn_nosk", 3, gsz, lsz, a, 10, NULL);
+				cllaunch(k_q8_t8_nosk_xmx, "q8_t8_nosk_xmx", 3, gsz, lsz, a, 10, NULL);
 			} else {
 				ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(ntok), AINT(add_res) };
-				cllaunch(t8 ? k_q8_t8_xmx : k_q8_tn, t8 ? "q8_t8_xmx" : "q8_tn", 3, gsz, lsz, a, 9, NULL);
+				cllaunch(k_q8_t8_xmx, "q8_t8_xmx", 3, gsz, lsz, a, 9, NULL);
 			}
 		}
 	} else if(gt->kind == GPU_Q4_K128){
@@ -994,15 +977,14 @@ enqueuegemm_qkv(cl_mem o1, int s1, GpuTensor *g1, cl_mem o2, int s2, GpuTensor *
 		};
 		cllaunch(k_q8_qkv_t32_xmx, "q8_qkv_t32_xmx", 3, gsz, lsz, a, 16, NULL);
 	} else {
-		int t8 = (ntok >= 2);
-		size_t gsz[3] = { (size_t)((ntot + 3) / 4) * 16, 4, (size_t)(t8 ? ((ntok + 7) / 8) : ((ntok + 3) / 4)) };
+		size_t gsz[3] = { (size_t)((ntot + 3) / 4) * 16, 4, (size_t)((ntok + 7) / 8) };
 		ClArg a[] = {
 			AMEM(o1), AINT(s1), AMEM(g1->buf), AINT(nrg1),
 			AMEM(out2), AINT(s2), AMEM(b2), AINT(nrg2),
 			AMEM(out3), AINT(s3), AMEM(b3), AINT(nrg3),
 			AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(ntok),
 		};
-		cllaunch(t8 ? k_q8_qkv_t8_xmx : k_q8_qkv_tn, t8 ? "q8_qkv_t8_xmx" : "q8_qkv_tn", 3, gsz, lsz, a, 16, NULL);
+		cllaunch(k_q8_qkv_t8_xmx, "q8_qkv_t8_xmx", 3, gsz, lsz, a, 16, NULL);
 	}
 }
 
@@ -2995,7 +2977,6 @@ enum {
 	MOEMAXHOT = 256,
 	MOEMAXTOKS = 8192,
 	MOEMAXJOBS = 1024,
-	MOEPROMBATCH = 128,
 	MOEPROFCAP = 128,
 	MOEMAXSLABS = 8,
 	MOEKVHEADROOM = 256LL * 1024 * 1024,
@@ -3006,15 +2987,14 @@ enum {
 typedef struct MoeExpSrc MoeExpSrc;
 struct MoeExpSrc {
 	int supported;
-	int okind1, okind3, okind2;
 	int kind1, rows1, cols1, g1, ng1;
-	long long obb1, bb1, tb1;
+	long long bb1, tb1;
 	void *d1;
 	int kind3, rows3, cols3, g3, ng3;
-	long long obb3, bb3, tb3;
+	long long bb3, tb3;
 	void *d3;
 	int kind2, rows2, cols2, g2, ng2;
-	long long obb2, bb2, tb2;
+	long long bb2, tb2;
 	void *d2;
 	size_t off1, off3, off2, totbytes;
 };
@@ -3034,11 +3014,9 @@ struct MoeCacheSlot {
 
 typedef struct MoeHotJob MoeHotJob;
 struct MoeHotJob {
-	int slot;
 	int slab;
 	int nitems;
 	int tokoff;
-	float weight;
 	size_t slaboff;
 	size_t off1, off3, off2;
 	GpuTensor ew1, ew3, ew2;
@@ -3070,12 +3048,12 @@ static size_t moeslabcap[MOEMAXSLABS];
 
 static struct {
 	int enabled, nlayers, nexperts, dmodel, moedff;
-	int nsupported, nslots, bulkfill, statreg, vramfull;
+	int nsupported, nslots, statreg, vramfull;
 	unsigned int tokcount;
 	unsigned long long stathits, statmisses, statpromotes, statshrinks, statpromns;
 	unsigned long long turnhits, turnmisses, turnpromotes, turnpromns;
 	unsigned long long statsubspf, statsubsdec, turnsubs;
-	int nhot, tottoks, maxitems;
+	int tottoks;
 	MoeHotJob hot[MOEMAXHOT];
 	int hottoks[MOEMAXTOKS];
 	float hotwts[MOEMAXTOKS];
@@ -3276,7 +3254,6 @@ moetensorfill(GpuTensor *gt, int kind, int rows, int cols, int gsize, int ngroup
 	gt->cols = cols;
 	gt->gsize = gsize;
 	gt->ngroups = ngroups;
-	gt->blkbytes = blkbytes;
 	gt->doff = (blkbytes + 63) & ~63LL;
 }
 
@@ -4066,9 +4043,8 @@ gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, 
 int
 gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int *ucnt, unsigned char *uslot, unsigned short *utok, float *w, int *nuio)
 {
-	int nu = *nuio, nhot = 0, ncold = 0, tottoks = 0, maxitems = 0, u, j;
+	int nu = *nuio, nhot = 0, ncold = 0, tottoks = 0, u, j;
 
-	moecache.nhot = 0;
 	if(!gpumoecacheactive() || ntok <= 0 || nu <= 0 || layer < 0 || layer >= moecache.nlayers)
 		return 0;
 
@@ -4082,7 +4058,6 @@ gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int 
 			MoeCacheSlot *sl = &moecache.slots[si];
 			MoeExpSrc *src = &moecache.srcs[idx];
 			sl->score = moecache.hits[idx];
-			moecache.hot[nhot].slot = si;
 			moecache.hot[nhot].slab = sl->slab;
 			moecache.hot[nhot].nitems = cnt;
 			moecache.hot[nhot].tokoff = tottoks;
@@ -4091,9 +4066,8 @@ gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int 
 			moecache.hot[nhot].off3 = src->off3;
 			moecache.hot[nhot].off2 = src->off2;
 			if(ntok == 1){
-				moecache.hot[nhot].weight = w[uslot[u * chunkstride]];
 				moecache.hottoks[tottoks] = 0;
-				moecache.hotwts[tottoks] = moecache.hot[nhot].weight;
+				moecache.hotwts[tottoks] = w[uslot[u * chunkstride]];
 				tottoks += 1;
 			} else {
 				for(j = 0; j < cnt; j++){
@@ -4104,8 +4078,6 @@ gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int 
 					tottoks++;
 				}
 			}
-			if(cnt > maxitems)
-				maxitems = cnt;
 			moecache.hot[nhot].ew1 = sl->ew1;
 			moecache.hot[nhot].ew3 = sl->ew3;
 			moecache.hot[nhot].ew2 = sl->ew2;
@@ -4127,9 +4099,7 @@ gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int 
 		}
 	}
 	*nuio = ncold;
-	moecache.nhot = nhot;
 	moecache.tottoks = tottoks;
-	moecache.maxitems = maxitems;
 	pthread_mutex_unlock(&moecache.lock);
 	return nhot;
 }
