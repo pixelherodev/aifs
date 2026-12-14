@@ -79,6 +79,7 @@ static cl_kernel k_q8_qkv_t32_xmx;
 static cl_kernel k_q4_t1;
 static cl_kernel k_q4_t1_nosk;
 static cl_kernel k_q4_tn;
+static cl_kernel k_q4_t8_xmx;
 static cl_kernel kq4t4nosk;
 static cl_kernel k_q4_t8_nosk;
 static cl_kernel k_q4_qkv_t8_xmx;
@@ -182,7 +183,7 @@ static DevBuf devx, devxb, devmoe, devmoetmp, devhotmoe, devhotxq8, devtokidx, d
 static DevBuf devattnml, devattnacc;
 static DevBuf devidxqk, devqsascores, devqsatopblk, devqsaublk, devqsaumask, devqsaucnt;
 static DevBuf devgdnw, devgdnu, devgdnqdec, devgdnkdec, devgdnqk, devgdnglast;
-static DevBuf devhcnorm, devhcq8, devhcmid, devhcgate, devhcinj;
+static DevBuf devhcnorm, devhcq8, devhcmid, devhcgate, devhcinj, devhcinjpart;
 enum { MAXSPECBATCH = 4 };
 static DevBuf gdnstatebak[MAXSPECBATCH], gdnkbak[MAXSPECBATCH], gdndeltabak[MAXSPECBATCH], gdndecaybak[MAXSPECBATCH], gdnconvbak[MAXSPECBATCH], pleconvbak[MAXSPECBATCH], idxkrawbak[MAXSPECBATCH];
 static GpuDFlashCfg gpudflash;
@@ -567,6 +568,7 @@ initkernels(void)
 		{ &k_q4_t1,                "gemv_q4_k128_t1", 0 },
 		{ &k_q4_t1_nosk,           "gemv_q4_k128_t1_nosk", 0 },
 		{ &k_q4_tn,                "gemm_q4_k128_tn", 0 },
+		{ &k_q4_t8_xmx,            "gemm_q4_k128_t8_xmx", 0 },
 		{ &kq4t4nosk,              "gemmq4k128t4nosk", 0 },
 		{ &k_q4_t8_nosk,           "gemm_q4_k128_t8_nosk", 0 },
 		{ &k_q4_qkv_t8_xmx,        "gemm_q4_k128_qkv_t8_xmx", 0 },
@@ -958,9 +960,9 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_q4pair), AMEM(buf_log5e8), AINT(n128g), AINT(gt->ngroups), AINT(rg0), AINT(nrg), AINT(ntok) };
 			cllaunch(t8 ? k_q4_t8_nosk : kq4t4nosk, t8 ? "q4_t8_nosk" : "q4t4nosk", 3, gsz, lsz, a, 12, NULL);
 		} else {
-			size_t gsz[3] = { gx, 4, (size_t)((ntok + 3) / 4) };
-			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_q4lut), AMEM(buf_log5e8), AINT(n128g), AINT(gt->ngroups), AINT(rg0), AINT(ntok) };
-			cllaunch(k_q4_tn, "q4_tn", 3, gsz, lsz, a, 11, NULL);
+			size_t gsz[3] = { gx, 4, (size_t)((ntok + 7) / 8) };
+			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AU64(doff), AMEM(xbuf), AMEM(buf_q4pair), AMEM(buf_log5e8), AINT(n128g), AINT(gt->ngroups), AINT(rg0), AINT(ntok) };
+			cllaunch(k_q4_t8_xmx, "q4_t8_xmx", 3, gsz, lsz, a, 11, NULL);
 		}
 	} else if(gt->kind == GPU_Z7_K128){
 		int n128g = gt->gsize >> 7;
@@ -2193,17 +2195,24 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 	devbufensure(&devhcq8, (size_t)ntok * (size_t)nsbhc * V3XACTSZ, CL_MEM_READ_WRITE);
 	devbufensure(&devhcmid, (size_t)ksplit * (size_t)ntok * (size_t)m->hclowrank * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devhcgate, (size_t)ntok * (size_t)hcdim * sizeof(float), CL_MEM_READ_WRITE);
-	if(idinj > 0)
+	if(idinj > 0){
 		devbufensure(&devhcinj, (size_t)ntok * (size_t)hcc * sizeof(float), CL_MEM_READ_WRITE);
+		if(hcc <= 4)
+			devbufensure(&devhcinjpart, (size_t)ntok * (size_t)hcc * (size_t)hcc * sizeof(float), CL_MEM_READ_WRITE);
+	}
 
 	{
 		int prevb = gpuprof.bucket;
+		int fuseinj = (idinj > 0 && hcc <= 4) ? 1 : 0;
+		cl_mem winj = (idinj > 0) ? gpubuf(idinj) : buf_dummy;
+		cl_mem ipart = fuseinj ? devhcinjpart.mem : buf_dummy;
+		cl_mem iout = fuseinj ? devhcinj.mem : buf_dummy;
 		gpuprof.bucket = GPROFHCAUX;
 		{
 			size_t gsz[2] = { 256, (size_t)ntok * (size_t)hcc };
 			size_t lsz[2] = { 256, 1 };
-			ClArg a[] = { AMEM(devhcnorm.mem), AMEM(devhcq8.mem), AMEM(inbuf), AMEM(wnorm), AINT(m->dmodel), AINT(hcc), AFLT(m->eps) };
-			cllaunch(k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 2, gsz, lsz, a, 7, NULL);
+			ClArg a[] = { AMEM(devhcnorm.mem), AMEM(devhcq8.mem), AMEM(inbuf), AMEM(wnorm), AMEM(ipart), AMEM(winj), AINT(m->dmodel), AINT(hcc), AFLT(m->eps), AINT(fuseinj) };
+			cllaunch(k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 2, gsz, lsz, a, 10, NULL);
 		}
 		gpuprof.bucket = GPROFHCGEMM;
 		if(ksplit > 1){
@@ -2224,8 +2233,7 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 			enqueuegemm(devhcmid.mem, m->hclowrank, gdn, devhcq8.mem, ntok, 0, m->hclowrank);
 		}
 		gpuprof.bucket = GPROFHCAUX;
-		if(idinj > 0){
-			cl_mem winj = gpubuf(idinj);
+		if(idinj > 0 && !fuseinj){
 			size_t gsz[2] = { (size_t)hcc * 256, (size_t)ntok };
 			size_t lsz[2] = { 256, 1 };
 			ClArg a[] = { AMEM(devhcinj.mem), AMEM(devhcnorm.mem), AMEM(winj), AINT(hcdim), AINT(hcc), AFLT(invhc) };
@@ -2234,8 +2242,8 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 		{
 			size_t gsz[2] = { (size_t)nsbmid * 32, (size_t)ntok };
 			size_t lsz[2] = { 32, 1 };
-			ClArg a[] = { AMEM(devhcq8.mem), AMEM(devhcmid.mem), AINT(m->hclowrank), AFLT(invhc), AINT(ksplit), AINT(ntok) };
-			cllaunch(k_hc_silu_scale_quant, "hc_silu_scale_quant", 2, gsz, lsz, a, 6, NULL);
+			ClArg a[] = { AMEM(devhcq8.mem), AMEM(devhcmid.mem), AMEM(iout), AMEM(ipart), AINT(m->hclowrank), AFLT(invhc), AINT(ksplit), AINT(ntok), AINT(hcc), AINT(fuseinj) };
+			cllaunch(k_hc_silu_scale_quant, "hc_silu_scale_quant", 2, gsz, lsz, a, 10, NULL);
 		}
 		/* Only fuse W_up + hc_mix_reduce_quant for ntok >= 16 where nsbd * ceil(ntok/32) WGs saturate all 20 Xe-cores. */
 		if(gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && ntok >= 16){
