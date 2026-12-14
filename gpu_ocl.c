@@ -189,6 +189,10 @@ static DevBuf devdftaps, devdfx, devdfxn, devdfxc, devdfproj, devdfq, devdfk, de
 
 static unsigned char *host_xbuf;
 static size_t host_xbuf_cap;
+static cl_mem moepin_buf[2];
+static float *moepin_ptr[2];
+static size_t moepin_cap;
+static int moepin_idx;
 
 static GpuTensor gputensors[MAXGPUTENSORS];
 static int ngputensors;
@@ -4666,6 +4670,37 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	pthread_mutex_unlock(&gpulock);
 }
 
+static int
+ensuremoepin(size_t need)
+{
+	int i;
+	cl_int err;
+
+	if(need <= moepin_cap && moepin_ptr[0] != NULL)
+		return 1;
+	for(i = 0; i < 2; i++){
+		if(moepin_ptr[i] != NULL){
+			clEnqueueUnmapMemObject(gpuq, moepin_buf[i], moepin_ptr[i], 0, NULL, NULL);
+			moepin_ptr[i] = NULL;
+		}
+		if(moepin_buf[i] != NULL){
+			clReleaseMemObject(moepin_buf[i]);
+			moepin_buf[i] = NULL;
+		}
+	}
+	moepin_cap = 0;
+	for(i = 0; i < 2; i++){
+		moepin_buf[i] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, need, NULL, &err);
+		if(err != CL_SUCCESS || moepin_buf[i] == NULL)
+			return 0;
+		moepin_ptr[i] = (float*)clEnqueueMapBuffer(gpuq, moepin_buf[i], CL_TRUE, CL_MAP_WRITE, 0, need, 0, NULL, NULL, &err);
+		if(err != CL_SUCCESS || moepin_ptr[i] == NULL)
+			return 0;
+	}
+	moepin_cap = need;
+	return 1;
+}
+
 void
 gpumoecommit(float *moedelta, float *shgate, int hasshared, int hascold, int hashot, int dmodel, int ntok)
 {
@@ -4683,7 +4718,13 @@ gpumoecommit(float *moedelta, float *shgate, int hasshared, int hascold, int has
 	hotbuf = hashot ? devhotmoe.mem : buf_dummy;
 	if(hascold){
 		devbufensure(&devmoe, mbytes, CL_MEM_READ_ONLY);
-		err = clEnqueueWriteBuffer(gpuq, devmoe.mem, CL_FALSE, 0, mbytes, moedelta, 0, NULL, NULL);
+		if(ensuremoepin(mbytes)){
+			int slot = moepin_idx++ & 1;
+			memcpy(moepin_ptr[slot], moedelta, mbytes);
+			err = clEnqueueWriteBuffer(gpuq, devmoe.mem, CL_FALSE, 0, mbytes, moepin_ptr[slot], 0, NULL, NULL);
+		} else {
+			err = clEnqueueWriteBuffer(gpuq, devmoe.mem, CL_FALSE, 0, mbytes, moedelta, 0, NULL, NULL);
+		}
 		if(err != CL_SUCCESS){
 			gpuwarn("gpumoecommit write moe", err);
 			pthread_mutex_unlock(&gpulock);
