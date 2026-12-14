@@ -111,6 +111,35 @@ aichatsys(AISession *s, char *sysprompt)
 }
 
 int
+aichathistory(AISession *s, char **roles, char **texts, int n, int needimend)
+{
+	u32int *tokbuf;
+	int maxbuf, ntok = 0, i, ret;
+
+	if(n <= 0)
+		return 0;
+
+	tokbuf = chatallocbuf(s, &maxbuf);
+	if(tokbuf == nil)
+		return -1;
+
+	if(needimend){
+		ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->imend);
+		ntok = appendstr(s, tokbuf, ntok, maxbuf, "\n");
+	}
+	for(i = 0; i < n; i++){
+		ntok = chatpack(s, tokbuf, ntok, maxbuf, roles[i], texts[i]);
+		if(ntok < 0){
+			free(tokbuf);
+			return -1;
+		}
+	}
+	ret = (ntok > 0) ? aiprefill(s, tokbuf, ntok) : 0;
+	free(tokbuf);
+	return ret;
+}
+
+int
 aichatuser(AISession *s, char *usertext, int needimend)
 {
 	u32int *tokbuf;

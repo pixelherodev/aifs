@@ -2174,21 +2174,22 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 				break;
 			}
 		}
-		if(rest == nturns - 1){
-			prompttext = strdup(turns[nturns - 1].text);
-		} else {
+		for(i = rest; i < nturns - 1; i++){
 			Buf hb;
-			bufinit(&hb, 4096);
-			bufputs(&hb, "<conversation_history>\n");
-			for(i = rest; i < nturns - 1; i++){
-				if(i > rest)
-					bufputs(&hb, "\n\n");
-				buffmt(&hb, "[%s]\n%s", turns[i].role, turns[i].text);
+			char *role = (strcmp(turns[i].role, "model") == 0) ? "assistant" : turns[i].role;
+			if(turns[i].text == nil || turns[i].text[0] == '\0')
+				continue;
+			bufinit(&hb, strlen(turns[i].text) + 32);
+			buffmt(&hb, "%s\n%s", role, turns[i].text);
+			snprint(path, sizeof(path), "%s/history", sidout);
+			if(p9writeall(p9, path, hb.p, hb.len) < 0){
+				free(hb.p);
+				c9close(p9);
+				return nil;
 			}
-			bufputs(&hb, "\n</conversation_history>\n\n");
-			bufputs(&hb, turns[nturns - 1].text);
-			prompttext = hb.p;
+			free(hb.p);
 		}
+		prompttext = strdup(turns[nturns - 1].text);
 		if(debuglog){
 			if(matchedcp[0] != '\0')
 				fprint(2, "[%s] [bridge-debug] pool=checkpoint sid=%s rest=%d/%d prefix=%s ephemeral=%d\n",

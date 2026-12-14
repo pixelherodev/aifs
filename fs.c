@@ -15,6 +15,7 @@ enum {
 	Qctl,
 	Qprompt,
 	Qsysprompt,
+	Qhistory,
 	Qresp,
 	Qmetrics,
 };
@@ -71,7 +72,13 @@ struct FileTag {
 };
 
 enum {
-	NSESSFILES = 5,
+	NSESSFILES = 6,
+};
+
+typedef struct HistTurn HistTurn;
+struct HistTurn {
+	char *role;
+	char *text;
 };
 
 struct Session {
@@ -96,6 +103,9 @@ struct Session {
 	int done;
 
 	char *promptbuf;
+	HistTurn *hist;
+	int nhist;
+	int histcap;
 	char *respbuf;
 	long resplen;
 	long respcap;
@@ -262,6 +272,60 @@ newtag(int kind, Session *sess)
 }
 
 static void
+freehist(Session *s)
+{
+	int i;
+
+	for(i = 0; i < s->nhist; i++){
+		free(s->hist[i].role);
+		free(s->hist[i].text);
+	}
+	free(s->hist);
+	s->hist = nil;
+	s->nhist = 0;
+	s->histcap = 0;
+}
+
+static void
+appendhist(Session *s, char *buf)
+{
+	char *nl, *role;
+	HistTurn *nh;
+	int ncap;
+
+	if(buf == nil || buf[0] == '\0')
+		return;
+	nl = strchr(buf, '\n');
+	if(nl == nil)
+		return;
+	*nl = '\0';
+	if(strcmp(buf, "user") == 0)
+		role = "user";
+	else if(strcmp(buf, "assistant") == 0 || strcmp(buf, "model") == 0)
+		role = "assistant";
+	else
+		return;
+	if(nl[1] == '\0')
+		return;
+	if(s->nhist >= s->histcap){
+		ncap = s->histcap > 0 ? s->histcap * 2 : 16;
+		nh = realloc(s->hist, ncap * sizeof(HistTurn));
+		if(nh == nil)
+			return;
+		s->hist = nh;
+		s->histcap = ncap;
+	}
+	s->hist[s->nhist].role = strdup(role);
+	s->hist[s->nhist].text = strdup(nl + 1);
+	if(s->hist[s->nhist].role == nil || s->hist[s->nhist].text == nil){
+		free(s->hist[s->nhist].role);
+		free(s->hist[s->nhist].text);
+		return;
+	}
+	s->nhist++;
+}
+
+static void
 freesession(Session *s)
 {
 	Session **pp;
@@ -283,6 +347,7 @@ freesession(Session *s)
 	free(s->session.config.sysprompt);
 	aisessionfreeshared(&s->session);
 	free(s->promptbuf);
+	freehist(s);
 	free(s->respbuf);
 	free(s->metricsbuf);
 	free(s->lastturnsnap);
@@ -564,6 +629,7 @@ static struct {
 	{ "ctl",       0666, Qctl },
 	{ "prompt",    0666, Qprompt },
 	{ "sysprompt", 0666, Qsysprompt },
+	{ "history",   0666, Qhistory },
 	{ "response",  0444, Qresp },
 	{ "metrics",   0444, Qmetrics },
 };
@@ -754,6 +820,7 @@ fsopen(Req *r)
 		break;
 	case Qprompt:
 	case Qsysprompt:
+	case Qhistory:
 		fsopenprompt(r, ft, mode);
 		break;
 	default:
@@ -926,6 +993,7 @@ resetsession(Session *s)
 	s->pos0 = 0;
 	s->thinktokens = 0;
 	s->outputtokens = 0;
+	freehist(s);
 	s->resplen = 0;
 	s->done = 1;
 	free(s->metricsbuf);
@@ -1173,6 +1241,7 @@ fswrite(Req *r)
 		break;
 	case Qprompt:
 	case Qsysprompt:
+	case Qhistory:
 		pf = r->fid->aux;
 		if(pf == nil || pf->type != FidPrompt){
 			respond(r, "bad fid");
@@ -1253,6 +1322,16 @@ fsdestroyfid(Fid *f)
 		pf->buf[pf->len] = '\0';
 
 	if(s == nil){
+		free(pf->buf);
+		free(pf);
+		return;
+	}
+
+	if(ft != nil && ft->kind == Qhistory){
+		qlock(&srvstate.lk);
+		if(!s->closing && !s->generating && !s->pending && pf->len > 0)
+			appendhist(s, pf->buf);
+		qunlock(&srvstate.lk);
 		free(pf->buf);
 		free(pf);
 		return;
@@ -1436,11 +1515,36 @@ turnprefill(Session *s, char *pbuf, vlong *pos0out, int *cachehitout)
 				fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
 			}
 		}
+	}
+	if(s->nhist > 0){
+		char **roles, **texts;
+		int i;
+
+		roles = malloc(s->nhist * sizeof(char*));
+		texts = malloc(s->nhist * sizeof(char*));
+		if(roles == nil || texts == nil){
+			free(roles);
+			free(texts);
+			freehist(s);
+			return -1;
+		}
+		for(i = 0; i < s->nhist; i++){
+			roles[i] = s->hist[i].role;
+			texts[i] = s->hist[i].text;
+			prefixhashbytes(&s->turnh1, &s->turnh2, strcmp(roles[i], "user") == 0 ? "\x01" : "\x02", 1);
+			prefixhashbytes(&s->turnh1, &s->turnh2, texts[i], strlen(texts[i]));
+		}
+		ret = aichathistory(&s->session, roles, texts, s->nhist, !s->first);
+		free(roles);
+		free(texts);
+		freehist(s);
+		if(ret < 0)
+			return ret;
 		ret = aichatuser(&s->session, pbuf, 0);
 		if(ret < 0)
 			return ret;
 	} else {
-		ret = aichatuser(&s->session, pbuf, 1);
+		ret = aichatuser(&s->session, pbuf, !s->first);
 		if(ret < 0)
 			return ret;
 	}

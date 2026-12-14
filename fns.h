@@ -104,6 +104,7 @@ int gpumoecachecold(void);
 
 /* ChatML Prompt Buffer & Packaging API */
 int aichatsys(AISession *s, char *sysprompt);
+int aichathistory(AISession *s, char **roles, char **texts, int n, int needimend);
 int aichatuser(AISession *s, char *usertext, int needimend);
 int aichatthink(AISession *s);
 int aichatprompt(AISession *s, char *sysprompt, char *usertext);
