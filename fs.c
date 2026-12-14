@@ -160,7 +160,7 @@ int mainstacksize = 1024 * 1024;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-Q quant|bf16] [-T taufrac] [-E plefile|none] [-W mtpfile] [-s sysprompt] -m model\n");
+	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-X] [-Q quant|bf16] [-T taufrac] [-E plefile|none] [-W mtpfile] [-s sysprompt] -m model\n");
 	threadexitsall("usage");
 }
 
@@ -220,6 +220,9 @@ argparse(int argc, char **argv)
 		break;
 	case 'G':
 		usegpu = 1;
+		break;
+	case 'X':
+		config.phasesplit = 1;
 		break;
 	case 'T':
 		config.moetau = (float)atof(EARGF(usage()));
@@ -1059,6 +1062,14 @@ ctlthink(Session *s, Cmdbuf *cb, int *doclose)
 }
 
 static char*
+ctlphasesplit(Session *s, Cmdbuf *cb, int *doclose)
+{
+	USED(doclose);
+	s->session.config.phasesplit = (atoi(cb->f[1]) != 0);
+	return nil;
+}
+
+static char*
 ctltemp(Session *s, Cmdbuf *cb, int *doclose)
 {
 	float t = (float)atof(cb->f[1]);
@@ -1163,6 +1174,7 @@ static CtlCmd ctlcmds[] = {
 	{ "mtp",       CTL_LOCK|CTL_IDLE, 2, "usage: mtp k",         ctlmtp },
 	{ "sysprompt", CTL_LOCK|CTL_IDLE, 2, "usage: sysprompt text", ctlsysprompt },
 	{ "think",     CTL_LOCK,          2, "usage: think 0|1",     ctlthink },
+	{ "phasesplit", CTL_LOCK,         2, "usage: phasesplit 0|1", ctlphasesplit },
 	{ "temp",      CTL_LOCK,          2, "usage: temp f",        ctltemp },
 	{ "topp",      CTL_LOCK,          2, "usage: topp f",        ctltopp },
 	{ "topk",      CTL_LOCK,          2, "usage: topk n",        ctltopk },

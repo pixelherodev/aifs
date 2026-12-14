@@ -22,7 +22,7 @@ static char *logitscmp;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/infer [-T temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-M mtp_k] [-V draft_vocab] [-F] [-G] [-Q quant|bf16] [-E plefile|none] [-W mtpfile] [-s sysprompt] [-P pplfile] [-L logits_out] [-K logits_ref] -m model [sysprompt] [prompt]\n");
+	fprint(2, "usage: ai/infer [-T temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-M mtp_k] [-V draft_vocab] [-F] [-G] [-X] [-Q quant|bf16] [-E plefile|none] [-W mtpfile] [-s sysprompt] [-P pplfile] [-L logits_out] [-K logits_ref] -m model [sysprompt] [prompt]\n");
 	threadexitsall("usage");
 }
 
@@ -71,6 +71,9 @@ argparse(int argc, char **argv)
 		break;
 	case 'G':
 		usegpu = 1;
+		break;
+	case 'X':
+		config.phasesplit = 1;
 		break;
 	case 'E':
 		plepath = EARGF(usage());

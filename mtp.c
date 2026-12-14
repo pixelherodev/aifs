@@ -177,12 +177,33 @@ topkfromcands(const float *vals, const int *ids, int ncand, SampleCand *heap, in
 }
 
 static void
+effsampling(AISession *s, float *tempout, float *toppout)
+{
+	float t = s->config.°, p = s->config.topp;
+
+	if(s->config.phasesplit && t > 0.0f && s->config.topk != 1 && !s->config.nothink && s->ai->thinkend > 0){
+		if(s->inthink){
+			t = 1.0f;
+			p = 0.95f;
+		} else {
+			t = 0.7f;
+			p = 0.80f;
+		}
+	}
+	if(tempout != nil)
+		*tempout = t;
+	if(toppout != nil)
+		*toppout = p;
+}
+
+static void
 toppdist(AISession *s, const SampleCand *heap, int k, float temp, SampleDist *out)
 {
 	float invtemp = 1.0f / temp, maxv = heap[0].v, sum = 0.0f;
-	float topp = s->config.topp, cum = 0.0f, inv;
+	float topp, cum = 0.0f, inv;
 	int i, keep = k;
 
+	effsampling(s, nil, &topp);
 	assert(k > 0 && k <= TOPKMAX);
 	for(i = 0; i < k; i++){
 		out->c[i].id = heap[i].id;
@@ -270,8 +291,10 @@ static void
 distfromlogits(AISession *s, float *logits, int nvocab, int applyrep, SampleDist *out)
 {
 	int k = s->config.topk;
+	float temp;
 	SampleCand heap[TOPKMAX];
 
+	effsampling(s, &temp, nil);
 	if(applyrep)
 		applyreppen(s, logits, nvocab);
 	if(k <= 0 || k > TOPKMAX)
@@ -279,30 +302,33 @@ distfromlogits(AISession *s, float *logits, int nvocab, int applyrep, SampleDist
 	if(k > nvocab)
 		k = nvocab;
 	topkselect(logits, nvocab, heap, k);
-	toppdist(s, heap, k, s->config.°, out);
+	toppdist(s, heap, k, temp, out);
 }
 
 static void
 distfromgpu(AISession *s, const float *vals, const int *ids, int ncand, SampleDist *out)
 {
 	int k = s->config.topk;
+	float temp;
 	SampleCand heap[TOPKMAX];
 
+	effsampling(s, &temp, nil);
 	if(k <= 0 || k > ncand)
 		k = ncand;
 	if(k > TOPKMAX)
 		k = TOPKMAX;
 	topkfromcands(vals, ids, ncand, heap, k);
-	toppdist(s, heap, k, s->config.°, out);
+	toppdist(s, heap, k, temp, out);
 }
 
 static u32int
 samplelogits(AISession *s, float *logits)
 {
 	int nvocab = s->ai->nvocab, k = s->config.topk;
-	float temp = s->config.°;
+	float temp;
 	SampleDist d;
 
+	effsampling(s, &temp, nil);
 	applyreppen(s, logits, nvocab);
 	if(temp <= 0.0f || k == 1)
 		return argmaxlogits(logits, nvocab);
@@ -314,10 +340,11 @@ static u32int
 samplegputopk(AISession *s, const float *vals, const int *ids, int ncand)
 {
 	int k = s->config.topk;
-	float temp = s->config.°;
+	float temp;
 	SampleCand heap[TOPKMAX];
 	SampleDist d;
 
+	effsampling(s, &temp, nil);
 	if(k <= 0 || k > ncand)
 		k = ncand;
 	if(k > TOPKMAX)
@@ -725,13 +752,16 @@ dflashselect(AISession *s, u32int *tok, SampleDist *qdist, int npred, float *pre
 	AI *ai = s->ai;
 	DFlashModel *df = ai->dflash;
 	int dim = (int)df->dmodel, rank = (int)df->selector_rank, selk = (int)df->selector_top_k;
-	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
-	float temp = s->config.°, selh[512], predrow[512], succrow[512], scores[DFLASH_MAX_TOPK];
+	float temp, selh[512], predrow[512], succrow[512], scores[DFLASH_MAX_TOPK];
+	int stochastic;
 	float cump = 1.0f, taueff = 0.25f * (1.25f - 0.5f * s->mtp_ema_acc);
 	vlong pbytes = tensorbytes(df->sel_pred.kind, 1, rank);
 	vlong sbytes = tensorbytes(df->sel_succ.kind, 1, rank);
 	SampleCand heap[DFLASH_MAX_TOPK], sheap[DFLASH_MAX_TOPK];
 	int e, c, r;
+
+	effsampling(s, &temp, nil);
+	stochastic = (temp > 0.0f && s->config.topk != 1 && qdist != nil);
 
 	assert(selk > 0 && selk <= DFLASH_MAX_TOPK && rank > 0 && rank <= 512);
 	assert(npred > 0 && npred < DFLASH_MAX_BLK);
@@ -972,6 +1002,13 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft, 
 				break;
 			}
 			rephistpush(s, tok[1 + d]);
+			if(ai->thinkend > 0 && tok[1 + d] == ai->thinkend){
+				s->inthink = 0;
+				if(s->config.phasesplit)
+					break;
+			} else if(ai->thinkstart > 0 && tok[1 + d] == ai->thinkstart){
+				s->inthink = 1;
+			}
 		} else {
 			s->mtp_pending_tok = target;
 			s->mtp_has_pending = 1;
@@ -1048,6 +1085,10 @@ aistep(AISession *s)
 	s->mtp_has_pending = 0;
 	if(tok[0] == ai->eos || tok[0] == ai->imend)
 		return (vlong)tok[0];
+	if(ai->thinkend > 0 && tok[0] == ai->thinkend)
+		s->inthink = 0;
+	else if(ai->thinkstart > 0 && tok[0] == ai->thinkstart)
+		s->inthink = 1;
 	rephistpush(s, tok[0]);
 	if(usemtp && indraftgap(ai, s->draftvocab, tok[0]))
 		s->mtpbypass = 1;

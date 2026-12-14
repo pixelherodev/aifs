@@ -56,8 +56,10 @@ aichatthink(AISession *s)
 		ntok = appendstr(s, tokbuf, ntok, nelem(tokbuf), "\n\n");
 		ntok = appendtok(tokbuf, ntok, nelem(tokbuf), s->ai->thinkend);
 		ntok = appendstr(s, tokbuf, ntok, nelem(tokbuf), "\n\n");
+		s->inthink = 0;
 	} else {
 		ntok = appendstr(s, tokbuf, ntok, nelem(tokbuf), "\n");
+		s->inthink = (s->ai->thinkend > 0 && s->ai->thinkend < s->ai->nvocab);
 	}
 	if(ntok < 0)
 		return -1;

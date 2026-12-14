@@ -180,6 +180,7 @@ aisessionreset(AISession *s)
 	s->tokhiststart = 0;
 	s->tokhistlen = 0;
 	s->ngramskip = 0;
+	s->inthink = 0;
 	s->mtp_h_valid = 0;
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;

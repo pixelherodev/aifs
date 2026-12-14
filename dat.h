@@ -263,6 +263,7 @@ struct AISessionConfig {
 	float °, topp, reppen, moetau;
 	int topk, nthreads, maxsteps;
 	int nothink;
+	int phasesplit;
 	int kvprec;
 	char *model, *sysprompt;
 };
@@ -306,6 +307,7 @@ struct AISession {
 	int tokhiststart;
 	int tokhistlen;
 	int ngramskip;
+	int inthink;
 	int mtp_k;
 	int mtp_fixed;
 	int draftvocab;
