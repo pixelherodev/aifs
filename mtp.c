@@ -719,18 +719,22 @@ dflashselect(AISession *s, u32int *tok, SampleDist *qdist, int npred, float *pre
 	int dim = (int)df->dmodel, rank = (int)df->selector_rank, selk = (int)df->selector_top_k;
 	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
 	float temp = s->config.°, selh[512], predrow[512], succrow[512], scores[DFLASH_MAX_TOPK];
+	float cump = 1.0f, taueff = 0.25f * (1.25f - 0.5f * s->mtp_ema_acc);
 	vlong pbytes = tensorbytes(df->sel_pred.kind, 1, rank);
 	vlong sbytes = tensorbytes(df->sel_succ.kind, 1, rank);
-	SampleCand heap[DFLASH_MAX_TOPK];
+	SampleCand heap[DFLASH_MAX_TOPK], sheap[DFLASH_MAX_TOPK];
 	int e, c, r;
 
 	assert(selk > 0 && selk <= DFLASH_MAX_TOPK && rank > 0 && rank <= 512);
 	assert(npred > 0 && npred < DFLASH_MAX_BLK);
+	if(taueff < 0.12f) taueff = 0.12f;
+	if(taueff > 0.35f) taueff = 0.35f;
 
 	for(e = 0; e < npred; e++){
 		Tensor hv = tensorvec(predh + (vlong)e * dim, F32, dim);
 		Tensor ov = tensorvec(selh, F32, rank);
 		u32int predid = tok[e], dtok;
+		float p1 = 1.0f;
 
 		topkfromcands(topkv + e * 256, topki + e * 256, 256, heap, selk);
 		gemv(&ov, &df->sel_hproj, &hv);
@@ -752,26 +756,38 @@ dflashselect(AISession *s, u32int *tok, SampleDist *qdist, int npred, float *pre
 				if(scores[c] > scores[best])
 					best = c;
 			dtok = heap[best].id;
-		} else {
-			float maxs = scores[0], invtemp = 1.0f / temp, sum = 0.0f, inv;
-			for(c = 1; c < selk; c++)
-				if(scores[c] > maxs)
-					maxs = scores[c];
-			qdist[e].n = selk;
-			for(c = 0; c < selk; c++){
-				float p = (float)exp((double)((scores[c] - maxs) * invtemp));
-				qdist[e].c[c].id = heap[c].id;
-				qdist[e].c[c].v = p;
-				sum += p;
+			if(!s->mtp_fixed && e + 1 < npred){
+				float maxs = scores[best], sum = 0.0f;
+				for(c = 0; c < selk; c++)
+					if(scores[c] > maxs - 12.0f)
+						sum += (float)exp((double)(scores[c] - maxs));
+				p1 = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
 			}
-			inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-			for(c = 0; c < selk; c++)
-				qdist[e].c[c].v *= inv;
+		} else {
+			int j;
+			for(c = 0; c < selk; c++){
+				SampleCand tmp;
+				tmp.v = scores[c];
+				tmp.id = heap[c].id;
+				j = c - 1;
+				while(j >= 0 && sheap[j].v < tmp.v){
+					sheap[j + 1] = sheap[j];
+					j--;
+				}
+				sheap[j + 1] = tmp;
+			}
+			toppdist(s, sheap, selk, temp, &qdist[e]);
 			dtok = distsample(s, &qdist[e]);
+			p1 = distprob(&qdist[e], dtok);
 		}
 		tok[1 + e] = dtok;
 		if(dtok == ai->eos || dtok == ai->imend)
 			return e + 1;
+		if(!s->mtp_fixed && e + 1 < npred){
+			cump *= p1;
+			if(cump < taueff)
+				return e + 1;
+		}
 	}
 	return npred;
 }

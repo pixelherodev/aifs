@@ -263,7 +263,7 @@ mtpalloc(AISession *s, int usesbrk)
 		if(dk > MTP_MAX_DRAFT)
 			dk = MTP_MAX_DRAFT;
 		s->mtp_k = dk;
-		s->mtp_fixed = 1;
+		s->mtp_fixed = 0;
 		s->draftvocab = 0;
 		s->mtpbypass = 0;
 		s->mtp_ema_acc = 0.7f;

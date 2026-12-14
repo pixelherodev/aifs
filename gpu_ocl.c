@@ -131,6 +131,8 @@ static cl_kernel k_df_grouped_conv;
 static cl_kernel k_df_kv_norm_rope_store;
 static cl_kernel k_df_qkv_norm_rope;
 static cl_kernel k_df_sw_attn;
+static cl_kernel k_df_sw_attn_split;
+static cl_kernel k_df_sw_attn_reduce;
 static cl_kernel kplegatenorm;
 static cl_kernel kpleconvadd;
 static cl_kernel kqsaqnormrope;
@@ -622,6 +624,8 @@ initkernels(void)
 		{ &k_df_kv_norm_rope_store,  "df_kv_norm_rope_store", 0 },
 		{ &k_df_qkv_norm_rope,       "df_qkv_norm_rope", 0 },
 		{ &k_df_sw_attn,             "df_sw_attn", 0 },
+		{ &k_df_sw_attn_split,       "df_sw_attn_split", 0 },
+		{ &k_df_sw_attn_reduce,      "df_sw_attn_reduce", 0 },
 		{ &kplegatenorm,             "plegatenorm", 0 },
 		{ &kpleconvadd,              "pleconvadd", 0 },
 		{ &kqsaqnormrope,            "qsaqnormrope", 0 },
@@ -4798,8 +4802,9 @@ gpudflashctx(int sessid, int startpos, int ntok)
 		size_t gsz[2] = { 32, (size_t)ntok * (size_t)df->nkvheads };
 		size_t lsz[2] = { 32, 1 };
 
-		enqueuegemm(devdfk.mem, kvdim, &gputensors[lc->wk - 1], devdfq8.mem, ntok, 0, kvdim);
-		enqueuegemm(devdfv.mem, kvdim, &gputensors[lc->wv - 1], devdfq8.mem, ntok, 0, kvdim);
+		enqueuegemm_qkv(devdfk.mem, kvdim, &gputensors[lc->wk - 1],
+			devdfv.mem, kvdim, &gputensors[lc->wv - 1],
+			buf_dummy, 0, NULL, devdfq8.mem, ntok);
 		{
 			ClArg a[] = {
 				AMEM(gs->df_kcache), AMEM(gs->df_vcache),
@@ -4876,9 +4881,9 @@ gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, 
 		}
 		/* 2. QKV + QK-norm + RoPE + causal sliding-window attn + wo */
 		enqquantv3(devdfq8.mem, devdfxc.mem, dim, blk);
-		enqueuegemm(devdfq.mem, qdim, &gputensors[lc->wq - 1], devdfq8.mem, blk, 0, qdim);
-		enqueuegemm(devdfk.mem, kvdim, &gputensors[lc->wk - 1], devdfq8.mem, blk, 0, kvdim);
-		enqueuegemm(devdfv.mem, kvdim, &gputensors[lc->wv - 1], devdfq8.mem, blk, 0, kvdim);
+		enqueuegemm_qkv(devdfq.mem, qdim, &gputensors[lc->wq - 1],
+			devdfk.mem, kvdim, &gputensors[lc->wk - 1],
+			devdfv.mem, kvdim, &gputensors[lc->wv - 1], devdfq8.mem, blk);
 		{
 			size_t gr[2] = { 32, (size_t)blk * (size_t)(df->nheads + df->nkvheads) };
 			size_t lr[2] = { 32, 1 };
@@ -4890,15 +4895,53 @@ gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, 
 			cllaunch(k_df_qkv_norm_rope, "df_qkv_norm_rope", 2, gr, lr, a, 11, NULL);
 		}
 		{
-			size_t ga[2] = { 32, (size_t)blk * (size_t)df->nheads };
-			size_t la[2] = { 32, 1 };
-			ClArg a[] = {
-				AMEM(devdfa.mem), AMEM(devdfq.mem), AMEM(devdfk.mem), AMEM(devdfv.mem),
-				AMEM(gs->df_kcache), AMEM(gs->df_vcache),
-				AINT(l), AINT(df->nheads), AINT(df->nkvheads), AINT(df->dhead),
-				AINT(df->sliding_window), AINT(ctxpos), AINT(blk), AINT(df->is_causal),
-			};
-			cllaunch(k_df_sw_attn, "df_sw_attn", 2, ga, la, a, 14, NULL);
+			int jmin = ctxpos - df->sliding_window + 1;
+			int ctxlen;
+			if(jmin < 0) jmin = 0;
+			ctxlen = ctxpos - jmin;
+			if(ctxlen > 128){
+				int chunk = 64;
+				int nsplits = (ctxlen + chunk - 1) / chunk;
+				int ntb = (blk + 7) >> 3;
+				size_t pmlsz = (size_t)blk * (size_t)df->nheads * (size_t)nsplits * 2UL * sizeof(float);
+				size_t posz  = (size_t)blk * (size_t)df->nheads * (size_t)nsplits * (size_t)df->dhead * sizeof(float);
+				size_t gsz[3] = { 32, (size_t)(ntb * df->nheads) * 8UL, (size_t)nsplits };
+				size_t lsz[3] = { 32, 8, 1 };
+				size_t gr2[2] = { 32, (size_t)blk * (size_t)df->nheads };
+				size_t lr2[2] = { 32, 1 };
+
+				devbufensure(&devattnml, pmlsz, CL_MEM_READ_WRITE);
+				devbufensure(&devattnacc, posz, CL_MEM_READ_WRITE);
+				{
+					ClArg as[] = {
+						AMEM(devattnacc.mem), AMEM(devattnml.mem), AMEM(devdfq.mem),
+						AMEM(gs->df_kcache), AMEM(gs->df_vcache),
+						AINT(l), AINT(df->nheads), AINT(df->nkvheads), AINT(df->dhead),
+						AINT(df->sliding_window), AINT(ctxpos), AINT(blk),
+						AINT(jmin), AINT(chunk), AINT(nsplits),
+					};
+					cllaunch(k_df_sw_attn_split, "df_sw_attn_split", 3, gsz, lsz, as, 15, NULL);
+				}
+				{
+					ClArg ar[] = {
+						AMEM(devdfa.mem), AMEM(devdfq.mem), AMEM(devdfk.mem), AMEM(devdfv.mem),
+						AMEM(devattnacc.mem), AMEM(devattnml.mem),
+						AINT(df->nheads), AINT(df->nkvheads), AINT(df->dhead),
+						AINT(blk), AINT(nsplits), AINT(df->is_causal),
+					};
+					cllaunch(k_df_sw_attn_reduce, "df_sw_attn_reduce", 2, gr2, lr2, ar, 12, NULL);
+				}
+			} else {
+				size_t ga[2] = { 32, (size_t)blk * (size_t)df->nheads };
+				size_t la[2] = { 32, 1 };
+				ClArg a[] = {
+					AMEM(devdfa.mem), AMEM(devdfq.mem), AMEM(devdfk.mem), AMEM(devdfv.mem),
+					AMEM(gs->df_kcache), AMEM(gs->df_vcache),
+					AINT(l), AINT(df->nheads), AINT(df->nkvheads), AINT(df->dhead),
+					AINT(df->sliding_window), AINT(ctxpos), AINT(blk), AINT(df->is_causal),
+				};
+				cllaunch(k_df_sw_attn, "df_sw_attn", 2, ga, la, a, 14, NULL);
+			}
 		}
 		enqquantv3(devdfq8.mem, devdfa.mem, qdim, blk);
 		enqueuegemm(devdfxc.mem, dim, &gputensors[lc->wo - 1], devdfq8.mem, blk, 0, dim);
@@ -4924,8 +4967,9 @@ gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, 
 		}
 		/* 5. MLP (w1, w3, swiglu+quant, w2) */
 		enqquantv3(devdfq8.mem, devdfxc.mem, dim, blk);
-		enqueuegemm(devdfhb1.mem, dff, &gputensors[lc->w1 - 1], devdfq8.mem, blk, 0, dff);
-		enqueuegemm(devdfhb3.mem, dff, &gputensors[lc->w3 - 1], devdfq8.mem, blk, 0, dff);
+		enqueuegemm_qkv(devdfhb1.mem, dff, &gputensors[lc->w1 - 1],
+			devdfhb3.mem, dff, &gputensors[lc->w3 - 1],
+			buf_dummy, 0, NULL, devdfq8.mem, blk);
 		{
 			size_t gsw[2] = { (size_t)nsbf * 32UL, (size_t)blk };
 			size_t lsw[2] = { 32, 1 };
@@ -4944,23 +4988,17 @@ gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, 
 		}
 	}
 
-	/* Final norm on slots 1..blk-1: run on all blk slots, read back slots 1..blk-1,
-	 * and run target wcls + topk256 on slots 1..blk-1! */
-	enqrmsnorm(devdfxn.mem, devdfq8.mem, devdfx.mem, df->norm, dim, df->rmsnorm_eps, blk, 1, 0);
+	/* Final norm + fused V3 quantize; read back slots 1..blk-1 and copy their Q8 activations into scratchx. */
+	enqrmsnorm(devdfxn.mem, devdfq8.mem, devdfx.mem, df->norm, dim, df->rmsnorm_eps, blk, 1, 1);
 	err = clEnqueueReadBuffer(gpuq, devdfxn.mem, CL_FALSE, (size_t)dim * sizeof(float),
 		(size_t)npred * (size_t)dim * sizeof(float), predhout, 0, NULL, NULL);
 	if(err != CL_SUCCESS)
 		gpuwarn("gpudflashdraft read predh", err);
-	/* Quantize slots 1..blk-1 into scratchx (by copying or quantizing from offset) */
-	{
-		cl_buffer_region reg = { (size_t)dim * sizeof(float), (size_t)npred * (size_t)dim * sizeof(float) };
-		cl_mem subh = clCreateSubBuffer(devdfxn.mem, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err);
-		if(err != CL_SUCCESS || subh == NULL)
-			cldie("gpudflashdraft subbuffer", err);
-		devbufensure(&scratchx, (size_t)npred * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
-		enqquantv3(scratchx.mem, subh, dim, npred);
-		clReleaseMemObject(subh);
-	}
+	devbufensure(&scratchx, (size_t)npred * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
+	err = clEnqueueCopyBuffer(gpuq, devdfq8.mem, scratchx.mem,
+		(size_t)nsbd * V3XACTSZ, 0, (size_t)npred * (size_t)nsbd * V3XACTSZ, 0, NULL, NULL);
+	if(err != CL_SUCCESS)
+		gpuwarn("gpudflashdraft copy q8", err);
 	clsgemmsplit(&gputensors[m->wcls - 1], npred, 0, m->nvocab, 0, 0, CL_MEM_READ_WRITE);
 	clstopkreduce(m->nvocab, 0, 0, npred, topkv, topki);
 	pthread_mutex_unlock(&gpulock);
