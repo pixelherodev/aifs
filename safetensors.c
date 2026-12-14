@@ -2450,7 +2450,6 @@ threadmain(int argc, char **argv)
 	argparse(argc, argv);
 	inpathresolve();
 	modelinit();
-	JSONfmtinstall();
 	configparse();
 	configvalidate();
 	/* A -S sidecar requires MTP layers to fill it. An MTP model with no -S is

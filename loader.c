@@ -8,7 +8,6 @@
 enum {
 	SLABALIGN = 2 * 1024 * 1024,
 	STAGESZ   = 64 * 1024 * 1024,
-	READCHUNK = 4 * 1024 * 1024,
 	MAXJOBS   = 256,
 	METACHUNK = 4 * 1024 * 1024,
 };
@@ -1096,7 +1095,7 @@ mtprepointbegin(int sfd){
 	return 0;
 }
 
-static int
+static void
 mtprepointrestore(void){
 	loadctx.fd   = mtpsave_fd;
 	loadctx.fsz  = mtpsave_fsz;
@@ -1104,7 +1103,6 @@ mtprepointrestore(void){
 	loadctx.path = mtpsave_path;
 	loadctx.rpos = 0;
 	loadctx.rlen = 0;
-	return 0;
 }
 
 /*
@@ -1246,8 +1244,7 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 		/* Drain the MTP jobs against the sidecar, restore the main fd, and close. */
 		if(flushjobs() < 0)
 			return -1;
-		if(mtprepointrestore() < 0)
-			return -1;
+		mtprepointrestore();
 		close(mtpsidecarfd);
 		mtpsidecarfd = -1;
 	}

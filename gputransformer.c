@@ -453,20 +453,28 @@ moerouterhook(void *arg, int phase)
 	}
 }
 
+static int
+gpuq8stride(vlong dim)
+{
+	int bstride = 0;
+
+	actprepkind(Q8_K64, dim, &bstride);
+	if(bstride == 0)
+		bstride = (int)(((dim + 127) >> 7) * (vlong)sizeof(V3XAct));
+	return bstride;
+}
+
 static void
 gpulayerstep(AISession *s, LayerWeights *lw, int layer, int fidx, int lidx, int ismtp, int tid, int nactive, int *localsense)
 {
 	AI *ai = s->ai;
 	AIRunState *st = &s->state;
 	vlong dim = ai->dmodel;
-	int cnt = pool.ntokens, bstride = 0, hasshared;
+	int cnt = pool.ntokens, bstride = gpuq8stride(dim), hasshared;
 	uchar *xbq8 = st->xbq8;
 	MoeHook mh;
 
 	assert(cnt <= MOE_CHUNK);
-	actprepkind(Q8_K64, dim, &bstride);
-	if(bstride == 0)
-		bstride = (int)(((dim + 127) >> 7) * (vlong)sizeof(V3XAct));
 	hasshared = (lw->sharedw1.gpuid > 0 && lw->sharedw3.gpuid > 0 && lw->shared_w2.gpuid > 0);
 	mh.s = s;
 	mh.layer = ismtp ? (int)ai->nlayers + layer : layer;
@@ -553,17 +561,6 @@ gpufinalstep(AISession *s, int tid, int nactive, int *localsense)
 		pool.logitsout = (float*)st->logits.data;
 	}
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].synccls);
-}
-
-static int
-gpuq8stride(vlong dim)
-{
-	int bstride = 0;
-
-	actprepkind(Q8_K64, dim, &bstride);
-	if(bstride == 0)
-		bstride = (int)(((dim + 127) >> 7) * (vlong)sizeof(V3XAct));
-	return bstride;
 }
 
 static void

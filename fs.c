@@ -497,11 +497,6 @@ srvrespproc(void *arg)
 		}
 
 		w = sr->head;
-		if(w == nil){
-			qunlock(&sr->lk);
-			free(sr);
-			return;
-		}
 		sr->head = w->next;
 		if(sr->head == nil)
 			sr->tail = nil;
