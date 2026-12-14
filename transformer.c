@@ -939,7 +939,7 @@ transformerstep(int tid, int nactive)
 	clsstep(s, (float*)st->logits.data, &xblast, 1, tid, nactive, &localsense);
 }
 
-static void*
+void*
 embedrow(AI *ai, u32int tok)
 {
 	vlong rowbytes = tensorbytes(ai->tokenembeddingtable.kind, 1, ai->dmodel);

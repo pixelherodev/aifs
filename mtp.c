@@ -711,6 +711,106 @@ mtpdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 	return ndraft;
 }
 
+static int
+dflashselect(AISession *s, u32int *tok, SampleDist *qdist, int npred, float *predh, float *topkv, int *topki)
+{
+	AI *ai = s->ai;
+	DFlashModel *df = ai->dflash;
+	int dim = (int)df->dmodel, rank = (int)df->selector_rank, selk = (int)df->selector_top_k;
+	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
+	float temp = s->config.°, selh[512], predrow[512], succrow[512], scores[DFLASH_MAX_TOPK];
+	vlong pbytes = tensorbytes(df->sel_pred.kind, 1, rank);
+	vlong sbytes = tensorbytes(df->sel_succ.kind, 1, rank);
+	SampleCand heap[DFLASH_MAX_TOPK];
+	int e, c, r;
+
+	assert(selk > 0 && selk <= DFLASH_MAX_TOPK && rank > 0 && rank <= 512);
+	assert(npred > 0 && npred < DFLASH_MAX_BLK);
+
+	for(e = 0; e < npred; e++){
+		Tensor hv = tensorvec(predh + (vlong)e * dim, F32, dim);
+		Tensor ov = tensorvec(selh, F32, rank);
+		u32int predid = tok[e], dtok;
+
+		topkfromcands(topkv + e * 256, topki + e * 256, 256, heap, selk);
+		gemv(&ov, &df->sel_hproj, &hv);
+		tensorcopyf32(predrow, (uchar*)df->sel_pred.data + (vlong)predid * pbytes, df->sel_pred.kind, rank);
+		for(r = 0; r < rank; r++)
+			predrow[r] *= selh[r];
+
+		for(c = 0; c < selk; c++){
+			float dot = 0.0f;
+			tensorcopyf32(succrow, (uchar*)df->sel_succ.data + (vlong)heap[c].id * sbytes, df->sel_succ.kind, rank);
+			for(r = 0; r < rank; r++)
+				dot += predrow[r] * succrow[r];
+			scores[c] = heap[c].v + dot;
+		}
+
+		if(!stochastic){
+			int best = 0;
+			for(c = 1; c < selk; c++)
+				if(scores[c] > scores[best])
+					best = c;
+			dtok = heap[best].id;
+		} else {
+			float maxs = scores[0], invtemp = 1.0f / temp, sum = 0.0f, inv;
+			for(c = 1; c < selk; c++)
+				if(scores[c] > maxs)
+					maxs = scores[c];
+			qdist[e].n = selk;
+			for(c = 0; c < selk; c++){
+				float p = (float)exp((double)((scores[c] - maxs) * invtemp));
+				qdist[e].c[c].id = heap[c].id;
+				qdist[e].c[c].v = p;
+				sum += p;
+			}
+			inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+			for(c = 0; c < selk; c++)
+				qdist[e].c[c].v *= inv;
+			dtok = distsample(s, &qdist[e]);
+		}
+		tok[1 + e] = dtok;
+		if(dtok == ai->eos || dtok == ai->imend)
+			return e + 1;
+	}
+	return npred;
+}
+
+static int
+dflashdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
+{
+	AI *ai = s->ai;
+	DFlashModel *df = ai->dflash;
+	int blk = k + 1, dim = (int)ai->dmodel, t, ndraft;
+	float *xembed, *predh, *topkv;
+	int *topki;
+
+	assert(df != nil && blk >= 2 && blk <= DFLASH_MAX_BLK);
+	xembed = malloc((ulong)((vlong)blk * dim * sizeof(float)));
+	predh = malloc((ulong)((vlong)k * dim * sizeof(float)));
+	topkv = malloc((ulong)((vlong)k * 256 * sizeof(float)));
+	topki = malloc((ulong)((vlong)k * 256 * sizeof(int)));
+	if(xembed == nil || predh == nil || topkv == nil || topki == nil){
+		free(xembed);
+		free(predh);
+		free(topkv);
+		free(topki);
+		return -1;
+	}
+	tensorcopyf32(xembed, embedrow(ai, tok[0]), ai->tokenembeddingtable.kind, dim);
+	for(t = 1; t < blk; t++)
+		tensorcopyf32(xembed + (vlong)t * dim, embedrow(ai, df->mask_token_id), ai->tokenembeddingtable.kind, dim);
+
+	gpu.dflashdraft(s, xembed, (int)s->pos, blk, predh, topkv, topki);
+	ndraft = dflashselect(s, tok, qdist, k, predh, topkv, topki);
+
+	free(xembed);
+	free(predh);
+	free(topkv);
+	free(topki);
+	return ndraft;
+}
+
 static void
 gdnrollback(AISession *s, int ncommit)
 {
@@ -816,8 +916,10 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft)
 		gdnrollback(s, ncommit);
 
 	hsrc = (ai->arch == AQWEN4) ? (float*)s->state.hcx.data : (float*)s->state.xb.data;
-	memmove(s->mtp_h, hsrc + (vlong)ncommit * hdim, (ulong)hdim * sizeof(float));
-	s->mtp_h_valid = 1;
+	if(ai->mtp_nlayers > 0 && s->mtp_h != nil){
+		memmove(s->mtp_h, hsrc + (vlong)ncommit * hdim, (ulong)hdim * sizeof(float));
+		s->mtp_h_valid = 1;
+	}
 	if(usegpuarg){
 		if(!hiteos && !s->mtp_has_pending){
 			s->mtp_pending_tok = (u32int)pool.gpuargmaxout[ncommit];
@@ -832,7 +934,10 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft)
 		memmove(s->state.logits.data, s->verify_logits + (vlong)ncommit * ai->nvocab, (ulong)((vlong)ai->nvocab * sizeof(float)));
 	}
 
-	if(ncommit > 0){
+	if(ai->dflash != nil && gpu.dflashctx != nil){
+		gpu.dflashctx(s, (int)s->pos, 1 + ncommit);
+		s->dflash_ctx_pos = (int)s->pos + 1 + ncommit;
+	} else if(ai->mtp_nlayers > 0 && ncommit > 0){
 		href = malloc((ulong)((vlong)ncommit * hdim * sizeof(float)));
 		if(href != nil){
 			memmove(href, hsrc, (ulong)((vlong)ncommit * hdim * sizeof(float)));
@@ -852,14 +957,16 @@ aistep(AISession *s)
 	AI *ai = s->ai;
 	u32int tok[MTP_MAX_DRAFT + 1];
 	SampleDist qdist[MTP_MAX_DRAFT];
-	int usemtp, k, ndraft;
+	int usedflash, usemtp, usespec, k, ndraft;
 
 	assert(s != nil && s->pos > 0 && s->pos < ai->maxseq);
 	if(s->mtp_qhead < s->mtp_qtail)
 		return (vlong)s->mtp_queue[s->mtp_qhead++];
 
-	usemtp = (ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid);
-	tok[0] = (usemtp && s->mtp_has_pending) ? s->mtp_pending_tok : aisample(s);
+	usedflash = (ai->dflash != nil && s->mtp_k > 0 && gpu.dflashready != nil && gpu.dflashready(s));
+	usemtp = (!usedflash && ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid);
+	usespec = usedflash || usemtp;
+	tok[0] = (usespec && s->mtp_has_pending) ? s->mtp_pending_tok : aisample(s);
 	s->mtp_has_pending = 0;
 	if(tok[0] == ai->eos || tok[0] == ai->imend)
 		return (vlong)tok[0];
@@ -867,7 +974,9 @@ aistep(AISession *s)
 	if(usemtp && indraftgap(ai, s->draftvocab, tok[0]))
 		s->mtpbypass = 1;
 
-	k = usemtp ? s->mtp_k : 0;
+	k = usespec ? s->mtp_k : 0;
+	if(usedflash && k > (int)ai->dflash->block_size - 1)
+		k = (int)ai->dflash->block_size - 1;
 	if(k > MTP_MAX_DRAFT)
 		k = MTP_MAX_DRAFT;
 	if((int)(s->pos + 1 + k) > (int)ai->maxseq)
@@ -881,7 +990,7 @@ aistep(AISession *s)
 		return (vlong)tok[0];
 	}
 
-	ndraft = mtpdraft(s, tok, qdist, k);
+	ndraft = usedflash ? dflashdraft(s, tok, qdist, k) : mtpdraft(s, tok, qdist, k);
 	if(ndraft < 0 || mtpverifycommit(s, tok, qdist, ndraft) < 0)
 		return -1;
 	return (vlong)tok[0];

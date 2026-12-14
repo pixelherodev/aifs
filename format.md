@@ -160,8 +160,9 @@ the same 64-byte-header format as the main file:
 * version uint32 set to 1
 * mtp_nlayers, arch, dmodel, nvocab, nexperts, nexperts_used uint32 (the last five
   are cross-checked against the main model)
-* drafter_type uint32 (0 = MTP; reserved for future drafters such as DFlash2;
-  nonzero values are rejected)
+* drafter_type uint32 (0 = MTP, 1 = DFlash2; other values are rejected)
+* When `drafter_type == 1` (DFlash2), additional header fields immediately follow:
+  `dff, nheads, nkvheads, dhead, sliding_window, block_size, mask_token_id, conv_k, conv_group_size, selector_rank, selector_top_k, ntargetlayers, is_causal` (13 uint32), `rope_theta, rmsnorm_eps` (2 float32 bits), and `target_layer_ids[16]` (16 uint32). Tensors follow in order: 6 global (`fc`, `hidden_norm`, `norm`, `sel_hproj`, `sel_pred`, `sel_succ`) then `nlayers * 15` per-layer (`input_norm`, `attn_conv_base`, `attn_conv_proj`, `wq`, `wk`, `wv`, `wo`, `q_norm`, `k_norm`, `post_attn_norm`, `mlp_conv_base`, `mlp_conv_proj`, `w1`, `w3`, `w2`).
 * padding to 4096 bytes
 
 Tensor sequence: `mtp.pre_fc_norm_embedding`, `mtp.pre_fc_norm_hidden`, then for

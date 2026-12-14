@@ -2443,12 +2443,181 @@ pleemit(void)
 	print("done in %.1fs -> %s\n", (double)(nsec() - t0) / 1e9, pleout);
 }
 
+static u32int
+f32bits(float f)
+{
+	u32int u;
+	memmove(&u, &f, sizeof(u));
+	return u;
+}
+
+static u32int
+dfgetu32(JSON *j, char *key, u32int def)
+{
+	JSON *v = jsonbyname(j, key);
+	return (v != nil && v->t == JSONNumber) ? (u32int)v->n : def;
+}
+
+static float
+dfgetf32(JSON *j, char *key, float def)
+{
+	JSON *v = jsonbyname(j, key);
+	return (v != nil && v->t == JSONNumber) ? (float)v->n : def;
+}
+
+static void
+dfpush(int q, int layer, char *fmt, ...)
+{
+	va_list arg;
+	char buf[256];
+	STTensor *stt;
+
+	va_start(arg, fmt);
+	vsnprint(buf, sizeof buf, fmt, arg);
+	va_end(arg);
+
+	stt = checktensor("%s", buf);
+	if(stt->ndim == 3){
+		/* Flatten [2, taps, hidden] base_kernel into 2D [2*taps, hidden]. */
+		stt->shape[0] = stt->shape[0] * stt->shape[1];
+		stt->shape[1] = stt->shape[2];
+		stt->ndim = 2;
+	}
+	jobpush(q, layer, stt);
+}
+
+static int
+dflashmaybeconvert(void)
+{
+	JSON *j, *archs, *dfc, *tids;
+	JSONEl *e;
+	int isdf2 = 0, wq;
+	u32int nlayers, dmodel, dff, nvocab, nheads, nkvheads, dhead;
+	u32int swin, blk, maskid, convk, convgrp, selrank, seltopk, iscausal;
+	u32int ntids = 0, targetids[DFLASH_MAX_TAPS], l, i;
+	float ropeth, eps;
+	uchar hdr[4096], *p;
+	char path[512];
+	OutBuf dfob;
+
+	jsonfileload("config", &j);
+	archs = jsonbyname(j, "architectures");
+	if(archs != nil && archs->t == JSONArray){
+		for(e = archs->first; e != nil; e = e->next){
+			if(e->val->t == JSONString && strcmp(e->val->s, "DFlash2DraftModel") == 0)
+				isdf2 = 1;
+		}
+	}
+	if(!isdf2){
+		jsonfree(j);
+		return 0;
+	}
+
+	expect(mtpsidecar != nil, "DFlash2 conversion requires -S <out.mtp>");
+	nlayers = dfgetu32(j, "num_hidden_layers", 0);
+	dmodel = dfgetu32(j, "hidden_size", 0);
+	dff = dfgetu32(j, "intermediate_size", 0);
+	nvocab = dfgetu32(j, "vocab_size", 0);
+	nheads = dfgetu32(j, "num_attention_heads", 0);
+	nkvheads = dfgetu32(j, "num_key_value_heads", 0);
+	dhead = dfgetu32(j, "head_dim", nheads > 0 ? dmodel / nheads : 0);
+	swin = dfgetu32(j, "sliding_window", 2048);
+	ropeth = dfgetf32(j, "rope_theta", 10000000.0f);
+	eps = dfgetf32(j, "rms_norm_eps", 1e-6f);
+	iscausal = 1;
+	{
+		JSON *cv = jsonbyname(j, "is_causal");
+		if(cv != nil && cv->t == JSONBool)
+			iscausal = (u32int)cv->n;
+	}
+	dfc = jsonbyname(j, "dflash_config");
+	expect(dfc != nil && dfc->t == JSONObject, "DFlash2 config.json missing dflash_config");
+	blk = dfgetu32(dfc, "block_size", 8);
+	maskid = dfgetu32(dfc, "mask_token_id", 0);
+	convk = dfgetu32(dfc, "conv_kernel_size", 2);
+	convgrp = dfgetu32(dfc, "conv_group_size", 16);
+	selrank = dfgetu32(dfc, "selector_rank", 256);
+	seltopk = dfgetu32(dfc, "selector_top_k", 16);
+	memset(targetids, 0, sizeof(targetids));
+	tids = jsonbyname(dfc, "target_layer_ids");
+	expect(tids != nil && tids->t == JSONArray, "DFlash2 missing target_layer_ids");
+	for(e = tids->first; e != nil; e = e->next){
+		expect(ntids < DFLASH_MAX_TAPS, "too many DFlash2 target_layer_ids");
+		expect(e->val->t == JSONNumber, "non-numeric target_layer_id");
+		targetids[ntids++] = (u32int)e->val->n;
+	}
+	jsonfree(j);
+
+	expect(nlayers > 0 && dmodel > 0 && dff > 0 && nvocab > 0 && nheads > 0 && nkvheads > 0 && dhead > 0,
+		"invalid DFlash2 dimensions");
+	expect(blk >= 2 && blk <= DFLASH_MAX_BLK && seltopk >= 1 && seltopk <= DFLASH_MAX_TOPK,
+		"invalid DFlash2 block/selector config");
+
+	v3lutsinit();
+	safetensorsinit();
+
+	if(mtpsidecar[0] == '/' || mtpsidecar[0] == '.')
+		snprint(path, sizeof path, "%s", mtpsidecar);
+	else
+		snprint(path, sizeof path, "/lib/ai/model/%s", mtpsidecar);
+	mtpoutfd = create(path, OWRITE, 0666);
+	expect(mtpoutfd >= 0, "unable to create DFlash2 sidecar %s: %r", path);
+
+	memset(hdr, 0, sizeof hdr);
+	p = hdr;
+	memmove(p, "NOAM", 4); p += 4;
+	putu32s(&p, 8, 1U, nlayers, 0U, dmodel, nvocab, 0U, 0U, (u32int)DRAFTER_DFLASH2);
+	putu32s(&p, 15, dff, nheads, nkvheads, dhead, swin, blk, maskid, convk, convgrp,
+		selrank, seltopk, ntids, iscausal, f32bits(ropeth), f32bits(eps));
+	for(i = 0; i < DFLASH_MAX_TAPS; i++)
+		putu32s(&p, 1, targetids[i]);
+	expect(write(mtpoutfd, hdr, sizeof hdr) == sizeof hdr, "DFlash2 header write failed: %r");
+
+	wq = (quantmode == QMODEFIXED) ? quantkind : Q8_K64;
+	print("DFlash2 sidecar: %s (%ud layers, d=%ud, dff=%ud, blk=%ud, swin=%ud, taps=%ud, quant=%d)\n",
+		path, nlayers, dmodel, dff, blk, swin, ntids, wq);
+
+	epool.njobs = 0;
+	dfpush(wq, -1, "fc.weight");
+	dfpush(F32, -1, "hidden_norm.weight");
+	dfpush(F32, -1, "norm.weight");
+	dfpush(F32, -1, "candidate_selector.hidden_projection.weight");
+	dfpush(BF16, -1, "candidate_selector.predecessor_codebook");
+	dfpush(BF16, -1, "candidate_selector.successor_codebook");
+	for(l = 0; l < nlayers; l++){
+		dfpush(F32, (int)l, "layers.%ud.input_layernorm.weight", l);
+		dfpush(F32, (int)l, "layers.%ud.attention_conv.base_kernel", l);
+		dfpush(wq,  (int)l, "layers.%ud.attention_conv.kernel_projection.weight", l);
+		dfpush(wq,  (int)l, "layers.%ud.self_attn.q_proj.weight", l);
+		dfpush(wq,  (int)l, "layers.%ud.self_attn.k_proj.weight", l);
+		dfpush(wq,  (int)l, "layers.%ud.self_attn.v_proj.weight", l);
+		dfpush(wq,  (int)l, "layers.%ud.self_attn.o_proj.weight", l);
+		dfpush(F32, (int)l, "layers.%ud.self_attn.q_norm.weight", l);
+		dfpush(F32, (int)l, "layers.%ud.self_attn.k_norm.weight", l);
+		dfpush(F32, (int)l, "layers.%ud.post_attention_layernorm.weight", l);
+		dfpush(F32, (int)l, "layers.%ud.mlp_conv.base_kernel", l);
+		dfpush(wq,  (int)l, "layers.%ud.mlp_conv.kernel_projection.weight", l);
+		dfpush(wq,  (int)l, "layers.%ud.mlp.gate_proj.weight", l);
+		dfpush(wq,  (int)l, "layers.%ud.mlp.up_proj.weight", l);
+		dfpush(wq,  (int)l, "layers.%ud.mlp.down_proj.weight", l);
+	}
+
+	memset(&dfob, 0, sizeof dfob);
+	dfob.fd = mtpoutfd;
+	emitall(&dfob);
+	close(mtpoutfd);
+	quantstatsprint();
+	return 1;
+}
+
 int mainstacksize = 1024*1024;
 void
 threadmain(int argc, char **argv)
 {
 	argparse(argc, argv);
 	inpathresolve();
+	if(dflashmaybeconvert())
+		threadexitsall(nil);
 	modelinit();
 	configparse();
 	configvalidate();

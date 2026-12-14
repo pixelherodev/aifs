@@ -156,7 +156,7 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 		}
 	}
 
-	if(ai->mtp_nlayers > 0 && mtpalloc(s, usesbrk) < 0)
+	if((ai->mtp_nlayers > 0 || ai->dflash != nil) && mtpalloc(s, usesbrk) < 0)
 		return -1;
 	return 0;
 }
@@ -176,6 +176,7 @@ aisessionreset(AISession *s)
 	s->pos = 0;
 	rngseed(s);
 	s->mtp_pos = 0;
+	s->dflash_ctx_pos = 0;
 	s->mtp_h_valid = 0;
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;
@@ -254,8 +255,26 @@ mtpalloc(AISession *s, int usesbrk)
 	void *mkptr, *mvptr;
 
 	ai = s->ai;
-	if(ai->mtp_nlayers <= 0)
+	if(ai->mtp_nlayers <= 0 && ai->dflash == nil)
 		return 0;
+
+	if(ai->dflash != nil && ai->mtp_nlayers <= 0){
+		int dk = (int)ai->dflash->block_size - 1;
+		if(dk > MTP_MAX_DRAFT)
+			dk = MTP_MAX_DRAFT;
+		s->mtp_k = dk;
+		s->mtp_fixed = 1;
+		s->draftvocab = 0;
+		s->mtpbypass = 0;
+		s->mtp_ema_acc = 0.7f;
+		s->dflash_ctx_pos = 0;
+		s->verify_logits = bufalloc((vlong)(MTP_MAX_DRAFT + 1) * ai->nvocab * sizeof(float), usesbrk, nil);
+		if(s->verify_logits == nil){
+			werrstr("OOM allocating DFlash2 verify logits");
+			return -1;
+		}
+		return 0;
+	}
 
 	s->mtp_k = 7;
 	s->mtp_fixed = 0;

@@ -95,6 +95,7 @@ void plelookup(AISession *s, u32int *tokens, int ntokens, int verify, int tid, i
 void plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense);
 void fullattnlayerstep(AISession *s, LayerWeights *lw, Tensor *kcache, Tensor *vcache, vlong loff, int fidx, int tid, int nactive, int *localsense);
 void clsstep(AISession *s, float *logits, Tensor *xb, int ntokens, int tid, int nactive, int *localsense);
+void* embedrow(AI *ai, u32int tok);
 void embedandrun(AISession *s, u32int *tokens, int ntokens, int startpos);
 void mtpstep(int tid, int nactive);
 #ifdef USE_GPU

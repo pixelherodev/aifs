@@ -1153,8 +1153,76 @@ loadmtpsidecar(AI *ai, char *sidecar){
 		close(sfd);
 		return -1;
 	}
-	if(draftertype != 0){
-		werrstr("unsupported drafter type %ud in %s (0 = MTP)", draftertype, path);
+	if(draftertype == DRAFTER_DFLASH2){
+		DFlashModel *df;
+		u32int i, rbits, ebits;
+		if(dmodel != ai->dmodel || nvocab != ai->nvocab){
+			werrstr("DFlash2 sidecar %s does not match model (dmodel %ud/%ud nvocab %ud/%ud)",
+				path, dmodel, ai->dmodel, nvocab, ai->nvocab);
+			close(sfd);
+			return -1;
+		}
+		if(mtpnlayers == 0){
+			werrstr("DFlash2 sidecar %s declares 0 layers", path);
+			close(sfd);
+			return -1;
+		}
+		df = sbrk64(sizeof(DFlashModel));
+		if(df == (void*)-1){
+			werrstr("sbrk64 failed for DFlashModel");
+			close(sfd);
+			return -1;
+		}
+		memset(df, 0, sizeof(*df));
+		df->nlayers        = mtpnlayers;
+		df->dmodel         = dmodel;
+		df->dff            = r32(&ptr);
+		df->nheads         = r32(&ptr);
+		df->nkvheads       = r32(&ptr);
+		df->dhead          = r32(&ptr);
+		df->sliding_window = r32(&ptr);
+		df->block_size     = r32(&ptr);
+		df->mask_token_id  = r32(&ptr);
+		df->conv_k         = r32(&ptr);
+		df->conv_group_size = r32(&ptr);
+		df->selector_rank  = r32(&ptr);
+		df->selector_top_k = r32(&ptr);
+		df->ntargetlayers  = r32(&ptr);
+		df->is_causal      = r32(&ptr);
+		rbits              = r32(&ptr);
+		ebits              = r32(&ptr);
+		memmove(&df->rope_theta, &rbits, sizeof(float));
+		memmove(&df->rmsnorm_eps, &ebits, sizeof(float));
+		if(df->ntargetlayers == 0 || df->ntargetlayers > DFLASH_MAX_TAPS
+		|| df->block_size < 2 || df->block_size > DFLASH_MAX_BLK
+		|| df->selector_top_k == 0 || df->selector_top_k > DFLASH_MAX_TOPK){
+			werrstr("invalid DFlash2 sidecar parameters in %s", path);
+			close(sfd);
+			return -1;
+		}
+		for(i = 0; i < DFLASH_MAX_TAPS; i++)
+			df->target_layer_ids[i] = r32(&ptr);
+		for(i = 0; i < df->ntargetlayers; i++){
+			if(df->target_layer_ids[i] + 1 >= ai->nlayers){
+				werrstr("DFlash2 target_layer_id %ud out of range (nlayers=%ud)",
+					df->target_layer_ids[i], ai->nlayers);
+				close(sfd);
+				return -1;
+			}
+		}
+		mtpsidecarsz = seek(sfd, 0, 2);
+		if(mtpsidecarsz < 4096){
+			werrstr("DFlash2 sidecar %s too small (%lld bytes)", path, mtpsidecarsz);
+			close(sfd);
+			return -1;
+		}
+		ai->dflash     = df;
+		mtpsidecarpath = path;
+		mtpsidecarfd   = sfd;
+		return 0;
+	}
+	if(draftertype != DRAFTER_MTP){
+		werrstr("unsupported drafter type %ud in %s (0 = MTP, 1 = DFlash2)", draftertype, path);
 		close(sfd);
 		return -1;
 	}
@@ -1218,6 +1286,48 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 		 * swaps loadctx onto the sidecar fd at foff 4096 (header only, no vocab). */
 		if(mtprepointbegin(mtpsidecarfd) < 0)
 			return -1;
+		if(ai->dflash != nil){
+			DFlashModel *df = ai->dflash;
+			u32int l;
+			TensorSpec dfhdr[] = {
+				{ &df->fc,          SHARD_NONE | SHARD_GPU },
+				{ &df->hidden_norm, SHARD_NONE },
+				{ &df->norm,        SHARD_NONE },
+				{ &df->sel_hproj,   SHARD_NONE },
+				{ &df->sel_pred,    SHARD_NONE },
+				{ &df->sel_succ,    SHARD_NONE },
+			};
+			if(readspecs(dfhdr, nelem(dfhdr)) < 0)
+				return -1;
+			df->layers = sbrk64((vlong)df->nlayers * sizeof(DFlashLayer));
+			if(df->layers == (void*)-1){
+				werrstr("sbrk64 failed for DFlashLayer");
+				return -1;
+			}
+			memset(df->layers, 0, (ulong)((vlong)df->nlayers * sizeof(DFlashLayer)));
+			for(l = 0; l < df->nlayers; l++){
+				DFlashLayer *dl = &df->layers[l];
+				TensorSpec dfl[] = {
+					{ &dl->input_norm,     SHARD_NONE },
+					{ &dl->attn_conv_base, SHARD_NONE },
+					{ &dl->attn_conv_proj, SHARD_NONE | SHARD_GPU },
+					{ &dl->wq,             SHARD_NONE | SHARD_GPU },
+					{ &dl->wk,             SHARD_NONE | SHARD_GPU },
+					{ &dl->wv,             SHARD_NONE | SHARD_GPU },
+					{ &dl->wo,             SHARD_NONE | SHARD_GPU },
+					{ &dl->q_norm,         SHARD_NONE },
+					{ &dl->k_norm,         SHARD_NONE },
+					{ &dl->post_attn_norm, SHARD_NONE },
+					{ &dl->mlp_conv_base,  SHARD_NONE },
+					{ &dl->mlp_conv_proj,  SHARD_NONE | SHARD_GPU },
+					{ &dl->w1,             SHARD_NONE | SHARD_GPU },
+					{ &dl->w3,             SHARD_NONE | SHARD_GPU },
+					{ &dl->w2,             SHARD_NONE | SHARD_GPU },
+				};
+				if(readspecs(dfl, nelem(dfl)) < 0)
+					return -1;
+			}
+		} else {
 		if(ai->arch == AQWEN4){
 			TensorSpec mtphdr[] = {
 				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
@@ -1241,6 +1351,7 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 		}
 		if(loadlayers(ai, &ai->mtp_layers, (int)ai->mtp_nlayers, 1, hasbias, hasqknorm) < 0)
 			return -1;
+		}
 		/* Drain the MTP jobs against the sidecar, restore the main fd, and close. */
 		if(flushjobs() < 0)
 			return -1;

@@ -552,6 +552,10 @@ threadmain(int argc, char **argv)
 	if(model.mtp_nlayers > 0)
 		fprint(2, "MTP                    : %ud layers, draft=%d, vocab=%d (spec=%ud..%ud)\n",
 			model.mtp_nlayers, session.mtp_k, session.draftvocab, model.specstart, model.nvocab);
+	if(model.dflash != nil)
+		fprint(2, "DFlash2                : %ud layers, block=%ud, draft=%d, swin=%ud, taps=%ud\n",
+			model.dflash->nlayers, model.dflash->block_size, session.mtp_k,
+			model.dflash->sliding_window, model.dflash->ntargetlayers);
 	if(gpu.active != nil && gpu.active()){
 		vlong vram = 0;
 		int ngpu = 0;

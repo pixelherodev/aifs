@@ -141,3 +141,27 @@ void gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax,
 void gpugemv1(float *out, long long outstride, int gpuid, void *xq8, int xq8stride, int ntok);
 void gpumtpfcq4(int embid, int hidid, float *xb, float *hcnorm, int ntok);
 void gpucls(float *logits, int nvocab, int gpuid, void *xq8, int xq8stride, int ntok, int r0a, int r1a, int r0b, int r1b);
+
+typedef struct GpuDFlashLayerCfg GpuDFlashLayerCfg;
+struct GpuDFlashLayerCfg {
+	int input_norm, attn_conv_base, attn_conv_proj;
+	int wq, wk, wv, wo, q_norm, k_norm;
+	int post_attn_norm, mlp_conv_base, mlp_conv_proj;
+	int w1, w3, w2;
+};
+
+typedef struct GpuDFlashCfg GpuDFlashCfg;
+struct GpuDFlashCfg {
+	int nlayers, dmodel, dff, nheads, nkvheads, dhead;
+	int sliding_window, block_size, conv_k, conv_group_size;
+	int ntargetlayers, is_causal;
+	float rope_theta, rmsnorm_eps;
+	int target_layer_ids[16];
+	int fc, hidden_norm, norm;
+};
+
+void gpudflashinit(GpuDFlashCfg *cfg);
+void gpudflashlayerreg(int layer, GpuDFlashLayerCfg *lc);
+int gpudflashready(void);
+void gpudflashctx(int sessid, int startpos, int ntok);
+void gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki);

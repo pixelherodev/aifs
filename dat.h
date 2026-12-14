@@ -26,6 +26,17 @@ typedef struct V3ActLut V3ActLut;
 #define PREFILLABORT -2	/* aiprefill: stop requested between chunks; not a failure */
 
 enum {
+	DRAFTER_MTP = 0,
+	DRAFTER_DFLASH2 = 1,
+	DFLASH_MAX_TAPS = 16,
+	DFLASH_MAX_BLK = 16,
+	DFLASH_MAX_TOPK = 32,
+};
+
+typedef struct DFlashLayer DFlashLayer;
+typedef struct DFlashModel DFlashModel;
+
+enum {
 	MAXTHREADS = 32,
 };
 
@@ -104,6 +115,37 @@ struct LayerWeights {
 	Tensor shared_gate, sharedw1, sharedw3, shared_w2;
 };
 
+struct DFlashLayer {
+	Tensor input_norm;
+	Tensor attn_conv_base;
+	Tensor attn_conv_proj;
+	Tensor wq, wk, wv, wo;
+	Tensor q_norm, k_norm;
+	Tensor post_attn_norm;
+	Tensor mlp_conv_base;
+	Tensor mlp_conv_proj;
+	Tensor w1, w3, w2;
+};
+
+struct DFlashModel {
+	u32int nlayers;
+	u32int dmodel, dff, nheads, nkvheads, dhead;
+	u32int sliding_window, block_size, mask_token_id;
+	u32int conv_k, conv_group_size;
+	u32int selector_rank, selector_top_k;
+	u32int ntargetlayers, is_causal;
+	float rope_theta, rmsnorm_eps;
+	u32int target_layer_ids[DFLASH_MAX_TAPS];
+
+	Tensor fc;
+	Tensor hidden_norm;
+	Tensor norm;
+	Tensor sel_hproj;
+	Tensor sel_pred;
+	Tensor sel_succ;
+	DFlashLayer *layers;
+};
+
 struct AI {
 	uchar *buf;
 	int nshards;
@@ -160,6 +202,7 @@ struct AI {
 	Tensor mtpfchidden;
 	HyperConn mtphcmix;
 	LayerWeights *mtp_layers;
+	DFlashModel *dflash;
 
 	// Precomputed on startup to improve performance. Deterministic across model fields,
 	// no need to compute it per session let alone per step!
@@ -258,6 +301,7 @@ struct AISession {
 	float *mtp_h;
 	int mtp_h_valid;
 	int mtp_pos;
+	int dflash_ctx_pos;
 	int mtp_k;
 	int mtp_fixed;
 	int draftvocab;
@@ -603,6 +647,9 @@ struct GpuOps {
 	int  (*forward)(AISession *s, int tid, int nactive, int *localsense);
 	int  (*mtpfc)(AISession *s, int tid, int nactive, int *localsense);
 	int  (*mtp)(AISession *s, int tid, int nactive, int *localsense);
+	int  (*dflashready)(AISession *s);
+	void (*dflashctx)(AISession *s, int startpos, int ntok);
+	void (*dflashdraft)(AISession *s, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki);
 };
 
 extern ParallelPool pool;

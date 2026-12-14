@@ -174,6 +174,53 @@ gpumodelreg(AI *ai)
 		reglayer(0, (int)l, &ai->layers[l]);
 	for(l = 0; l < ai->mtp_nlayers; l++)
 		reglayer(1, (int)l, &ai->mtp_layers[l]);
+	if(ai->dflash != nil){
+		DFlashModel *df = ai->dflash;
+		GpuDFlashCfg dc;
+		u32int i;
+		memset(&dc, 0, sizeof(dc));
+		dc.nlayers = (int)df->nlayers;
+		dc.dmodel = (int)df->dmodel;
+		dc.dff = (int)df->dff;
+		dc.nheads = (int)df->nheads;
+		dc.nkvheads = (int)df->nkvheads;
+		dc.dhead = (int)df->dhead;
+		dc.sliding_window = (int)df->sliding_window;
+		dc.block_size = (int)df->block_size;
+		dc.conv_k = (int)df->conv_k;
+		dc.conv_group_size = (int)df->conv_group_size;
+		dc.ntargetlayers = (int)df->ntargetlayers;
+		dc.is_causal = (int)df->is_causal;
+		dc.rope_theta = df->rope_theta;
+		dc.rmsnorm_eps = df->rmsnorm_eps;
+		for(i = 0; i < df->ntargetlayers && i < 16; i++)
+			dc.target_layer_ids[i] = (int)df->target_layer_ids[i];
+		dc.fc = df->fc.gpuid;
+		dc.hidden_norm = df->hidden_norm.gpuid;
+		dc.norm = df->norm.gpuid;
+		gpudflashinit(&dc);
+		for(l = 0; l < df->nlayers; l++){
+			DFlashLayer *dl = &df->layers[l];
+			GpuDFlashLayerCfg dlc;
+			memset(&dlc, 0, sizeof(dlc));
+			dlc.input_norm = dl->input_norm.gpuid;
+			dlc.attn_conv_base = dl->attn_conv_base.gpuid;
+			dlc.attn_conv_proj = dl->attn_conv_proj.gpuid;
+			dlc.wq = dl->wq.gpuid;
+			dlc.wk = dl->wk.gpuid;
+			dlc.wv = dl->wv.gpuid;
+			dlc.wo = dl->wo.gpuid;
+			dlc.q_norm = dl->q_norm.gpuid;
+			dlc.k_norm = dl->k_norm.gpuid;
+			dlc.post_attn_norm = dl->post_attn_norm.gpuid;
+			dlc.mlp_conv_base = dl->mlp_conv_base.gpuid;
+			dlc.mlp_conv_proj = dl->mlp_conv_proj.gpuid;
+			dlc.w1 = dl->w1.gpuid;
+			dlc.w3 = dl->w3.gpuid;
+			dlc.w2 = dl->w2.gpuid;
+			gpudflashlayerreg((int)l, &dlc);
+		}
+	}
 }
 
 static void
@@ -241,6 +288,20 @@ gpuloadaux(AI *ai)
 			uploadhcaux(&ai->mtphcmix);
 		else
 			uploadaux(&ai->mtp_norm);
+	}
+	if(ai->dflash != nil){
+		DFlashModel *df = ai->dflash;
+		uploadaux(&df->hidden_norm);
+		uploadaux(&df->norm);
+		for(l = 0; l < df->nlayers; l++){
+			DFlashLayer *dl = &df->layers[l];
+			uploadaux(&dl->input_norm);
+			uploadaux(&dl->attn_conv_base);
+			uploadaux(&dl->q_norm);
+			uploadaux(&dl->k_norm);
+			uploadaux(&dl->post_attn_norm);
+			uploadaux(&dl->mlp_conv_base);
+		}
 	}
 	ropen = (vlong)ai->maxseq * (ai->ropedim / 2);
 	ai->gpuropecos = gpuuploadf32(ai->ropecos, ropen);
@@ -329,7 +390,7 @@ gpusessinit(AISession *s, int nfull, int nlinear)
 
 	if(!gpuactive() || ai->gpuropecos <= 0)
 		return;
-	s->gpusessid = gpusessioninit(nfull, s->maxseq > 0 ? s->maxseq : (int)ai->maxseq, nlinear, ai->mtp_nlayers > 0, pleconvsize(ai), s->config.kvprec);
+	s->gpusessid = gpusessioninit(nfull, s->maxseq > 0 ? s->maxseq : (int)ai->maxseq, nlinear, ai->mtp_nlayers > 0 || ai->dflash != nil, pleconvsize(ai), s->config.kvprec);
 }
 
 static void
@@ -529,6 +590,10 @@ gpufinalstep(AISession *s, int tid, int nactive, int *localsense)
 			vlong hdim = mtphdim(ai);
 			memmove(s->mtp_h, hsrc + ((vlong)(pool.ntokens - 1) * hdim), (ulong)hdim * sizeof(float));
 			s->mtp_h_valid = 1;
+		}
+		if(!pool.verify_mode && ai->dflash != nil && s->mtp_k > 0 && gpudflashready() && s->gpusessid > 0){
+			gpudflashctx(s->gpusessid, pool.startpos, pool.ntokens);
+			s->dflash_ctx_pos = pool.startpos + pool.ntokens;
 		}
 		{
 			vlong pw0 = nsec();
@@ -825,6 +890,29 @@ gputransformermtp(AISession *s, int tid, int nactive, int *localsense)
 	return 1;
 }
 
+static int
+gpudflashsessready(AISession *s)
+{
+	return s != nil && s->gpusessid > 0 && s->ai->dflash != nil && gpudflashready() && gpuspineready(s);
+}
+
+static void
+gpudflashsessctx(AISession *s, int startpos, int ntok)
+{
+	if(!gpudflashsessready(s) || ntok <= 0)
+		return;
+	gpudflashctx(s->gpusessid, startpos, ntok);
+	s->dflash_ctx_pos = startpos + ntok;
+}
+
+static void
+gpudflashsessdraft(AISession *s, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki)
+{
+	if(!gpudflashsessready(s))
+		return;
+	gpudflashdraft(s->gpusessid, xembed, ctxpos, blk, predhout, topkv, topki);
+}
+
 void
 gputransformerinit(void)
 {
@@ -853,4 +941,7 @@ gputransformerinit(void)
 	gpu.forward = gputransformerforward;
 	gpu.mtpfc = gputransformermtpfc;
 	gpu.mtp = gputransformermtp;
+	gpu.dflashready = gpudflashsessready;
+	gpu.dflashctx = gpudflashsessctx;
+	gpu.dflashdraft = gpudflashsessdraft;
 }
