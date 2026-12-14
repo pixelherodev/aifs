@@ -2691,6 +2691,26 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 			};
 			cllaunch(kmoegatef32, "moegatef32", 2, gsz, lsz, a, 8, NULL);
 		}
+		int bounceq8 = 0;
+		if(xbq8out != NULL){
+			cl_event evq8 = NULL;
+			if(ntok == 1 || (size_t)xbq8stride == q8row){
+				err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, 0, q8tot, xbq8out, 0, NULL, gpuprof.active ? &evq8 : NULL);
+			} else {
+				ensurehostx(q8tot);
+				bounceq8 = 1;
+				err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, 0, q8tot, host_xbuf, 0, NULL, gpuprof.active ? &evq8 : NULL);
+			}
+			if(evq8 != NULL){
+				gpuprofpush(evq8, GPROFXFER);
+				clReleaseEvent(evq8);
+			}
+			if(err != CL_SUCCESS){
+				gpuwarn("finishffnprep read xbq8 piggyback", err);
+				pthread_mutex_unlock(&gpulock);
+				return;
+			}
+		}
 		err = clEnqueueReadBuffer(gpuq, devmoelogits.mem, CL_FALSE, 0, lbytes, logitsout, 0, NULL, &evread);
 		if(err != CL_SUCCESS){
 			gpuwarn("finishffnprep read moelogits", err);
@@ -2709,6 +2729,11 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		clReleaseEvent(evread);
 		if(err != CL_SUCCESS)
 			gpuwarn("finishffnprep router wait", err);
+		if(bounceq8){
+			int t;
+			for(t = 0; t < ntok; t++)
+				memcpy((unsigned char*)xbq8out + (size_t)t * (size_t)xbq8stride, host_xbuf + (size_t)t * q8row, q8row);
+		}
 		return;
 	}
 

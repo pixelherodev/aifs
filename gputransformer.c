@@ -664,12 +664,15 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 	mh.cnt = cnt;
 	mh.hashot = 0;
 
+	int dummy, needxb = (actprepkind(lw->ew1[0].kind, dim, &dummy) != ACT_V3Q8);
+	int prefq8 = (!needxb && cnt <= 16);
+
 	w0 = nsec();
 	cycles(&t0);
 	if(lw->type == LAYER_LINEAR_ATTN)
-		gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, nil, nil, 0, (float*)st->moe_logits.data);
+		gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
 	else
-		gpuattnlayer(s->gpusessid, layer, fidx, ismtp, pool.startpos, cnt, pool.verify_mode && !ismtp, nil, nil, 0, (float*)st->moe_logits.data);
+		gpuattnlayer(s->gpusessid, layer, fidx, ismtp, pool.startpos, cnt, pool.verify_mode && !ismtp, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
 	cycles(&t1);
 	pool.metrics[0].cyclesgpu += (t1 - t0);
 	metricstep(0, lw->type == LAYER_LINEAR_ATTN ? M_GPUGDN : M_GPUATTN, s, lw, &w0, 0);
@@ -688,10 +691,11 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 	pool.wall.router += nsec() - w0;
 	moerouterhook(&mh, 0);
 	if(st->moe_nu > 0){
-		int dummy, needxb = (actprepkind(lw->ew1[0].kind, dim, &dummy) != ACT_V3Q8);
-		vlong rw0 = nsec();
-		gpureadffnin(needxb ? (float*)st->xb.data : nil, st->xbq8, bstride, cnt);
-		pool.wall.moehook += nsec() - rw0;
+		if(!prefq8){
+			vlong rw0 = nsec();
+			gpureadffnin(needxb ? (float*)st->xb.data : nil, st->xbq8, bstride, cnt);
+			pool.wall.moehook += nsec() - rw0;
+		}
 		moerouterhook(&mh, 1);
 		pool.gpucpulayer = layer;
 		barriersync(0, nactive, localsense, nil, &pool.metrics[0].syncgpu);
