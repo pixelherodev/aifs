@@ -2327,7 +2327,7 @@ enqgemvab(cl_mem outa, cl_mem outb, int idwa, int idwb, cl_mem xbuf, int rows, i
 	ClArg a[] = { AMEM(outa), AMEM(outb), AMEM(wabuf), AMEM(wbbuf), AMEM(xbuf), AINT(rows), AINT(cols) };
 
 	assert((cols & 3) == 0);
-	if(ntok >= 8 && (cols & 63) == 0){
+	if(ntok >= 16 && (cols & 63) == 0){
 		size_t tgsz[2] = { (size_t)((rows * 2 + 3) >> 2) * 16UL, 4UL * (size_t)((ntok + 15) >> 4) };
 		size_t tlsz[2] = { 16UL, 4UL };
 		ClArg ta[] = { AMEM(outa), AMEM(outb), AMEM(wabuf), AMEM(wbbuf), AMEM(xbuf), AINT(rows), AINT(cols), AINT(ntok) };
@@ -4710,7 +4710,10 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 		}
 	}
 
-	fused13 = (same13 && (moedff & 127) == 0);
+	/* Unfused grouped EW13 + swiglu_rht32_quant launches 4x more WGs (16*nhot vs 4*nhot)
+	 * with half the register pressure, lifting Hot MoE BW +22-30% over grouped*ew13sw. */
+	fused13 = 0;
+	(void)same13;
 	nsb = (moedff + 127) >> 7;
 	insb = (dmodel + 127) >> 7;
 	outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
