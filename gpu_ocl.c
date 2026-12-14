@@ -80,6 +80,7 @@ static cl_kernel k_q4_t1_nosk;
 static cl_kernel k_q4_tn;
 static cl_kernel kq4t4nosk;
 static cl_kernel k_q4_t8_nosk;
+static cl_kernel k_q4_qkv_t8_xmx;
 static cl_kernel kz7t1, kz7t1nosk, kz7tn, kz7t4nosk, kz7t8nosk;
 static cl_kernel kd25ht1, kd25ht1nosk, kd25htn, kd25ht4nosk, kd25ht8nosk;
 static cl_kernel k_swiglu_quant;
@@ -556,6 +557,7 @@ initkernels(void)
 		{ &k_q4_tn,                "gemm_q4_k128_tn", 0 },
 		{ &kq4t4nosk,              "gemmq4k128t4nosk", 0 },
 		{ &k_q4_t8_nosk,           "gemm_q4_k128_t8_nosk", 0 },
+		{ &k_q4_qkv_t8_xmx,        "gemm_q4_k128_qkv_t8_xmx", 0 },
 		{ &kz7t1,                  "gemvz7k128t1", 0 },
 		{ &kz7t1nosk,              "gemvz7k128t1nosk", 0 },
 		{ &kz7tn,                  "gemmz7k128tn", 0 },
@@ -1008,6 +1010,35 @@ enqueuegemm_qkv(cl_mem o1, int s1, GpuTensor *g1, cl_mem o2, int s2, GpuTensor *
 	cl_mem b2, b3, out2, out3;
 	size_t lsz[3] = { 16, 4, 1 };
 
+	if(g1->kind == GPU_Q4_K128 && (g2 == NULL || g2->kind == GPU_Q4_K128) && (g3 == NULL || g3->kind == GPU_Q4_K128) && ntok > 1){
+		int n128g = g1->gsize >> 7;
+		cl_ulong d1 = (cl_ulong)g1->doff;
+		cl_ulong d2 = (g2 != NULL) ? (cl_ulong)g2->doff : 0;
+		cl_ulong d3 = (g3 != NULL) ? (cl_ulong)g3->doff : 0;
+		size_t gsz[3];
+		nrg1 = g1->rows >> 4;
+		nrg2 = (g2 != NULL) ? (g2->rows >> 4) : 0;
+		nrg3 = (g3 != NULL) ? (g3->rows >> 4) : 0;
+		ntot = nrg1 + nrg2 + nrg3;
+		b2 = (g2 != NULL) ? g2->buf : buf_dummy;
+		b3 = (g3 != NULL) ? g3->buf : buf_dummy;
+		out2 = (g2 != NULL) ? o2 : buf_dummy;
+		out3 = (g3 != NULL) ? o3 : buf_dummy;
+		gsz[0] = (size_t)((ntot + 3) / 4) * 16;
+		gsz[1] = 4;
+		gsz[2] = (size_t)((ntok + 7) / 8);
+		{
+			ClArg a[] = {
+				AMEM(o1), AINT(s1), AMEM(g1->buf), AU64(d1), AINT(nrg1),
+				AMEM(out2), AINT(s2), AMEM(b2), AU64(d2), AINT(nrg2),
+				AMEM(out3), AINT(s3), AMEM(b3), AU64(d3), AINT(nrg3),
+				AMEM(xbuf), AMEM(buf_q4pair), AMEM(buf_log5e8),
+				AINT(n128g), AINT(g1->ngroups), AINT(ntok),
+			};
+			cllaunch(k_q4_qkv_t8_xmx, "q4_qkv_t8_xmx", 3, gsz, lsz, a, 21, NULL);
+		}
+		return;
+	}
 	if(g1->kind != GPU_Q8_K64 || (g2 != NULL && g2->kind != GPU_Q8_K64) || (g3 != NULL && g3->kind != GPU_Q8_K64)){
 		enqueuegemm(o1, s1, g1, xbuf, ntok, 0, g1->rows);
 		if(g2 != NULL)
