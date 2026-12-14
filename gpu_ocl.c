@@ -1004,17 +1004,28 @@ enqueuegemm(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int ntok, 
 static void
 enqueuegemm_qkv(cl_mem o1, int s1, GpuTensor *g1, cl_mem o2, int s2, GpuTensor *g2, cl_mem o3, int s3, GpuTensor *g3, cl_mem xbuf, int ntok)
 {
-	int nrg1 = g1->rows >> 4;
-	int nrg2 = (g2 != NULL) ? (g2->rows >> 4) : 0;
-	int nrg3 = (g3 != NULL) ? (g3->rows >> 4) : 0;
-	int ntot = nrg1 + nrg2 + nrg3;
-	int nblk = g1->cols >> 6;
-	int nsb = (g1->cols + 127) >> 7;
-	cl_mem b2 = (g2 != NULL) ? g2->buf : buf_dummy;
-	cl_mem b3 = (g3 != NULL) ? g3->buf : buf_dummy;
-	cl_mem out2 = (g2 != NULL) ? o2 : buf_dummy;
-	cl_mem out3 = (g3 != NULL) ? o3 : buf_dummy;
+	int nrg1, nrg2, nrg3, ntot, nblk, nsb;
+	cl_mem b2, b3, out2, out3;
 	size_t lsz[3] = { 16, 4, 1 };
+
+	if(g1->kind != GPU_Q8_K64 || (g2 != NULL && g2->kind != GPU_Q8_K64) || (g3 != NULL && g3->kind != GPU_Q8_K64)){
+		enqueuegemm(o1, s1, g1, xbuf, ntok, 0, g1->rows);
+		if(g2 != NULL)
+			enqueuegemm(o2, s2, g2, xbuf, ntok, 0, g2->rows);
+		if(g3 != NULL)
+			enqueuegemm(o3, s3, g3, xbuf, ntok, 0, g3->rows);
+		return;
+	}
+	nrg1 = g1->rows >> 4;
+	nrg2 = (g2 != NULL) ? (g2->rows >> 4) : 0;
+	nrg3 = (g3 != NULL) ? (g3->rows >> 4) : 0;
+	ntot = nrg1 + nrg2 + nrg3;
+	nblk = g1->cols >> 6;
+	nsb = (g1->cols + 127) >> 7;
+	b2 = (g2 != NULL) ? g2->buf : buf_dummy;
+	b3 = (g3 != NULL) ? g3->buf : buf_dummy;
+	out2 = (g2 != NULL) ? o2 : buf_dummy;
+	out3 = (g3 != NULL) ? o3 : buf_dummy;
 
 	if(ntok == 1){
 		size_t gsz[2] = { (size_t)((ntot + 3) / 4) * 16, 4 };
