@@ -621,18 +621,19 @@ moecoldexp(MoeCtx *c)
 
 	if(cnt <= 0 || cnt > 16 || dim > 2048 || moedim > 1024 || (moedim & 127) != 0)
 		return 0;
-	if(nu < c->nactive || c->lw->ew1[0].shards != nil || c->lw->ew2[0].shards != nil || !c->w2fusedok)
+	if(nu < c->nactive || nu > (int)nelem(pool.moecoldord) || c->lw->ew1[0].shards != nil || c->lw->ew2[0].shards != nil || !c->w2fusedok)
 		return 0;
 
 	memset(acc, 0, (ulong)(cnt * dim) * sizeof(float));
 	for(;;){
-		int expert, nitems;
+		int expert, nitems, idx;
 		u16int *toks;
 		uchar *slots;
 
-		u = (int)ainc(&pool.moecoldnext) - 1;
-		if(u >= nu)
+		idx = (int)ainc(&pool.moecoldnext) - 1;
+		if(idx >= nu)
 			break;
+		u = pool.moecoldord[idx];
 		expert = st->moe_uexp[u];
 		nitems = st->moe_ucnt[u];
 		assert(nitems > 0 && nitems <= 16);
