@@ -177,6 +177,9 @@ aisessionreset(AISession *s)
 	rngseed(s);
 	s->mtp_pos = 0;
 	s->dflash_ctx_pos = 0;
+	s->tokhiststart = 0;
+	s->tokhistlen = 0;
+	s->ngramskip = 0;
 	s->mtp_h_valid = 0;
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;
@@ -269,7 +272,8 @@ mtpalloc(AISession *s, int usesbrk)
 		s->mtp_ema_acc = 0.7f;
 		s->dflash_ctx_pos = 0;
 		s->verify_logits = bufalloc((vlong)(MTP_MAX_DRAFT + 1) * ai->nvocab * sizeof(float), usesbrk, nil);
-		if(s->verify_logits == nil){
+		s->tokhist = bufalloc((vlong)ai->maxseq * sizeof(u32int), usesbrk, nil);
+		if(s->verify_logits == nil || s->tokhist == nil){
 			werrstr("OOM allocating DFlash2 verify logits");
 			return -1;
 		}
@@ -303,7 +307,8 @@ mtpalloc(AISession *s, int usesbrk)
 	s->mtp_h = bufalloc(mtphdim(ai) * sizeof(float), usesbrk, nil);
 	s->verify_logits = bufalloc((vlong)(MTP_MAX_DRAFT + 1) * ai->nvocab * sizeof(float), usesbrk, nil);
 	s->mtp_fc_in = bufalloc((vlong)MTP_CHUNK * 2 * ai->dmodel * sizeof(float), usesbrk, nil);
-	if(s->mtp_h == nil || s->verify_logits == nil || s->mtp_fc_in == nil){
+	s->tokhist = bufalloc((vlong)ai->maxseq * sizeof(u32int), usesbrk, nil);
+	if(s->mtp_h == nil || s->verify_logits == nil || s->mtp_fc_in == nil || s->tokhist == nil){
 		werrstr("OOM allocating MTP scratch buffers");
 		return -1;
 	}
@@ -562,6 +567,7 @@ aisessionfreeshared(AISession *s)
 	free(s->mtp_h);
 	free(s->verify_logits);
 	free(s->mtp_fc_in);
+	free(s->tokhist);
 	free(s->gdn_state_bak);
 	free(s->gdn_conv_bak);
 	free(s->pleconvraw);

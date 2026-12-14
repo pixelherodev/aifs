@@ -302,6 +302,10 @@ struct AISession {
 	int mtp_h_valid;
 	int mtp_pos;
 	int dflash_ctx_pos;
+	u32int *tokhist;
+	int tokhiststart;
+	int tokhistlen;
+	int ngramskip;
 	int mtp_k;
 	int mtp_fixed;
 	int draftvocab;

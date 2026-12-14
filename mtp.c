@@ -550,8 +550,16 @@ aiprefillchunk(AISession *s, u32int *tokens, int ntokens)
 	free(prevh);
 
 	s->pos += ntokens;
-	for(off = 0; off < ntokens; off++)
+	for(off = 0; off < ntokens; off++){
 		rephistpush(s, tokens[off]);
+		if(s->tokhist != nil && s->pos - ntokens + off < s->ai->maxseq){
+			u32int p = s->pos - ntokens + off;
+			if((int)p != s->tokhistlen)
+				s->tokhiststart = (int)p;
+			s->tokhist[p] = tokens[off];
+			s->tokhistlen = (int)p + 1;
+		}
+	}
 	return 0;
 }
 
@@ -792,6 +800,57 @@ dflashselect(AISession *s, u32int *tok, SampleDist *qdist, int npred, float *pre
 	return npred;
 }
 
+static void
+tokhistpush(AISession *s, u32int pos, u32int tok)
+{
+	if(s->tokhist == nil || pos >= s->ai->maxseq)
+		return;
+	if((int)pos != s->tokhistlen)
+		s->tokhiststart = (int)pos;
+	s->tokhist[pos] = tok;
+	s->tokhistlen = (int)pos + 1;
+}
+
+static int
+ngramdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
+{
+	AI *ai = s->ai;
+	int pos = (int)s->pos, start = s->tokhiststart, i, d, avail, ndraft;
+	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
+	/* Require a longer verbatim prefix under stochastic sampling so point-mass
+	 * n-gram proposals only fire on high-confidence copies instead of displacing
+	 * DFlash2's calibrated nucleus distribution. */
+	int n = stochastic ? 6 : 4;
+	u32int *h = s->tokhist;
+
+	if(h == nil || s->tokhistlen != pos || pos - start < n + 3 || k < 3)
+		return 0;
+	for(i = pos - n - 3; i >= start; i--){
+		if(h[i + n - 1] != tok[0])
+			continue;
+		for(d = 0; d < n - 1; d++)
+			if(h[i + d] != h[pos - (n - 1) + d])
+				break;
+		if(d == n - 1){
+			avail = pos - (i + n);
+			ndraft = (avail < k) ? avail : k;
+			for(d = 0; d < ndraft; d++){
+				u32int dtok = h[i + n + d];
+				tok[1 + d] = dtok;
+				if(stochastic){
+					qdist[d].n = 1;
+					qdist[d].c[0].id = dtok;
+					qdist[d].c[0].v = 1.0f;
+				}
+				if(dtok == ai->eos || dtok == ai->imend)
+					return d + 1;
+			}
+			return ndraft;
+		}
+	}
+	return 0;
+}
+
 static int
 dflashdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 {
@@ -855,7 +914,7 @@ gdnrollback(AISession *s, int ncommit)
 }
 
 static int
-mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft)
+mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft, int fromngram)
 {
 	AI *ai = s->ai;
 	vlong hdim = mtphdim(ai);
@@ -962,6 +1021,9 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft)
 		}
 	}
 
+	s->ngramskip = (fromngram && nacc == 0) ? 1 : 0;
+	for(d = 0; d <= ncommit; d++)
+		tokhistpush(s, s->pos + (u32int)d, tok[d]);
 	s->pos += 1 + ncommit;
 	s->mtp_pos = (int)s->pos - 1;
 	return 0;
@@ -973,7 +1035,7 @@ aistep(AISession *s)
 	AI *ai = s->ai;
 	u32int tok[MTP_MAX_DRAFT + 1];
 	SampleDist qdist[MTP_MAX_DRAFT];
-	int usedflash, usemtp, usespec, k, ndraft;
+	int usedflash, usemtp, usespec, k, ndraft, fromngram;
 
 	assert(s != nil && s->pos > 0 && s->pos < ai->maxseq);
 	if(s->mtp_qhead < s->mtp_qtail)
@@ -1000,14 +1062,20 @@ aistep(AISession *s)
 	if(k <= 0){
 		if(aiforward(s, &tok[0], 1, s->pos) == nil)
 			return -1;
+		tokhistpush(s, s->pos, tok[0]);
 		s->pos++;
 		if(usemtp)
 			s->mtp_pos = (int)s->pos - 1;
 		return (vlong)tok[0];
 	}
 
-	ndraft = usedflash ? dflashdraft(s, tok, qdist, k) : mtpdraft(s, tok, qdist, k);
-	if(ndraft < 0 || mtpverifycommit(s, tok, qdist, ndraft) < 0)
+	fromngram = 0;
+	ndraft = (!s->ngramskip) ? ngramdraft(s, tok, qdist, k) : 0;
+	if(ndraft > 0)
+		fromngram = 1;
+	else
+		ndraft = usedflash ? dflashdraft(s, tok, qdist, k) : mtpdraft(s, tok, qdist, k);
+	if(ndraft < 0 || mtpverifycommit(s, tok, qdist, ndraft, fromngram) < 0)
 		return -1;
 	return (vlong)tok[0];
 }
