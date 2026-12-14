@@ -86,6 +86,8 @@ struct Session {
 	u64int turnh1;
 	u64int turnh2;
 	vlong pos0;
+	u32int thinktokens;	/* most recent completed turn's split; stale during decode */
+	u32int outputtokens;
 	int pending;
 	int generating;
 	int prefill;
@@ -840,11 +842,11 @@ fsread(Req *r)
 		snprint(buf, sizeof(buf),
 			"id %d\nmodel %s\nstate %s\npos %ud/%ud\nmaxctx %d\nmaxsteps %d\nmtp %d\n"
 			"temp %.4f\ntopp %.4f\ntopk %d\nreppen %.4f\nthink %d\n"
-			"turn %d\ncached %lld\nprefix %016llux%016llux\nsysprompt %s\n",
+			"turn %d\nthinktokens %ud\noutputtokens %ud\ncached %lld\nprefix %016llux%016llux\nsysprompt %s\n",
 			s->id, config.model, st, s->session.pos, (u32int)s->session.maxseq,
 			s->session.maxseq, s->session.config.maxsteps, s->session.mtp_k,
 			s->session.config.°, s->session.config.topp, s->session.config.topk,
-			s->session.config.reppen, !s->session.config.nothink, s->turn, s->pos0, s->turnh1, s->turnh2,
+			s->session.config.reppen, !s->session.config.nothink, s->turn, s->thinktokens, s->outputtokens, s->pos0, s->turnh1, s->turnh2,
 			sp);
 		qunlock(&srvstate.lk);
 		readstr(r, buf);
@@ -922,6 +924,8 @@ resetsession(Session *s)
 	s->turnh1 = 0;
 	s->turnh2 = 0;
 	s->pos0 = 0;
+	s->thinktokens = 0;
+	s->outputtokens = 0;
 	s->resplen = 0;
 	s->done = 1;
 	free(s->metricsbuf);
@@ -1472,7 +1476,7 @@ static void
 runturn(Session *s, char *pbuf)
 {
 	vlong tok, ngen, tstart, tprefill, tend, pos0, nprefill;
-	int i, maxs, stopnow, cachehit, plen, ret;
+	int i, maxs, stopnow, cachehit, plen, ret, thinkphase, thinktokens, outputtokens;
 	char *str, *mbuf, *pmbuf, *mline;
 
 	tstart = nsec();
@@ -1528,6 +1532,14 @@ runturn(Session *s, char *pbuf)
 	qunlock(&srvstate.lk);
 
 	ngen = 0;
+	/* aichatthink() prefills <think>\n when thinking is enabled on models
+	 * with a thinkstart token, so decode starts inside the think phase.
+	 * Boundary tokens flip thinkphase without being counted. */
+	thinkphase = (!s->session.config.nothink
+		&& srvstate.model.thinkstart > 0
+		&& srvstate.model.thinkstart < srvstate.model.nvocab);
+	thinktokens = 0;
+	outputtokens = 0;
 	for(i = 0; i < maxs; i++){
 		qlock(&srvstate.lk);
 		stopnow = s->stop || s->closing;
@@ -1547,12 +1559,19 @@ runturn(Session *s, char *pbuf)
 		 * bridge parser detects boundaries on these markers; literal tag
 		 * text is ambiguous, because the model can generate the tag
 		 * characters inside thoughts or answers while reasoning about them. */
-		if((u32int)tok == srvstate.model.thinkend && srvstate.model.thinkend > 0)
+		if((u32int)tok == srvstate.model.thinkend && srvstate.model.thinkend > 0){
 			str = "\xEE\x80\x80";
-		else if((u32int)tok == srvstate.model.thinkstart && srvstate.model.thinkstart > 0)
+			thinkphase = 0;
+		} else if((u32int)tok == srvstate.model.thinkstart && srvstate.model.thinkstart > 0){
 			str = "\xEE\x80\x81";
-		else
+			thinkphase = 1;
+		} else {
 			str = aidecode(&srvstate.model, (u32int)tok);
+			if(thinkphase)
+				thinktokens++;
+			else
+				outputtokens++;
+		}
 		if(str != nil && str[0] != '\0'){
 			qlock(&srvstate.lk);
 			respappend(s, str, strlen(str));
@@ -1580,6 +1599,8 @@ runturn(Session *s, char *pbuf)
 	metricsresetmtp(&s->session);
 
 	qlock(&srvstate.lk);
+	s->thinktokens = thinktokens;
+	s->outputtokens = outputtokens;
 	if(mbuf != nil){
 		free(s->metricsbuf);
 		s->metricsbuf = mbuf;
