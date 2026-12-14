@@ -117,6 +117,7 @@ static cl_kernel k_hc_silu_scale_quant;
 static cl_kernel khcdownq8ksplit1;
 static cl_kernel khcdownq8ksplit4;
 static cl_kernel khcupmixq8xmx16;
+static cl_kernel khcupmixq8xmx8;
 static cl_kernel k_hc_inject_weights;
 static cl_kernel k_hc_mix_reduce_quant;
 static cl_kernel k_hc_inject_add;
@@ -613,6 +614,7 @@ initkernels(void)
 		{ &khcdownq8ksplit1,         "hcdownq8ksplit1", 0 },
 		{ &khcdownq8ksplit4,         "hcdownq8ksplit4", 0 },
 		{ &khcupmixq8xmx16,          "hcupmixq8xmx16", 0 },
+		{ &khcupmixq8xmx8,           "hcupmixq8xmx8", 0 },
 		{ &k_hc_inject_weights,      "hc_inject_weights", 0 },
 		{ &k_hc_mix_reduce_quant,    "hc_mix_reduce_quant", 0 },
 		{ &k_hc_inject_add,          "hc_inject_add", 0 },
@@ -2202,6 +2204,16 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 			};
 			gpuprof.bucket = GPROFHCGEMM;
 			cllaunch(khcupmixq8xmx16, "hcupmixq8xmx16", 3, gsz, lsz, a, 13, NULL);
+		} else if(gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && (m->hclowrank >> 6) <= 4 && ntok >= 2 && ntok <= 8){
+			int nblkup = m->hclowrank >> 6;
+			size_t lsz[3] = { 16, 8, 1 };
+			size_t gsz[3] = { (size_t)nsbd * 16UL, 8UL, 1UL };
+			ClArg a[] = {
+				AMEM(outf32), AMEM(outq8), AMEM(gup->buf), AMEM(devhcq8.mem), AMEM(devhcnorm.mem),
+				AINT(m->dmodel), AINT(nblkup), AINT(nsbmid), AINT(hcc), AFLT(invhc), AINT(ntok), AINT(writef32), AINT(writeq8)
+			};
+			gpuprof.bucket = GPROFHCGEMM;
+			cllaunch(khcupmixq8xmx8, "hcupmixq8xmx8", 3, gsz, lsz, a, 13, NULL);
 		} else {
 			gpuprof.bucket = GPROFHCGEMM;
 			enqueuegemm(devhcgate.mem, hcdim, gup, devhcq8.mem, ntok, 0, hcdim);
