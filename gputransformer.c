@@ -444,15 +444,15 @@ gpusesskvrestore(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos)
 }
 
 static void
-gpusessgdnrollback(AISession *s, int slot)
+gpusessgdncommit(AISession *s, int slot, int rollbackaux)
 {
-	gpugdnrollback(s->gpusessid, slot);
+	gpugdncommit(s->gpusessid, slot, rollbackaux);
 }
 
 static void
-gpusessgdnrollbackslot(AISession *s, int bslot, int slot)
+gpusessgdncommitslot(AISession *s, int bslot, int slot, int rollbackaux)
 {
-	gpugdnrollbackslot(s->gpusessid, bslot, slot);
+	gpugdncommitslot(s->gpusessid, bslot, slot, rollbackaux);
 }
 
 static void
@@ -1087,8 +1087,8 @@ gputransformerinit(void)
 	gpu.snaprestore = gpusesssnaprestore;
 	gpu.snapkvsave = gpusesskvsave;
 	gpu.snapkvrestore = gpusesskvrestore;
-	gpu.gdnrollback = gpusessgdnrollback;
-	gpu.gdnrollbackslot = gpusessgdnrollbackslot;
+	gpu.gdncommit = gpusessgdncommit;
+	gpu.gdncommitslot = gpusessgdncommitslot;
 	gpu.mtpidxsync = gpusessmtpidxsync;
 	gpu.spineready = gpuspineready;
 	gpu.mtpready = gpumtpready;

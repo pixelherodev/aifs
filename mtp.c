@@ -931,12 +931,9 @@ gdnrollback(AISession *s, int ncommit)
 {
 	vlong statesz, convsz, pconvsz, idxsz;
 
+	assert(s->gpusessid <= 0);
 	if(s->ai->plefd >= 0)
 		memmove(s->pletokhist, s->plehistbak[ncommit], sizeof(s->pletokhist));
-	if(s->gpusessid > 0 && gpu.gdnrollback != nil){
-		gpu.gdnrollback(s, ncommit);
-		return;
-	}
 	pconvsz = pleconvsize(s->ai);
 	if(s->pleconv != nil && s->pleconvbak != nil && pconvsz > 0)
 		memmove(s->pleconv, (uchar*)s->pleconvbak + (vlong)ncommit * pconvsz, (ulong)pconvsz);
@@ -1034,8 +1031,14 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft, 
 	if(ndraft > 0)
 		s->mtp_ema_acc = 0.8f * s->mtp_ema_acc + 0.2f * ((float)nacc / (float)ndraft);
 
-	if(ncommit < ndraft)
+	if(s->gpusessid > 0){
+		if(ncommit < ndraft && ai->plefd >= 0)
+			memmove(s->pletokhist, s->plehistbak[ncommit], sizeof(s->pletokhist));
+		if(ndraft > 0 && gpu.gdncommitslot != nil)
+			gpu.gdncommitslot(s, 0, ncommit, ncommit < ndraft);
+	} else if(ncommit < ndraft){
 		gdnrollback(s, ncommit);
+	}
 
 	hsrc = (ai->arch == AQWEN4) ? (float*)s->state.hcx.data : (float*)s->state.xb.data;
 	if(ai->mtp_nlayers > 0 && s->mtp_h != nil){
@@ -1159,7 +1162,7 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 
 	assert(sess != nil && tokout != nil && nbatch >= 2 && nbatch <= MAXBATCH);
 	ai = sess[0]->ai;
-	need = (vlong)MAXBATCH * (vlong)ai->nvocab;
+	need = (vlong)(TOKBUDGET > MAXBATCH ? TOKBUDGET : MAXBATCH) * (vlong)ai->nvocab;
 	if(batchlogitscap < need){
 		float *nb = realloc(batchlogits, (ulong)need * sizeof(float));
 		if(nb == nil)
@@ -1373,15 +1376,13 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 			s->mtp_accepted += nacc;
 			s->mtp_ema_acc = 0.8f * s->mtp_ema_acc + 0.2f * ((float)nacc / (float)nd);
 
-			if(ncommit < nd){
-				if(s->gpusessid > 0){
-					if(ai->arch == AQWEN4 && ai->plefd >= 0)
-						memmove(s->pletokhist, s->plehistbak[ncommit], sizeof(s->pletokhist));
-					if(gpu.gdnrollbackslot != nil)
-						gpu.gdnrollbackslot(s, b, ncommit);
-				} else {
-					gdnrollback(s, ncommit);
-				}
+			if(s->gpusessid > 0){
+				if(ncommit < nd && ai->arch == AQWEN4 && ai->plefd >= 0)
+					memmove(s->pletokhist, s->plehistbak[ncommit], sizeof(s->pletokhist));
+				if(gpu.gdncommitslot != nil)
+					gpu.gdncommitslot(s, b, ncommit, ncommit < nd);
+			} else if(ncommit < nd){
+				gdnrollback(s, ncommit);
 			}
 			if(!hiteos && !s->mtp_has_pending){
 				if(usegputopk)

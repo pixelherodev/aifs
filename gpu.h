@@ -113,8 +113,8 @@ int gpusnapsave(int sessid, float *gdnstate, long long statesz, float *gdnconv, 
 int gpusnaprestore(int sessid, float *gdnstate, long long statesz, float *gdnconv, long long convsz, float *pleconv, long long pleconvsz, float *idxkraw, long long idxkrawsz, float *mtpidxkraw, long long mtpidxkrawsz);
 int gpusnapkvsave(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, int npos, int mtpnpos);
 int gpusnapkvrestore(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, int npos, int mtpnpos);
-void gpugdnrollback(int sessid, int slot);
-void gpugdnrollbackslot(int sessid, int bslot, int slot);
+void gpugdncommit(int sessid, int slot, int rollbackaux);
+void gpugdncommitslot(int sessid, int bslot, int slot, int rollbackaux);
 void gpumtpidxsync(int sessid, int restore);
 void gpuxupload(float *x, int width, int ntok, int expand);
 int gpuhaserr(void);

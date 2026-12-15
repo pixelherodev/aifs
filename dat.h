@@ -553,7 +553,7 @@ enum {
 
 enum {
 	MAXBATCH = 8,
-	MAXSPECBATCH = 4,
+	MAXSPECBATCH = 8,
 	TOKBUDGET = 8,
 	PREFILL_CHUNK = MOE_CHUNK,
 	PREFILLCOLDCHUNK = 256,
@@ -699,8 +699,8 @@ struct GpuOps {
 	int  (*snaprestore)(AISession *s, AISessionSnapshot *snap);
 	int  (*snapkvsave)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
 	int  (*snapkvrestore)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
-	void (*gdnrollback)(AISession *s, int slot);
-	void (*gdnrollbackslot)(AISession *s, int bslot, int slot);
+	void (*gdncommit)(AISession *s, int slot, int rollbackaux);
+	void (*gdncommitslot)(AISession *s, int bslot, int slot, int rollbackaux);
 	void (*mtpidxsync)(AISession *s, int restore);
 	int  (*spineready)(AISession *s);
 	int  (*mtpready)(AISession *s);
