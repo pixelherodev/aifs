@@ -25,6 +25,14 @@ typedef struct V3ActLut V3ActLut;
 #define KVVROWBYTES(d) (((vlong)(d) >> 1) + 4)
 #define PREFILLABORT -2	/* aiprefill: stop requested between chunks; not a failure */
 
+#ifndef KVPREC_ENUM
+#define KVPREC_ENUM
+enum {
+	KVQUANT,
+	KVBF16,
+};
+#endif
+
 enum {
 	DRAFTER_MTP = 0,
 	DRAFTER_DFLASH2 = 1,
@@ -136,6 +144,7 @@ struct DFlashModel {
 	u32int ntargetlayers, is_causal;
 	float rope_theta, rmsnorm_eps;
 	u32int target_layer_ids[DFLASH_MAX_TAPS];
+	float ropeinvf[128];
 
 	Tensor fc;
 	Tensor hidden_norm;
@@ -257,6 +266,7 @@ struct AIRunState {
 	int gdn_idx[128];
 	int moe_batch_cnt;
 	float shared_gate_val[MOE_CHUNK];
+	float *dftaps;
 };
 
 struct AISessionConfig {
@@ -303,6 +313,10 @@ struct AISession {
 	int mtp_h_valid;
 	int mtp_pos;
 	int dflash_ctx_pos;
+	u16int *dfkcache;
+	void *dfkcache_raw;
+	u16int *dfvcache;
+	void *dfvcache_raw;
 	u32int *tokhist;
 	int tokhiststart;
 	int tokhistlen;
@@ -464,6 +478,7 @@ struct WallMetric {
 	vlong gdn_out;
 	vlong embed;
 	vlong mtp_fc;
+	vlong dflash;
 	vlong gpuattn;
 	vlong gpugdn;
 	vlong gpucls;
@@ -532,6 +547,8 @@ enum {
 	TASK_MTP = 1,
 	TASK_WARMUP = 2,
 	TASK_LOAD = 3,
+	TASK_DFCTX = 4,
+	TASK_DFDRAFT = 5,
 };
 
 enum {
@@ -587,6 +604,17 @@ struct ParallelPool {
 	float *mtp_h_in;
 	float *mtp_h_out;
 	float *verify_logits;
+
+	AISession **dfsess;
+	float *dfxembed;
+	int *dfpos;
+	int *dfntok;
+	int *dftokoff;
+	int dfnbatch;
+	int dftot;
+	float *dfpredh;
+	float *dftopkv;
+	int *dftopki;
 
 	PaddedSS rmsss[MAXTHREADS];
 	float rmsscale[16];
@@ -664,6 +692,7 @@ struct GpuOps {
 	void (*profformat)(char *buf, int sz, vlong ngen, double genms);
 	void (*loadaux)(AI *ai);
 	void (*sessinit)(AISession *s, int nfull, int nlinear);
+	int  (*sessrestore)(AISession *s);
 	void (*sessreset)(AISession *s);
 	void (*sessfree)(AISession *s);
 	void (*snapsave)(AISession *s, AISessionSnapshot *snap);

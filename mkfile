@@ -32,6 +32,7 @@ ENGINE_OFILES=\
 	attn.$O\
 	ffn.$O\
 	mtp.$O\
+	dflash.$O\
 	transformer.$O\
 	tensor.$O\
 	util.$O\

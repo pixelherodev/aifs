@@ -205,6 +205,12 @@ aisessionreset(AISession *s)
 		memset(s->idxkraw, 0, (ulong)idxkrawsize(s->ai, s->state.nfull));
 	if(s->mtpidxkraw != nil && idxkrawsize(s->ai, (int)s->ai->mtp_nlayers) > 0)
 		memset(s->mtpidxkraw, 0, (ulong)idxkrawsize(s->ai, (int)s->ai->mtp_nlayers));
+	if(s->dfkcache != nil && s->ai->dflash != nil){
+		DFlashModel *df = s->ai->dflash;
+		vlong dfsz = (vlong)df->nlayers * df->nkvheads * df->sliding_window * df->dhead * sizeof(u16int);
+		memset(s->dfkcache, 0, (ulong)dfsz);
+		memset(s->dfvcache, 0, (ulong)dfsz);
+	}
 	plehistreset(s);
 }
 
@@ -252,15 +258,75 @@ bufalloc(vlong sz, int usesbrk, void **raw)
 }
 
 static int
+allocverifybaks(AISession *s, int usesbrk)
+{
+	AI *ai = s->ai;
+	vlong statesz, convsz;
+
+	if(s->gpusessid != 0)
+		return 0;
+	if(s->state.gdn_state.data != nil){
+		statesz = (vlong)s->state.gdn_state.rows * s->state.gdn_state.cols * sizeof(float);
+		convsz = (vlong)s->state.gdn_conv.rows * s->state.gdn_conv.cols * sizeof(float);
+		if(statesz > 0){
+			s->gdn_state_bak = bufalloc((vlong)MTP_MAX_DRAFT * statesz, usesbrk, nil);
+			if(s->gdn_state_bak == nil){
+				werrstr("OOM allocating MTP GDN state backup");
+				return -1;
+			}
+		}
+		if(convsz > 0){
+			s->gdn_conv_bak = bufalloc((vlong)MTP_MAX_DRAFT * convsz, usesbrk, nil);
+			if(s->gdn_conv_bak == nil){
+				werrstr("OOM allocating MTP GDN conv backup");
+				return -1;
+			}
+		}
+	}
+	if(pleconvsize(ai) > 0){
+		vlong psz = pleconvsize(ai);
+		s->pleconvbak = bufalloc((vlong)MTP_MAX_DRAFT * psz, usesbrk, nil);
+		if(s->pleconvbak == nil){
+			werrstr("OOM allocating MTP PLE conv backup");
+			return -1;
+		}
+		memset(s->pleconvbak, 0, (ulong)((vlong)MTP_MAX_DRAFT * psz));
+	}
+	if(idxkrawsize(ai, s->state.nfull) > 0){
+		vlong rsz = idxkrawsize(ai, s->state.nfull);
+		s->idxkrawbak = bufalloc((vlong)MTP_MAX_DRAFT * rsz, usesbrk, nil);
+		if(s->idxkrawbak == nil){
+			werrstr("OOM allocating MTP QSA raw backup");
+			return -1;
+		}
+		memset(s->idxkrawbak, 0, (ulong)((vlong)MTP_MAX_DRAFT * rsz));
+	}
+	return 0;
+}
+
+static int
 mtpalloc(AISession *s, int usesbrk)
 {
 	AI *ai;
-	vlong mksize, mvsize, statesz, convsz;
+	vlong mksize, mvsize;
 	void *mkptr, *mvptr;
 
 	ai = s->ai;
 	if(ai->mtp_nlayers <= 0 && ai->dflash == nil)
 		return 0;
+
+	if(ai->dflash != nil && s->gpusessid == 0){
+		DFlashModel *df = ai->dflash;
+		vlong dfsz = (vlong)df->nlayers * df->nkvheads * df->sliding_window * df->dhead * sizeof(u16int);
+		s->dfkcache = bufalloc(dfsz, usesbrk, &s->dfkcache_raw);
+		s->dfvcache = bufalloc(dfsz, usesbrk, &s->dfvcache_raw);
+		if(s->dfkcache == nil || s->dfvcache == nil){
+			werrstr("OOM allocating DFlash2 KV cache");
+			return -1;
+		}
+		memset(s->dfkcache, 0, (ulong)dfsz);
+		memset(s->dfvcache, 0, (ulong)dfsz);
+	}
 
 	if(ai->dflash != nil && ai->mtp_nlayers <= 0){
 		int dk = (int)ai->dflash->block_size - 1;
@@ -278,7 +344,7 @@ mtpalloc(AISession *s, int usesbrk)
 			werrstr("OOM allocating DFlash2 verify logits");
 			return -1;
 		}
-		return 0;
+		return allocverifybaks(s, usesbrk);
 	}
 
 	s->mtp_k = 7;
@@ -314,42 +380,8 @@ mtpalloc(AISession *s, int usesbrk)
 		return -1;
 	}
 
-	if(s->gpusessid == 0 && s->state.gdn_state.data != nil){
-		statesz = (vlong)s->state.gdn_state.rows * s->state.gdn_state.cols * sizeof(float);
-		convsz = (vlong)s->state.gdn_conv.rows * s->state.gdn_conv.cols * sizeof(float);
-		if(statesz > 0){
-			s->gdn_state_bak = bufalloc((vlong)MTP_MAX_DRAFT * statesz, usesbrk, nil);
-			if(s->gdn_state_bak == nil){
-				werrstr("OOM allocating MTP GDN state backup");
-				return -1;
-			}
-		}
-		if(convsz > 0){
-			s->gdn_conv_bak = bufalloc((vlong)MTP_MAX_DRAFT * convsz, usesbrk, nil);
-			if(s->gdn_conv_bak == nil){
-				werrstr("OOM allocating MTP GDN conv backup");
-				return -1;
-			}
-		}
-	}
-	if(s->gpusessid == 0 && pleconvsize(ai) > 0){
-		vlong psz = pleconvsize(ai);
-		s->pleconvbak = bufalloc((vlong)MTP_MAX_DRAFT * psz, usesbrk, nil);
-		if(s->pleconvbak == nil){
-			werrstr("OOM allocating MTP PLE conv backup");
-			return -1;
-		}
-		memset(s->pleconvbak, 0, (ulong)((vlong)MTP_MAX_DRAFT * psz));
-	}
-	if(s->gpusessid == 0 && idxkrawsize(ai, s->state.nfull) > 0){
-		vlong rsz = idxkrawsize(ai, s->state.nfull);
-		s->idxkrawbak = bufalloc((vlong)MTP_MAX_DRAFT * rsz, usesbrk, nil);
-		if(s->idxkrawbak == nil){
-			werrstr("OOM allocating MTP QSA raw backup");
-			return -1;
-		}
-		memset(s->idxkrawbak, 0, (ulong)((vlong)MTP_MAX_DRAFT * rsz));
-	}
+	if(allocverifybaks(s, usesbrk) < 0)
+		return -1;
 	if(s->gpusessid == 0 && idxkblksize(ai, (int)ai->mtp_nlayers) > 0){
 		vlong mbsz = idxkblksize(ai, (int)ai->mtp_nlayers);
 		vlong mrsz = idxkrawsize(ai, (int)ai->mtp_nlayers);
@@ -443,6 +475,14 @@ scratchinitcore(AIRunState *st, AI *ai, int maxbatch, vlong qdim, vlong maxdim)
 	if(st->xbq8 == (void*)-1){
 		werrstr("sbrk64 failed allocating xbq8");
 		return -1;
+	}
+	if(ai->dflash != nil && !(gpu.active != nil && gpu.active())){
+		vlong tsz = (vlong)maxbatch * ai->dflash->ntargetlayers * ai->dflash->dmodel * sizeof(float);
+		st->dftaps = sbrk64(tsz);
+		if(st->dftaps == (void*)-1){
+			werrstr("sbrk64 failed allocating dftaps");
+			return -1;
+		}
 	}
 	return 0;
 }
@@ -579,6 +619,8 @@ aisessionfreeshared(AISession *s)
 	free(s->mtpidxkblkraw);
 	free(s->mtpidxkrawraw);
 	free(s->mtpidxkrawbak);
+	free(s->dfkcache_raw);
+	free(s->dfvcache_raw);
 	memset(s, 0, sizeof(AISession));
 }
 

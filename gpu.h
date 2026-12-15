@@ -1,10 +1,13 @@
 typedef struct GpuModelCfg GpuModelCfg;
 typedef struct GpuLayerCfg GpuLayerCfg;
 
+#ifndef KVPREC_ENUM
+#define KVPREC_ENUM
 enum {
 	KVQUANT,
 	KVBF16,
 };
+#endif
 
 struct GpuModelCfg {
 	int dmodel;

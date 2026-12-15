@@ -281,55 +281,65 @@ attnidxnormupdate(AttnCtx *c)
 {
 	AI *ai = c->s->ai;
 	int nqh = (int)ai->idxnheads, hd = (int)ai->idxheaddim, comp = (int)ai->idxcompress;
-	int half = (int)ai->ropedim / 2, tot = pool.ntokens * nqh, u, t, h, pos, d, s;
+	int half = (int)ai->ropedim / 2, nb = (pool.batchn > 1) ? pool.batchn : 1;
+	int bi, tokoff = 0, u, t, h, pos, d, s;
 	vlong qkdim = (vlong)(ai->idxnheads + ai->idxkvheads) * hd;
 	vlong maxblks = (vlong)(ai->maxseq / comp);
-	u16int *kblk = (c->ismtp ? c->s->mtpidxkblk : c->s->idxkblk) + (vlong)c->fidx * maxblks * hd;
-	float *kraw = (c->ismtp ? c->s->mtpidxkraw : c->s->idxkraw) + (vlong)c->fidx * comp * hd;
 	Tensor nobias;
 
 	memset(&nobias, 0, sizeof(nobias));
-	for(u = c->tid; u < tot; u += c->nactive){
-		Tensor qh;
-		t = u / nqh;
-		h = u % nqh;
-		pos = pool.startpos + t;
-		qh = tensorsliceoffset(&c->st->idxqk, (vlong)t * qkdim + (vlong)h * hd, hd);
-		headnormbiasrope(&qh, &nobias, &c->lw->idxqnorm, 0, hd, (int)ai->ropedim,
-			ai->rmsnormε, ai->ropecos + (vlong)pos * half, ai->ropesin + (vlong)pos * half);
-	}
-	if(c->tid == 0){
-		float invcomp = 1.0f / (float)comp;
-		float pooled[256];
-		assert(hd <= (int)nelem(pooled));
-		for(t = 0; t < pool.ntokens; t++){
-			int slot;
-			float *kr;
-			pos = pool.startpos + t;
-			slot = pos % comp;
-			kr = (float*)c->st->idxqk.data + (vlong)t * qkdim + (vlong)nqh * hd;
-			memmove(kraw + (vlong)slot * hd, kr, (ulong)hd * sizeof(float));
-			if(slot == comp - 1){
-				int b = pos / comp, bpos = b * comp;
-				Tensor pt = tensorvec(pooled, F32, hd);
-				u16int *dst = kblk + (vlong)b * hd;
-				for(d = 0; d < hd; d++){
-					float acc = 0.0f;
-					for(s = 0; s < comp; s++)
-						acc += kraw[(vlong)s * hd + d];
-					pooled[d] = acc * invcomp;
+	for(bi = 0; bi < nb; bi++){
+		AISession *sb = (pool.batchn > 1) ? pool.batchsess[bi] : c->s;
+		int bpos = (pool.batchn > 1) ? pool.batchpos[bi] : (int)pool.startpos;
+		int bntok = (pool.batchn > 1) ? pool.batchntok[bi] : pool.ntokens;
+		int bver = (pool.batchn > 1) ? (bntok > 1) : pool.verify_mode;
+		int tot = bntok * nqh;
+		u16int *kblk = (c->ismtp ? sb->mtpidxkblk : sb->idxkblk) + (vlong)c->fidx * maxblks * hd;
+		float *kraw = (c->ismtp ? sb->mtpidxkraw : sb->idxkraw) + (vlong)c->fidx * comp * hd;
+
+		for(u = c->tid; u < tot; u += c->nactive){
+			Tensor qh;
+			t = u / nqh;
+			h = u % nqh;
+			pos = bpos + t;
+			qh = tensorsliceoffset(&c->st->idxqk, (vlong)(tokoff + t) * qkdim + (vlong)h * hd, hd);
+			headnormbiasrope(&qh, &nobias, &c->lw->idxqnorm, 0, hd, (int)ai->ropedim,
+				ai->rmsnormε, ai->ropecos + (vlong)pos * half, ai->ropesin + (vlong)pos * half);
+		}
+		if(c->tid == 0){
+			float invcomp = 1.0f / (float)comp;
+			float pooled[256];
+			assert(hd <= (int)nelem(pooled));
+			for(t = 0; t < bntok; t++){
+				int slot;
+				float *kr;
+				pos = bpos + t;
+				slot = pos % comp;
+				kr = (float*)c->st->idxqk.data + (vlong)(tokoff + t) * qkdim + (vlong)nqh * hd;
+				memmove(kraw + (vlong)slot * hd, kr, (ulong)hd * sizeof(float));
+				if(slot == comp - 1){
+					int b = pos / comp, bpos0 = b * comp;
+					Tensor pt = tensorvec(pooled, F32, hd);
+					u16int *dst = kblk + (vlong)b * hd;
+					for(d = 0; d < hd; d++){
+						float acc = 0.0f;
+						for(s = 0; s < comp; s++)
+							acc += kraw[(vlong)s * hd + d];
+						pooled[d] = acc * invcomp;
+					}
+					headnormbiasrope(&pt, &nobias, &c->lw->idxknorm, 0, hd, (int)ai->ropedim,
+						ai->rmsnormε, ai->ropecos + (vlong)bpos0 * half, ai->ropesin + (vlong)bpos0 * half);
+					for(d = 0; d < hd; d++)
+						dst[d] = f32tobf16(pooled[d]);
 				}
-				headnormbiasrope(&pt, &nobias, &c->lw->idxknorm, 0, hd, (int)ai->ropedim,
-					ai->rmsnormε, ai->ropecos + (vlong)bpos * half, ai->ropesin + (vlong)bpos * half);
-				for(d = 0; d < hd; d++)
-					dst[d] = f32tobf16(pooled[d]);
-			}
-			if(!c->ismtp && pool.verify_mode && t < pool.ntokens - 1 && c->s->idxkrawbak != nil){
-				vlong rtot = (vlong)c->st->nfull * comp * hd;
-				memmove(c->s->idxkrawbak + (vlong)t * rtot + (vlong)c->fidx * comp * hd,
-					kraw, (ulong)(comp * hd) * sizeof(float));
+				if(!c->ismtp && bver && t < bntok - 1 && sb->idxkrawbak != nil){
+					vlong rtot = (vlong)c->st->nfull * comp * hd;
+					memmove(sb->idxkrawbak + (vlong)t * rtot + (vlong)c->fidx * comp * hd,
+						kraw, (ulong)(comp * hd) * sizeof(float));
+				}
 			}
 		}
+		tokoff += bntok;
 	}
 }
 
@@ -337,33 +347,57 @@ static void
 attnnormrope(AttnCtx *c)
 {
 	AI *ai = c->s->ai;
+	int nb = (pool.batchn > 1) ? pool.batchn : 1, bi, tokoff = 0;
 	int h, t, pos, half = (int)ai->ropedim / 2;
 	Tensor qh, kh;
 	float *cosp, *sinp;
 	uvlong c0;
 
 	cycles(&c0);
-	for(t = 0; t < pool.ntokens; t++){
-		pos = pool.startpos + t;
-		cosp = ai->ropecos + ((vlong)pos * half);
-		sinp = ai->ropesin + ((vlong)pos * half);
+	for(bi = 0; bi < nb; bi++){
+		AISession *sb = (pool.batchn > 1) ? pool.batchsess[bi] : c->s;
+		Tensor *kcache = (pool.batchn > 1) ? &sb->kcache : c->kcache;
+		Tensor *vcache = (pool.batchn > 1) ? &sb->vcache : c->vcache;
+		int bpos = (pool.batchn > 1) ? pool.batchpos[bi] : (int)pool.startpos;
+		int bntok = (pool.batchn > 1) ? pool.batchntok[bi] : pool.ntokens;
+		int kvbf16 = (sb->config.kvprec == KVBF16);
+		vlong krowb = ai->krowb, vrowb = ai->vrowb;
 
-		for(h = c->b->h0; h < c->b->h1; h++){
-			qh = tensorsliceoffset(&c->st->q, t * c->qdim + (vlong)h * c->headsize, c->headsize);
-			if(ai->attn_output_gate)
-				memmove(qh.data, (float*)c->st->qg.data + t * 2 * c->qdim + (vlong)h * 2 * c->headsize, c->headsize * sizeof(float));
-			headnormbiasrope(&qh, &c->lw->bq, &c->lw->q_norm, h, c->headsize, (int)ai->ropedim, ai->rmsnormε, cosp, sinp);
-			kvrhtfwd((float*)qh.data, c->headsize);
+		for(t = 0; t < bntok; t++){
+			int gt = tokoff + t;
+			pos = bpos + t;
+			cosp = ai->ropecos + ((vlong)pos * half);
+			sinp = ai->ropesin + ((vlong)pos * half);
+
+			for(h = c->b->h0; h < c->b->h1; h++){
+				qh = tensorsliceoffset(&c->st->q, (vlong)gt * c->qdim + (vlong)h * c->headsize, c->headsize);
+				if(ai->attn_output_gate)
+					memmove(qh.data, (float*)c->st->qg.data + (vlong)gt * 2 * c->qdim + (vlong)h * 2 * c->headsize, c->headsize * sizeof(float));
+				headnormbiasrope(&qh, &c->lw->bq, &c->lw->q_norm, h, c->headsize, (int)ai->ropedim, ai->rmsnormε, cosp, sinp);
+				if(!kvbf16)
+					kvrhtfwd((float*)qh.data, c->headsize);
+			}
+			for(h = c->b->kvh0; h < c->b->kvh1; h++){
+				vlong slot = c->loff + (vlong)h * ai->maxseq + pos;
+				float *vp = (float*)c->st->v.data + (vlong)gt * c->kvdim + (vlong)h * c->headsize;
+				kh = tensorsliceoffset(&c->st->k, (vlong)gt * c->kvdim + (vlong)h * c->headsize, c->headsize);
+				headnormbiasrope(&kh, &c->lw->bk, &c->lw->k_norm, h, c->headsize, (int)ai->ropedim, ai->rmsnormε, cosp, sinp);
+				if(kvbf16){
+					u16int *kd = (u16int*)((uchar*)kcache->data + slot * krowb);
+					u16int *vd = (u16int*)((uchar*)vcache->data + slot * vrowb);
+					float *kp = (float*)kh.data;
+					int d;
+					for(d = 0; d < c->headsize; d++){
+						kd[d] = f32tobf16(kp[d]);
+						vd[d] = f32tobf16(vp[d]);
+					}
+				} else {
+					kvquantk((uchar*)kcache->data + slot * krowb, (float*)kh.data, c->headsize);
+					kvquantv((uchar*)vcache->data + slot * vrowb, vp, c->headsize);
+				}
+			}
 		}
-		for(h = c->b->kvh0; h < c->b->kvh1; h++){
-			vlong slot = c->loff + (vlong)h * ai->maxseq + pos;
-			kh = tensorsliceoffset(&c->st->k, (vlong)t * c->kvdim + (vlong)h * c->headsize, c->headsize);
-			headnormbiasrope(&kh, &c->lw->bk, &c->lw->k_norm, h, c->headsize, (int)ai->ropedim, ai->rmsnormε, cosp, sinp);
-			kvquantk((uchar*)c->kcache->data + slot * KVKROWBYTES(c->headsize),
-				(float*)kh.data, c->headsize);
-			kvquantv((uchar*)c->vcache->data + slot * KVVROWBYTES(c->headsize),
-				(float*)c->st->v.data + (vlong)t * c->kvdim + (vlong)h * c->headsize, c->headsize);
-		}
+		tokoff += bntok;
 	}
 	if(c->hasidx)
 		attnidxnormupdate(c);
@@ -420,6 +454,46 @@ attnscoresoftmax(float *sp, float *ml, float *op, int valid, int npos, int heads
 	ml[1] = lold + csum;
 }
 
+static void
+attndotbf16gqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale)
+{
+	int q, p, d;
+	float kv[256];
+
+	assert(dhead <= (int)nelem(kv));
+	for(p = 0; p < npos; p++){
+		u16int *kp = (u16int*)(kbase + (vlong)p * 2 * dhead);
+		for(d = 0; d < dhead; d++)
+			kv[d] = bf16tof32(kp[d]);
+		for(q = 0; q < nq; q++){
+			float *qp = qs[q], dot = 0.0f;
+			for(d = 0; d < dhead; d++)
+				dot += qp[d] * kv[d];
+			scores[(vlong)q * npos + p] = dot * scale;
+		}
+	}
+}
+
+static void
+attnaccbf16gqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead)
+{
+	int q, p, d;
+	float vv[256];
+
+	assert(dhead <= (int)nelem(vv));
+	for(p = 0; p < npos; p++){
+		u16int *vp = (u16int*)(vbase + (vlong)p * 2 * dhead);
+		for(d = 0; d < dhead; d++)
+			vv[d] = bf16tof32(vp[d]);
+		for(q = 0; q < nq; q++){
+			float w = probs[(vlong)q * npos + p];
+			float *op = outs[q];
+			for(d = 0; d < dhead; d++)
+				op[d] += w * vv[d];
+		}
+	}
+}
+
 /* The AVX2/AVX512 GQA kernels stride query groups of 4 (the AVX512
  * accumulator over 2) and silently drop any remainder, so ragged nq must
  * take the scalar kernels; one (nq & 3) test covers both. */
@@ -442,7 +516,7 @@ attnaccgqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead
 }
 
 static void
-attntile(AttnCtx *c, int boff, int bntok, int kvlen, int chunk, int nchunks, int task,
+attntile(AttnCtx *c, int bpos, int tokoff, int boff, int bntok, int kvlen, int chunk, int nchunks, int task,
 	float *scores, float *to, float *tml)
 {
 	int nq = bntok * c->gqa, direct = (nchunks <= MAXTHREADS);
@@ -461,14 +535,19 @@ attntile(AttnCtx *c, int boff, int bntok, int kvlen, int chunk, int nchunks, int
 		for(g = 0; g < c->gqa; g++){
 			qi = bt * c->gqa + g;
 			h = kvh * c->gqa + g;
-			qs[qi] = (float*)c->st->q.data + (vlong)(boff + bt) * c->qdim + (vlong)h * c->headsize;
+			qs[qi] = (float*)c->st->q.data + (vlong)(tokoff + boff + bt) * c->qdim + (vlong)h * c->headsize;
 			os[qi] = uto + (vlong)(bt * c->nheads + h) * c->headsize;
 		}
 	}
 
+	int kvbf16 = (c->s->config.kvprec == KVBF16);
+	vlong krowb = c->s->ai->krowb, vrowb = c->s->ai->vrowb;
+
 	cycles(&t2);
-	attndotgqa(scores, qs, (uchar*)c->kcache->data + slot * KVKROWBYTES(c->headsize),
-		nq, npos, c->headsize, invsqrt);
+	if(kvbf16)
+		attndotbf16gqa(scores, qs, (uchar*)c->kcache->data + slot * krowb, nq, npos, c->headsize, invsqrt);
+	else
+		attndotgqa(scores, qs, (uchar*)c->kcache->data + slot * krowb, nq, npos, c->headsize, invsqrt);
 	cycles(&t3);
 	pool.metrics[c->tid].cyclesattndot += (t3 - t2);
 
@@ -476,20 +555,22 @@ attntile(AttnCtx *c, int boff, int bntok, int kvlen, int chunk, int nchunks, int
 		for(g = 0; g < c->gqa; g++, qi++){
 			h = kvh * c->gqa + g;
 			attnscoresoftmax(scores + (vlong)qi * npos, utml + 2 * (bt * c->nheads + h),
-				os[qi], (pool.startpos + boff + bt) - p0 + 1, npos, c->headsize, direct);
+				os[qi], (bpos + boff + bt) - p0 + 1, npos, c->headsize, direct);
 		}
 	}
 	cycles(&t2);
 	pool.metrics[c->tid].cyclesattnsm += (t2 - t3);
 
-	attnaccgqa(os, (uchar*)c->vcache->data + slot * KVVROWBYTES(c->headsize),
-		scores, nq, npos, c->headsize);
+	if(kvbf16)
+		attnaccbf16gqa(os, (uchar*)c->vcache->data + slot * vrowb, scores, nq, npos, c->headsize);
+	else
+		attnaccgqa(os, (uchar*)c->vcache->data + slot * vrowb, scores, nq, npos, c->headsize);
 	cycles(&t3);
 	pool.metrics[c->tid].cyclesattnacc += (t3 - t2);
 }
 
 static void
-attnreduce(AttnCtx *c, int boff, int bntok, int nchunks)
+attnreduce(AttnCtx *c, int tokoff, int boff, int bntok, int nchunks)
 {
 	int totalh = bntok * c->nheads, nred = (nchunks <= MAXTHREADS) ? nchunks : c->nactive;
 	int m0 = (c->tid * totalh) / c->nactive, m1 = ((c->tid + 1) * totalh) / c->nactive;
@@ -505,7 +586,7 @@ attnreduce(AttnCtx *c, int boff, int bntok, int nchunks)
 			if(iml[1] > 0.0f && iml[0] > mmax)
 				mmax = iml[0];
 		}
-		dst = (float*)c->st->xb.data + (vlong)(boff + bt) * c->qdim + (vlong)h * c->headsize;
+		dst = (float*)c->st->xb.data + (vlong)(tokoff + boff + bt) * c->qdim + (vlong)h * c->headsize;
 		memset(dst, 0, (ulong)c->headsize * sizeof(float));
 		for(i = 0; i < nred; i++){
 			float *iml = c->st->attnml + ((vlong)i * c->slotstride + slot) * 2;
@@ -521,9 +602,10 @@ attnreduce(AttnCtx *c, int boff, int bntok, int nchunks)
 		invl = (ltot > 0.0f) ? (1.0f / ltot) : 0.0f;
 		for(d = 0; d < c->headsize; d++)
 			dst[d] *= invl;
-		kvrhtinv(dst, c->headsize);
+		if(c->s->config.kvprec != KVBF16)
+			kvrhtinv(dst, c->headsize);
 		if(c->s->ai->attn_output_gate){
-			float *gp = (float*)c->st->qg.data + (vlong)(boff + bt) * 2 * c->qdim + (vlong)h * 2 * c->headsize + c->headsize;
+			float *gp = (float*)c->st->qg.data + (vlong)(tokoff + boff + bt) * 2 * c->qdim + (vlong)h * 2 * c->headsize + c->headsize;
 			for(d = 0; d < c->headsize; d++)
 				dst[d] *= fastsigmoidf(gp[d]);
 		}
@@ -601,7 +683,7 @@ idxsortints(int *a, int n)
 }
 
 static void
-attnidxselect(AttnCtx *c)
+attnidxselect(AttnCtx *c, int bpos, int tokoff, int bntok)
 {
 	AI *ai = c->s->ai;
 	int nqh = (int)ai->idxnheads, hd = (int)ai->idxheaddim, comp = (int)ai->idxcompress;
@@ -612,8 +694,8 @@ attnidxselect(AttnCtx *c)
 	float invsqrt = 1.0f / (float)sqrt((double)hd);
 	int t, b, h, d;
 
-	for(t = 0; t < pool.ntokens; t++){
-		int pos = pool.startpos + t;
+	for(t = 0; t < bntok; t++){
+		int pos = bpos + t;
 		int nblk = (pos + 1) / comp;
 		int *top = c->st->idxtopblk + (vlong)t * kblk;
 
@@ -629,7 +711,7 @@ attnidxselect(AttnCtx *c)
 			for(d = 0; d < hd; d++)
 				kv[d] = bf16tof32(kb[d]);
 			for(h = 0; h < nqh; h++){
-				float *qh = (float*)c->st->idxqk.data + (vlong)t * qkdim + (vlong)h * hd;
+				float *qh = (float*)c->st->idxqk.data + (vlong)(tokoff + t) * qkdim + (vlong)h * hd;
 				float dot = 0.0f;
 				for(d = 0; d < hd; d++)
 					dot += qh[d] * kv[d];
@@ -674,15 +756,16 @@ attnsparsetile(AttnCtx *c, int tok, int nblk, int nsel, int nvis, int chunk, int
 	int direct = (nchunks <= MAXTHREADS);
 	int kvh = task / nchunks, ci = task % nchunks, p0 = ci * chunk;
 	int npos = nvis - p0, g, h, i;
-	vlong krowb = KVKROWBYTES(c->headsize), vrowb = KVVROWBYTES(c->headsize);
+	vlong krowb = ai->krowb, vrowb = ai->vrowb;
 	vlong kvbase = c->loff + (vlong)kvh * ai->maxseq;
-	uchar kbuf[SPCHUNK * 260], vbuf[SPCHUNK * 132];
+	int kvbf16 = (c->s->config.kvprec == KVBF16);
+	uchar kbuf[SPCHUNK * 512], vbuf[SPCHUNK * 512];
 	float invsqrt = 1.0f / (float)sqrt((double)c->headsize);
 	float *uto = direct ? (c->st->attno + (vlong)ci * c->slotstride * c->headsize) : to;
 	float *utml = direct ? (c->st->attnml + (vlong)ci * c->slotstride * 2) : tml;
 	float *qs[MAXATTNQ], *os[MAXATTNQ];
 
-	assert(chunk <= SPCHUNK && krowb <= 260 && vrowb <= 132);
+	assert(chunk <= SPCHUNK && krowb <= 512 && vrowb <= 512);
 	if(npos > chunk)
 		npos = chunk;
 	for(i = 0; i < npos; i++){
@@ -699,16 +782,22 @@ attnsparsetile(AttnCtx *c, int tok, int nblk, int nsel, int nvis, int chunk, int
 		qs[g] = (float*)c->st->q.data + (vlong)tok * c->qdim + (vlong)h * c->headsize;
 		os[g] = uto + (vlong)h * c->headsize;
 	}
-	attndotgqa(scores, qs, kbuf, c->gqa, npos, c->headsize, invsqrt);
+	if(kvbf16)
+		attndotbf16gqa(scores, qs, kbuf, c->gqa, npos, c->headsize, invsqrt);
+	else
+		attndotgqa(scores, qs, kbuf, c->gqa, npos, c->headsize, invsqrt);
 	for(g = 0; g < c->gqa; g++){
 		h = kvh * c->gqa + g;
 		attnscoresoftmax(scores + (vlong)g * npos, utml + 2 * h, os[g], npos, npos, c->headsize, direct);
 	}
-	attnaccgqa(os, vbuf, scores, c->gqa, npos, c->headsize);
+	if(kvbf16)
+		attnaccbf16gqa(os, vbuf, scores, c->gqa, npos, c->headsize);
+	else
+		attnaccgqa(os, vbuf, scores, c->gqa, npos, c->headsize);
 }
 
 static void
-attncoresparse(AttnCtx *c)
+attncoresparse(AttnCtx *c, int bpos, int tokoff, int bntok)
 {
 	enum { SPCHUNK = 64 };
 	AI *ai = c->s->ai;
@@ -719,9 +808,9 @@ attncoresparse(AttnCtx *c)
 	int t, slot, task;
 	uvlong c0;
 
-	attnidxselect(c);
-	for(t = 0; t < pool.ntokens; t++){
-		int pos = pool.startpos + t;
+	attnidxselect(c, bpos, tokoff, bntok);
+	for(t = 0; t < bntok; t++){
+		int pos = bpos + t;
 		int nblk = (pos + 1) / comp;
 		int nsel = (nblk < kblk) ? nblk : kblk;
 		int ntail = (pos + 1) % comp;
@@ -733,7 +822,7 @@ attncoresparse(AttnCtx *c)
 		int *top = c->st->idxtopblk + (vlong)t * kblk;
 
 		if(c->tid == 0)
-			pool.wall.bytes_attn += (vlong)c->nkvheads * nvis * (KVKROWBYTES(c->headsize) + KVVROWBYTES(c->headsize));
+			pool.wall.bytes_attn += (vlong)c->nkvheads * nvis * (ai->krowb + ai->vrowb);
 		if(nchunks > MAXTHREADS){
 			for(slot = 0; slot < c->nheads; slot++){
 				tml[2 * slot + 0] = -1e30f;
@@ -742,28 +831,28 @@ attncoresparse(AttnCtx *c)
 		}
 		cycles(&c0);
 		for(task = task0; task < task1; task++)
-			attnsparsetile(c, t, nblk, nsel, nvis, SPCHUNK, nchunks, task, top, scores, to, tml);
+			attnsparsetile(c, tokoff + t, nblk, nsel, nvis, SPCHUNK, nchunks, task, top, scores, to, tml);
 		cycleadd(&pool.metrics[c->tid].cyclesattn, c0);
 		attnsyncbarrier(c);
 
 		cycles(&c0);
-		attnreduce(c, t, 1, nchunks);
+		attnreduce(c, tokoff, t, 1, nchunks);
 		cycleadd(&pool.metrics[c->tid].cyclesattn, c0);
 		attnsyncbarrier(c);
 	}
 }
 
 static void
-attncore(AttnCtx *c)
+attncoresess(AttnCtx *c, int bpos, int tokoff, int bntok)
 {
 	float *to = c->st->attno + (vlong)c->tid * c->slotstride * c->headsize;
 	float *tml = c->st->attnml + (vlong)c->tid * c->slotstride * 2;
 	float scores[MAXATTNQ * KVCHUNK];
-	int maxbntok = MTP_MAX_DRAFT + 1, boff, bntok;
+	int maxbntok = MTP_MAX_DRAFT + 1, boff, cur;
 	uvlong t;
 
-	if(c->hasidx && ((pool.startpos + pool.ntokens) / (int)c->s->ai->idxcompress) > (int)(c->s->ai->idxbudget / c->s->ai->idxcompress)){
-		attncoresparse(c);
+	if(c->hasidx && ((bpos + bntok) / (int)c->s->ai->idxcompress) > (int)(c->s->ai->idxbudget / c->s->ai->idxcompress)){
+		attncoresparse(c, bpos, tokoff, bntok);
 		return;
 	}
 
@@ -772,18 +861,18 @@ attncore(AttnCtx *c)
 	if(maxbntok < 1)
 		maxbntok = 1;
 
-	for(boff = 0; boff < pool.ntokens; boff += maxbntok){
+	for(boff = 0; boff < bntok; boff += maxbntok){
 		int kvlen, chunk, nchunks, ntasks, task0, task1, task, slot;
 
-		bntok = pool.ntokens - boff;
-		if(bntok > maxbntok)
-			bntok = maxbntok;
-		kvlen = pool.startpos + boff + bntok;
+		cur = bntok - boff;
+		if(cur > maxbntok)
+			cur = maxbntok;
+		kvlen = bpos + boff + cur;
 		if(c->tid == 0)
-			pool.wall.bytes_attn += (vlong)c->nkvheads * kvlen * (KVKROWBYTES(c->headsize) + KVVROWBYTES(c->headsize));
+			pool.wall.bytes_attn += (vlong)c->nkvheads * kvlen * (c->s->ai->krowb + c->s->ai->vrowb);
 		attnchunks(kvlen, c->nkvheads, c->nactive, &chunk, &nchunks);
 		if(nchunks > MAXTHREADS){
-			for(slot = 0; slot < bntok * c->nheads; slot++){
+			for(slot = 0; slot < cur * c->nheads; slot++){
 				tml[2 * slot + 0] = -1e30f;
 				tml[2 * slot + 1] = 0.0f;
 			}
@@ -794,14 +883,33 @@ attncore(AttnCtx *c)
 		task1 = ((c->tid + 1) * ntasks) / c->nactive;
 		cycles(&t);
 		for(task = task0; task < task1; task++)
-			attntile(c, boff, bntok, kvlen, chunk, nchunks, task, scores, to, tml);
+			attntile(c, bpos, tokoff, boff, cur, kvlen, chunk, nchunks, task, scores, to, tml);
 		cycleadd(&pool.metrics[c->tid].cyclesattn, t);
 		attnsyncbarrier(c);
 
 		cycles(&t);
-		attnreduce(c, boff, bntok, nchunks);
+		attnreduce(c, tokoff, boff, cur, nchunks);
 		cycleadd(&pool.metrics[c->tid].cyclesattn, t);
 		attnsyncbarrier(c);
+	}
+}
+
+static void
+attncore(AttnCtx *c)
+{
+	int nb = (pool.batchn > 1) ? pool.batchn : 1, bi, tokoff = 0;
+
+	for(bi = 0; bi < nb; bi++){
+		AttnCtx bc = *c;
+		int bpos = (pool.batchn > 1) ? pool.batchpos[bi] : (int)pool.startpos;
+		int bntok = (pool.batchn > 1) ? pool.batchntok[bi] : pool.ntokens;
+		if(pool.batchn > 1){
+			bc.s = pool.batchsess[bi];
+			bc.kcache = &bc.s->kcache;
+			bc.vcache = &bc.s->vcache;
+		}
+		attncoresess(&bc, bpos, tokoff, bntok);
+		tokoff += bntok;
 	}
 }
 
@@ -985,25 +1093,32 @@ gdnproj(GdnCtx *c)
 static void
 gdnconvstep(GdnCtx *c)
 {
-	int K = c->s->ai->linear_kernel, t, kk;
+	int K = c->s->ai->linear_kernel, nb = (pool.batchn > 1) ? pool.batchn : 1;
+	int bi, tokoff = 0, t, kk;
 	ThreadBounds *b = c->b;
 	float *cs, *cw, *qkv;
 	uvlong c0;
 
 	cycles(&c0);
 	if(b->gdn_conv_r1 > b->gdn_conv_r0){
-		cs = (float*)c->st->gdn_conv.data + (vlong)c->lidx * c->convdim * (K - 1);
 		cw = (float*)c->lw->conv1d_w.data;
-		for(t = 0; t < pool.ntokens; t++){
-			qkv = (float*)c->st->gdn_qkv.data + (vlong)t * c->convdim;
-			gdnconv(qkv, cs, cw, c->convdim, b->gdn_conv_r0, b->gdn_conv_r1, K);
-			if(pool.verify_mode && t < pool.ntokens - 1 && c->s->gdn_conv_bak != nil){
-				vlong ctot = (vlong)c->st->gdn_conv.rows * c->st->gdn_conv.cols;
-				vlong rlen = b->gdn_conv_r1 - b->gdn_conv_r0;
-				float *dst = c->s->gdn_conv_bak + (vlong)t * ctot + (vlong)c->lidx * c->convdim * (K - 1);
-				for(kk = 0; kk < K - 1; kk++)
-					memmove(dst + (vlong)kk * c->convdim + b->gdn_conv_r0, cs + (vlong)kk * c->convdim + b->gdn_conv_r0, (ulong)rlen * sizeof(float));
+		for(bi = 0; bi < nb; bi++){
+			AISession *sb = (pool.batchn > 1) ? pool.batchsess[bi] : c->s;
+			int bntok = (pool.batchn > 1) ? pool.batchntok[bi] : pool.ntokens;
+			int bver = (pool.batchn > 1) ? (bntok > 1) : pool.verify_mode;
+			cs = (float*)sb->state.gdn_conv.data + (vlong)c->lidx * c->convdim * (K - 1);
+			for(t = 0; t < bntok; t++){
+				qkv = (float*)c->st->gdn_qkv.data + (vlong)(tokoff + t) * c->convdim;
+				gdnconv(qkv, cs, cw, c->convdim, b->gdn_conv_r0, b->gdn_conv_r1, K);
+				if(bver && t < bntok - 1 && sb->gdn_conv_bak != nil){
+					vlong ctot = (vlong)sb->state.gdn_conv.rows * sb->state.gdn_conv.cols;
+					vlong rlen = b->gdn_conv_r1 - b->gdn_conv_r0;
+					float *dst = sb->gdn_conv_bak + (vlong)t * ctot + (vlong)c->lidx * c->convdim * (K - 1);
+					for(kk = 0; kk < K - 1; kk++)
+						memmove(dst + (vlong)kk * c->convdim + b->gdn_conv_r0, cs + (vlong)kk * c->convdim + b->gdn_conv_r0, (ulong)rlen * sizeof(float));
+				}
 			}
+			tokoff += bntok;
 		}
 	}
 	cycleadd(&pool.metrics[c->tid].cyclesgdnconv, c0);
@@ -1011,15 +1126,15 @@ gdnconvstep(GdnCtx *c)
 }
 
 static void
-gdnstatebackup(GdnCtx *c, int t, vlong off, float *S, vlong elems, int nt)
+gdnstatebackup(AISession *sb, int bver, int bntok, int t, vlong off, float *S, vlong elems, int nt)
 {
 	vlong stot;
 	float *dst;
 
-	if(!pool.verify_mode || t >= pool.ntokens - 1 || c->s->gdn_state_bak == nil)
+	if(!bver || t >= bntok - 1 || sb->gdn_state_bak == nil)
 		return;
-	stot = (vlong)c->st->gdn_state.rows * c->st->gdn_state.cols;
-	dst = c->s->gdn_state_bak + (vlong)t * stot + off;
+	stot = (vlong)sb->state.gdn_state.rows * sb->state.gdn_state.cols;
+	dst = sb->gdn_state_bak + (vlong)t * stot + off;
 	if(nt)
 		copynt(dst, S, (int)(elems * sizeof(float)));
 	else
@@ -1031,34 +1146,43 @@ gdnrecpaneled(GdnCtx *c)
 {
 	int nchunks = c->dv >> 5, tot = c->nvheads * nchunks;
 	int idx0 = (c->tid * tot) / c->nactive, idx1 = ((c->tid + 1) * tot) / c->nactive;
+	int nb = (pool.batchn > 1) ? pool.batchn : 1, bi, tokoff = 0;
 	vlong panelsz = (vlong)c->dv * 32;
 	float qh[256], khv[256];
 	float *dtbias = (float*)c->lw->dt_bias.data, *alog = (float*)c->lw->A_log.data;
 	int idx, h, ch, kh, t;
 
-	for(idx = idx0; idx < idx1; idx++){
-		vlong j0, paneloff;
-		float *S;
+	for(bi = 0; bi < nb; bi++){
+		AISession *sb = (pool.batchn > 1) ? pool.batchsess[bi] : c->s;
+		int bntok = (pool.batchn > 1) ? pool.batchntok[bi] : pool.ntokens;
+		int bver = (pool.batchn > 1) ? (bntok > 1) : pool.verify_mode;
 
-		h = idx / nchunks;
-		ch = idx % nchunks;
-		j0 = (vlong)ch << 5;
-		kh = h / c->r;
-		paneloff = ((vlong)c->lidx * tot + idx) * panelsz;
-		S = (float*)c->st->gdn_state.data + paneloff;
+		for(idx = idx0; idx < idx1; idx++){
+			vlong j0, paneloff;
+			float *S;
 
-		for(t = 0; t < pool.ntokens; t++){
-			float *qkv = (float*)c->st->gdn_qkv.data + (vlong)t * c->convdim;
-			float *bp = (float*)c->st->gdn_b.data + (vlong)t * c->nvheads;
-			float *ap = (float*)c->st->gdn_a.data + (vlong)t * c->nvheads;
-			float *yp = (float*)c->st->gdn_y.data + (vlong)t * c->valdim;
-			float beta, decay;
+			h = idx / nchunks;
+			ch = idx % nchunks;
+			j0 = (vlong)ch << 5;
+			kh = h / c->r;
+			paneloff = ((vlong)c->lidx * tot + idx) * panelsz;
+			S = (float*)sb->state.gdn_state.data + paneloff;
 
-			gdnqknormdecay(qh, khv, qkv + kh * c->dv, qkv + c->keydim + kh * c->dv, c->dv, c->qscale,
-				bp[h], ap[h], dtbias[h], alog[h], &beta, &decay);
-			gdnchunk(S, qh, khv, qkv + 2 * c->keydim + h * c->dv, yp + h * c->dv, c->dv, c->dv, j0, decay, beta);
-			gdnstatebackup(c, t, paneloff, S, panelsz, 1);
+			for(t = 0; t < bntok; t++){
+				int gt = tokoff + t;
+				float *qkv = (float*)c->st->gdn_qkv.data + (vlong)gt * c->convdim;
+				float *bp = (float*)c->st->gdn_b.data + (vlong)gt * c->nvheads;
+				float *ap = (float*)c->st->gdn_a.data + (vlong)gt * c->nvheads;
+				float *yp = (float*)c->st->gdn_y.data + (vlong)gt * c->valdim;
+				float beta, decay;
+
+				gdnqknormdecay(qh, khv, qkv + kh * c->dv, qkv + c->keydim + kh * c->dv, c->dv, c->qscale,
+					bp[h], ap[h], dtbias[h], alog[h], &beta, &decay);
+				gdnchunk(S, qh, khv, qkv + 2 * c->keydim + h * c->dv, yp + h * c->dv, c->dv, c->dv, j0, decay, beta);
+				gdnstatebackup(sb, bver, bntok, t, paneloff, S, panelsz, 1);
+			}
 		}
+		tokoff += bntok;
 	}
 }
 
@@ -1108,28 +1232,36 @@ gdnrecplain(GdnCtx *c)
 {
 	float qh[256], khv[256];
 	float *dtbias = (float*)c->lw->dt_bias.data, *alog = (float*)c->lw->A_log.data, *gnorm = (float*)c->lw->lin_norm.data;
-	int h, kh, t;
+	int nb = (pool.batchn > 1) ? pool.batchn : 1, bi, tokoff = 0, h, kh, t;
 
 	assert(c->s->ai->arch != AQWEN4);
 
-	for(h = c->b->gdn_h0; h < c->b->gdn_h1; h++){
-		vlong soff = ((vlong)c->lidx * c->nvheads + h) * c->dv * c->dv;
-		float *S = (float*)c->st->gdn_state.data + soff;
-		kh = h / c->r;
-		for(t = 0; t < pool.ntokens; t++){
-			float *qkv = (float*)c->st->gdn_qkv.data + (vlong)t * c->convdim;
-			float *z = (float*)c->st->gdn_z.data + (vlong)t * c->valdim;
-			float *bp = (float*)c->st->gdn_b.data + (vlong)t * c->nvheads;
-			float *ap = (float*)c->st->gdn_a.data + (vlong)t * c->nvheads;
-			float *yp = (float*)c->st->gdn_y.data + (vlong)t * c->valdim;
-			float beta, decay;
+	for(bi = 0; bi < nb; bi++){
+		AISession *sb = (pool.batchn > 1) ? pool.batchsess[bi] : c->s;
+		int bntok = (pool.batchn > 1) ? pool.batchntok[bi] : pool.ntokens;
+		int bver = (pool.batchn > 1) ? (bntok > 1) : pool.verify_mode;
 
-			gdnqknormdecay(qh, khv, qkv + kh * c->dv, qkv + c->keydim + kh * c->dv, c->dv, c->qscale,
-				bp[h], ap[h], dtbias[h], alog[h], &beta, &decay);
-			gdnhead(S, qh, khv, qkv + 2 * c->keydim + h * c->dv, z + h * c->dv, gnorm, yp + h * c->dv,
-				c->dv, c->dv, decay, beta, c->s->ai->rmsnormε);
-			gdnstatebackup(c, t, soff, S, (vlong)c->dv * c->dv, 0);
+		for(h = c->b->gdn_h0; h < c->b->gdn_h1; h++){
+			vlong soff = ((vlong)c->lidx * c->nvheads + h) * c->dv * c->dv;
+			float *S = (float*)sb->state.gdn_state.data + soff;
+			kh = h / c->r;
+			for(t = 0; t < bntok; t++){
+				int gt = tokoff + t;
+				float *qkv = (float*)c->st->gdn_qkv.data + (vlong)gt * c->convdim;
+				float *z = (float*)c->st->gdn_z.data + (vlong)gt * c->valdim;
+				float *bp = (float*)c->st->gdn_b.data + (vlong)gt * c->nvheads;
+				float *ap = (float*)c->st->gdn_a.data + (vlong)gt * c->nvheads;
+				float *yp = (float*)c->st->gdn_y.data + (vlong)gt * c->valdim;
+				float beta, decay;
+
+				gdnqknormdecay(qh, khv, qkv + kh * c->dv, qkv + c->keydim + kh * c->dv, c->dv, c->qscale,
+					bp[h], ap[h], dtbias[h], alog[h], &beta, &decay);
+				gdnhead(S, qh, khv, qkv + 2 * c->keydim + h * c->dv, z + h * c->dv, gnorm, yp + h * c->dv,
+					c->dv, c->dv, decay, beta, c->s->ai->rmsnormε);
+				gdnstatebackup(sb, bver, bntok, t, soff, S, (vlong)c->dv * c->dv, 0);
+			}
 		}
+		tokoff += bntok;
 	}
 }
 

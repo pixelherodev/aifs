@@ -3,7 +3,6 @@
 #include <thread.h>
 #include "dat.h"
 #include "fns.h"
-#include "gpu.h"
 
 AISessionConfig config;
 int mainstacksize = 1024*1024;

@@ -802,6 +802,31 @@ fixupqwen35(AI *ai)
 	}
 }
 
+static void
+fixupdflash(AI *ai)
+{
+	DFlashModel *df = ai->dflash;
+	int l, i, half;
+
+	if(df == nil)
+		return;
+	ensuref32(&df->hidden_norm);
+	ensuref32(&df->norm);
+	for(l = 0; l < (int)df->nlayers; l++){
+		DFlashLayer *dl = &df->layers[l];
+		ensuref32(&dl->input_norm);
+		ensuref32(&dl->attn_conv_base);
+		ensuref32(&dl->q_norm);
+		ensuref32(&dl->k_norm);
+		ensuref32(&dl->post_attn_norm);
+		ensuref32(&dl->mlp_conv_base);
+	}
+	half = (int)df->dhead >> 1;
+	assert(half > 0 && half <= (int)nelem(df->ropeinvf));
+	for(i = 0; i < half; i++)
+		df->ropeinvf[i] = (float)pow((double)df->rope_theta, -2.0 * (double)i / (double)df->dhead);
+}
+
 static u64int
 r64(uchar **pp)
 {
@@ -1423,6 +1448,7 @@ aiload(AI *ai, char *aifile, char *mtpfile)
 	}
 
 	fixupqwen35(ai);
+	fixupdflash(ai);
 	initropecache(ai);
 	if(gpu.loadaux != nil)
 		gpu.loadaux(ai);

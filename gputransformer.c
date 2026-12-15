@@ -393,6 +393,14 @@ gpusessinit(AISession *s, int nfull, int nlinear)
 	s->gpusessid = gpusessioninit(nfull, s->maxseq > 0 ? s->maxseq : (int)ai->maxseq, nlinear, ai->mtp_nlayers > 0 || ai->dflash != nil, pleconvsize(ai), s->config.kvprec);
 }
 
+static int
+gpusessrestore(AISession *s)
+{
+	if(s->gpusessid > 0)
+		return gpusessionrestore(s->gpusessid);
+	return 0;
+}
+
 static void
 gpusessreset(AISession *s)
 {
@@ -1059,6 +1067,7 @@ gputransformerinit(void)
 	gpu.profformat = gpuprofformat;
 	gpu.loadaux = gpuloadaux;
 	gpu.sessinit = gpusessinit;
+	gpu.sessrestore = gpusessrestore;
 	gpu.sessreset = gpusessreset;
 	gpu.sessfree = gpusessfree;
 	gpu.snapsave = gpusesssnapsave;

@@ -496,7 +496,7 @@ mtpstep(int tid, int nactive)
 	for(l = 0; l < (int)ai->mtp_nlayers; l++){
 		lw = &ai->mtp_layers[l];
 		loff = (vlong)l * ai->nkvheads * ai->maxseq;
-		fullattnlayerstep(s, lw, &s->mtp_kcache, &s->mtp_vcache, loff, l, tid, nactive, &localsense);
+		fullattnlayerstep(s, lw, &s->mtp_kcache, &s->mtp_vcache, loff, l, -1, tid, nactive, &localsense);
 	}
 
 	if(!pool.mtp_prefill){
@@ -879,6 +879,16 @@ ngramdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 }
 
 static int
+dflashready(AISession *s)
+{
+	if(s == nil || s->ai == nil || s->ai->dflash == nil)
+		return 0;
+	if(s->gpusessid > 0)
+		return gpu.dflashready != nil && gpu.dflashready(s);
+	return cpudflashready(s);
+}
+
+static int
 dflashdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 {
 	AI *ai = s->ai;
@@ -903,7 +913,10 @@ dflashdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 	for(t = 1; t < blk; t++)
 		tensorcopyf32(xembed + (vlong)t * dim, embedrow(ai, df->mask_token_id), ai->tokenembeddingtable.kind, dim);
 
-	gpu.dflashdraft(s, xembed, (int)s->pos, blk, predh, topkv, topki);
+	if(s->gpusessid > 0 && gpu.dflashdraft != nil)
+		gpu.dflashdraft(s, xembed, (int)s->pos, blk, predh, topkv, topki);
+	else
+		cpudflashdraft(s, xembed, (int)s->pos, blk, predh, topkv, topki);
 	ndraft = dflashselect(s, tok, qdist, k, predh, topkv, topki);
 
 	free(xembed);
@@ -1043,8 +1056,11 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft, 
 		memmove(s->state.logits.data, s->verify_logits + (vlong)ncommit * ai->nvocab, (ulong)((vlong)ai->nvocab * sizeof(float)));
 	}
 
-	if(ai->dflash != nil && gpu.dflashctx != nil){
-		gpu.dflashctx(s, (int)s->pos, 1 + ncommit);
+	if(ai->dflash != nil && dflashready(s)){
+		if(s->gpusessid > 0 && gpu.dflashctx != nil)
+			gpu.dflashctx(s, (int)s->pos, 1 + ncommit);
+		else
+			cpudflashctx(s, (int)s->pos, 1 + ncommit);
 		s->dflash_ctx_pos = (int)s->pos + 1 + ncommit;
 	} else if(ai->mtp_nlayers > 0 && ncommit > 0){
 		href = malloc((ulong)((vlong)ncommit * hdim * sizeof(float)));
@@ -1085,7 +1101,7 @@ aistep(AISession *s)
 	if(s->mtp_qhead < s->mtp_qtail)
 		return (vlong)s->mtp_queue[s->mtp_qhead++];
 
-	usedflash = (ai->dflash != nil && s->mtp_k > 0 && gpu.dflashready != nil && gpu.dflashready(s));
+	usedflash = (s->mtp_k > 0 && dflashready(s));
 	usemtp = (!usedflash && ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid);
 	usespec = usedflash || usemtp;
 	tok[0] = s->mtp_has_pending ? s->mtp_pending_tok : aisample(s);
@@ -1194,7 +1210,7 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 
 		for(b = 0; b < ng; b++){
 			AISession *s = gsess[b];
-			int usedflash = (ai->dflash != nil && s->mtp_k > 0 && gpu.dflashready != nil && gpu.dflashready(s));
+			int usedflash = (s->mtp_k > 0 && dflashready(s));
 			int kb = 0, nd = 0, fromng = 0;
 
 			if(!(s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64
@@ -1258,7 +1274,10 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 					tensorcopyf32(xembed + (vlong)(eoff + t) * dim, embedrow(ai, df->mask_token_id), ai->tokenembeddingtable.kind, dim);
 				eoff += blk;
 			}
-			gpu.dflashdraftbatch(dfsess, xembed, dfctxpos, dfblks, ndf, predh, topkv, topki);
+			if(dfsess[0]->gpusessid > 0 && gpu.dflashdraftbatch != nil)
+				gpu.dflashdraftbatch(dfsess, xembed, dfctxpos, dfblks, ndf, predh, topkv, topki);
+			else
+				cpudflashdraftbatch(dfsess, xembed, dfctxpos, dfblks, ndf, predh, topkv, topki);
 			for(j = 0; j < ndf; j++){
 				int sb = dfmap[j], kb = dfblks[j] - 1;
 				gndraft[sb] = dflashselect(dfsess[j], ltok[sb], qdist[sb], kb,
@@ -1355,10 +1374,14 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 			s->mtp_ema_acc = 0.8f * s->mtp_ema_acc + 0.2f * ((float)nacc / (float)nd);
 
 			if(ncommit < nd){
-				if(ai->arch == AQWEN4 && ai->plefd >= 0)
-					memmove(s->pletokhist, s->plehistbak[ncommit], sizeof(s->pletokhist));
-				if(gpu.gdnrollbackslot != nil)
-					gpu.gdnrollbackslot(s, b, ncommit);
+				if(s->gpusessid > 0){
+					if(ai->arch == AQWEN4 && ai->plefd >= 0)
+						memmove(s->pletokhist, s->plehistbak[ncommit], sizeof(s->pletokhist));
+					if(gpu.gdnrollbackslot != nil)
+						gpu.gdnrollbackslot(s, b, ncommit);
+				} else {
+					gdnrollback(s, ncommit);
+				}
 			}
 			if(!hiteos && !s->mtp_has_pending){
 				if(usegputopk)
@@ -1377,7 +1400,11 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 		}
 	}
 
-	if(tot > ng && ai->dflash != nil && gpu.dflashctxbatch != nil)
-		gpu.dflashctxbatch(gsess, gpos, dfntok, gtoff, ng, tot);
+	if(tot > ng && ai->dflash != nil){
+		if(gsess[0]->gpusessid > 0 && gpu.dflashctxbatch != nil)
+			gpu.dflashctxbatch(gsess, gpos, dfntok, gtoff, ng, tot);
+		else if(cpudflashready(gsess[0]))
+			cpudflashctxbatch(gsess, gpos, dfntok, gtoff, ng, tot);
+	}
 	return 0;
 }

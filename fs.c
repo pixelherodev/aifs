@@ -5,7 +5,9 @@
 #include <9p.h>
 #include "dat.h"
 #include "fns.h"
+#ifdef USE_GPU
 #include "gpu.h"
+#endif
 
 enum {
 	Qrootctl = 1,
@@ -2023,7 +2025,7 @@ threadmain(int argc, char **argv)
 	if(aisnapinitmodel(&srvstate.model, &srvstate.scratch, &srvstate.snap) < 0)
 		sysfatal("failed to initialize session snapshot: %r");
 	prefixinit(srvstate.scratch.nfull, &srvstate.snap, config.model);
-	maxslots = (usegpu && gpuactive()) ? MAXBATCH : 1;
+	maxslots = MAXBATCH;
 
 	aisrv = aisrvtmpl;
 	aisrv.tree = alloctree(nil, nil, DMDIR|0555, destroyfile);

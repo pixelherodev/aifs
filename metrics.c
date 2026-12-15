@@ -461,6 +461,7 @@ fmtcpuphases(char *p, char *e, AI *model, CycleSummary *cs, vlong ngen, double g
 		{ "W13+SwiGLU",            (double)pool.wall.w13 / 1e6,      pool.wall.bytes_w13,                                         1, 1 },
 		{ "W2+Res",                (double)pool.wall.w2 / 1e6,       pool.wall.bytes_w2,                                          1, 1 },
 		{ "MTP FC Proj",           (double)pool.wall.mtp_fc / 1e6,   pool.wall.bytes_mtp_fc,                                      pool.wall.mtp_fc > 0, 1 },
+		{ "DFlash2 (CPU)",         (double)pool.wall.dflash / 1e6,   0,                                                           pool.wall.dflash > 0, 0 },
 		{ "Wcls (Logits)",         (double)pool.wall.cls / 1e6,      pool.wall.bytes_cls,                                         1, 1 },
 	};
 
@@ -692,7 +693,7 @@ metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong startt
 		pool.wall.attn + pool.wall.wo + pool.wall.gdn_proj + pool.wall.gdn_conv +
 		pool.wall.gdn_rec + pool.wall.gdn_out + pool.wall.router + pool.wall.moehook +
 		pool.wall.w13 + pool.wall.w2 + pool.wall.moecommit + pool.wall.moepromo + pool.wall.ple +
-		pool.wall.mtp_fc + pool.wall.cls) / 1e6;
+		pool.wall.mtp_fc + pool.wall.dflash + pool.wall.cls) / 1e6;
 	hasgpu = (gpuwallms > 0.0);
 	phasewallms = cpuwallms + gpuwallms;
 
@@ -770,7 +771,7 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 		pool.wall.attn + pool.wall.wo + pool.wall.gdn_proj + pool.wall.gdn_conv +
 		pool.wall.gdn_rec + pool.wall.gdn_out + pool.wall.router + pool.wall.moehook +
 		pool.wall.w13 + pool.wall.w2 + pool.wall.moecommit + pool.wall.moepromo + pool.wall.ple +
-		pool.wall.mtp_fc + pool.wall.cls) / 1e6;
+		pool.wall.mtp_fc + pool.wall.dflash + pool.wall.cls) / 1e6;
 	hasgpu = (gpuwallms > 0.0);
 	phasewallms = cpuwallms + gpuwallms;
 

@@ -2,7 +2,6 @@
 #include <libc.h>
 #include "dat.h"
 #include "fns.h"
-#include "gpu.h"
 
 enum {
 	NPCACHE = 4,
@@ -360,7 +359,7 @@ prefixslotfill(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *syspro
 		prefixcacheclear(pc);
 		return -1;
 	}
-	if(s->gpusessid > 0 && gpusessionrestore(s->gpusessid) < 0){
+	if(s->gpusessid > 0 && gpu.sessrestore != nil && gpu.sessrestore(s) < 0){
 		/* An evicted session has NULL device buffers: the xfers below
 		 * would read nothing and we would cache a slot of stale state.
 		 * Pull the buffers back first; on failure drop the slot. */
@@ -405,7 +404,7 @@ prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong
 
 		/* restore before touching disk or s->mtp_h: a failed restore
 		 * must not waste the snapshot reads or half-mutate the session */
-		if(gpusessionrestore(s->gpusessid) < 0)
+		if(gpu.sessrestore != nil && gpu.sessrestore(s) < 0)
 			return -1;
 		kvbuf = malloc((ulong)kvbytes);
 		mtpkvbuf = (mtpkvbytes > 0 ? malloc((ulong)mtpkvbytes) : nil);
@@ -561,7 +560,7 @@ prefixloadhashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 			/* Check before mutating: aisnaprestore rewrites the session,
 			 * so a failed pull-back must leave it untouched and report a
 			 * miss instead. */
-			if(s->gpusessid > 0 && gpusessionrestore(s->gpusessid) < 0){
+			if(s->gpusessid > 0 && gpu.sessrestore != nil && gpu.sessrestore(s) < 0){
 				fprint(2, "aifs: prefix load %016llux%016llux hit: gpu restore failed (%r)\n", h1, h2);
 				return 0;
 			}
@@ -719,7 +718,7 @@ prefixsavehashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 			}
 			/* Same evicted-session hazard as the load path: the xfers
 			 * below would write nothing into pstore.tmpl/kvbuf. */
-			if(gpusessionrestore(s->gpusessid) < 0){
+			if(gpu.sessrestore != nil && gpu.sessrestore(s) < 0){
 				fprint(2, "aifs: prefix save %016llux%016llux: gpu restore failed (%r)\n", h1, h2);
 				free(kvbuf);
 				free(mtpkvbuf);
