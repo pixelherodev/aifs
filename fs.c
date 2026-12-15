@@ -1609,13 +1609,10 @@ static Session *savequeue[SAVEQUEUECAP];
 static int saveqhead, saveqcount;
 
 static void
-savequeueadd(Session *s)
+savequeueaddlocked(Session *s)
 {
-	qlock(&srvstate.lk);
-	if(s->closing){
-		qunlock(&srvstate.lk);
+	if(s->closing)
 		return;
-	}
 	s->saveh1 = s->turnh1;
 	s->saveh2 = s->turnh2;
 	if(s->inqueue){
@@ -1630,7 +1627,6 @@ savequeueadd(Session *s)
 	}else
 		fprint(2, "aifs: save queue full (%d), dropping snapshot for id %d\n",
 			saveqcount, s->id);
-	qunlock(&srvstate.lk);
 }
 
 static void
@@ -1649,7 +1645,9 @@ saveproc(void *arg)
 		saveqhead = (saveqhead + 1) % SAVEQUEUECAP;
 		saveqcount--;
 		s->inqueue = 0;
-		if(!s->savepending || s->closing || s->generating || s->pending || s->npromptfids > 0){
+		/* Only skip if closed or already generating the next turn;
+		 * npromptfids > 0 or pending have not mutated s->session yet. */
+		if(!s->savepending || s->closing || s->generating){
 			s->savepending = 0;
 			decrefsess(s);
 			qunlock(&srvstate.lk);
@@ -1992,6 +1990,10 @@ turnfinish(ActiveTurn *at)
 	s->lastactive = nsec();
 	s->done = 1;
 	s->generating = 0;
+	/* Enqueue before drainwaiters under the same lock so saveproc wakes
+	 * with generating==0 before the client can race ahead on EOF. */
+	if(!stopnow && at->gentokens != nil)
+		savequeueaddlocked(s);
 	drainwaiters(s);
 #ifdef USE_GPU
 	if(s->closing && !s->saving && s->session.gpusessid > 0){
@@ -1999,14 +2001,6 @@ turnfinish(ActiveTurn *at)
 		s->session.gpusessid = 0;
 	}
 #endif
-	qunlock(&srvstate.lk);
-
-	/* Enqueue after generating=0 so saveproc doesn't see generating==1 and drop
-	 * the snapshot; turnfinish still holds its ref until decrefsess below. */
-	if(!stopnow && at->gentokens != nil)
-		savequeueadd(s);
-
-	qlock(&srvstate.lk);
 	decrefsess(s);
 	qunlock(&srvstate.lk);
 
@@ -2096,6 +2090,7 @@ schedadmit(ActiveTurn *slots, int *nactive, int maxslots)
 			free(pbuf);
 			continue;
 		}
+		waitsaving(s);
 		s->savepending = 0;
 		s->ref++;
 		s->generating = 1;
@@ -2271,7 +2266,7 @@ threadmain(int argc, char **argv)
 		threadpostmountsrv(&aisrv, srvname, mtpt, MREPL);
 	}
 
-	proccreate(saveproc, nil, 64*1024);
+	proccreate(saveproc, nil, 512*1024);
 
 	for(;;){
 		int i, ndec = 0, npf = 0, pfidx = -1;
