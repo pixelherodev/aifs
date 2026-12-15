@@ -3181,7 +3181,7 @@ kvcachefill_sparse(GpuSession *gs, int fidx, int comp, int maxnblk, int cursp, i
 static void
 attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, int startpos, int ntok, int basetok, int kvprec, GpuSession *dramgs, cl_event *evout)
 {
-	enum { QSASLICE = 256 };
+	enum { QSASLICE = 256, QSASLICEDRAM = 64 };
 	GpuModelCfg *m = &gpumodel;
 	int gqa = m->nheads / m->nkvheads;
 	int nwgq = attnnwgq(gqa);
@@ -3190,7 +3190,12 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 	int comp = m->idxcompress, kblk = m->idxbudget / m->idxcompress;
 	int maxblks = maxseq / comp;
 	int qkdim = (m->idxnheads + m->idxkvheads) * m->idxheaddim;
-	int slice = (ntok > QSASLICE) ? QSASLICE : ntok;
+	/* DRAM-KV (non-resident) prefill caps the slice at 64 tokens so the 4-token
+	 * tail stays inside KVCTAIL and the block union inside KVCSLOTS, keeping
+	 * kvcachefill_sparse on the block-cache fast path instead of falling into
+	 * the single-threaded packed DDR5 gather (R1). */
+	int slicemax = (dramgs != NULL) ? QSASLICEDRAM : QSASLICE;
+	int slice = (ntok > slicemax) ? slicemax : ntok;
 	int off;
 
 	assert(kblk <= 1024);
@@ -4981,7 +4986,7 @@ moecacheplan(MoePromItem *plan, int maxn)
 }
 
 void
-gpumoepromesync(int isprefill)
+gpumoepromesync(int isprefill, int interleave)
 {
 	static unsigned int decstep;
 	int budget, nplan;
@@ -4992,6 +4997,10 @@ gpumoepromesync(int isprefill)
 		return;
 	if(isprefill){
 		budget = moecache.vramfull ? 256 : moecache.nslots;
+		/* Interleaved prefill (decode sessions queued): cap the promote burst so
+		 * the gpulock-held DMA upload cannot stall the waiting decoders (R4). */
+		if(interleave && budget > 32)
+			budget = 32;
 	} else {
 		decstep++;
 		if(!moecache.vramfull && moecache.statpromotes < (unsigned long long)moecache.nslots){

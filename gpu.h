@@ -130,7 +130,7 @@ void gpumoecachereg(int layer, int expert,
 	int kind1, int rows1, int cols1, int g1, int ng1, long long bb1, long long tb1, void *d1,
 	int kind3, int rows3, int cols3, int g3, int ng3, long long bb3, long long tb3, void *d3,
 	int kind2, int rows2, int cols2, int g2, int ng2, long long bb2, long long tb2, void *d2);
-void gpumoepromesync(int isprefill);
+void gpumoepromesync(int isprefill, int interleave);
 int gpumoecacheactive(void);
 int gpumoecachecold(void);
 void gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake, int isprefill);

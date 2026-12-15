@@ -1674,10 +1674,16 @@ turnprefillstep(ActiveTurn *at, int hasdecoders)
 	if(chunk > maxchunk)
 		chunk = maxchunk;
 
+	/* Decode sessions queued behind this prefill: tell the GPU final step so
+	 * MoE promote bursts are throttled instead of stalling every decoder.
+	 * Cleared right after the chunk so the flag cannot leak into other callers. */
+	pool.prefillinterleave = hasdecoders;
 	if(aiprefillchunk(&s->session, at->pftoks + at->pfoff, chunk) < 0){
+		pool.prefillinterleave = 0;
 		turnabortprefill(at, -1);
 		return -1;
 	}
+	pool.prefillinterleave = 0;
 	at->pfoff += chunk;
 	if(at->pfsysend > 0 && at->pfoff == at->pfsysend){
 		prefixsave(&s->session, s->session.config.sysprompt);

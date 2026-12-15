@@ -591,6 +591,8 @@ aiprefill(AISession *s, u32int *tokens, int ntokens)
 	int off, chunk, maxchunk;
 
 	assert(s != nil && tokens != nil && ntokens > 0);
+	/* Self-contained prefill (no interleaved decode): no promote throttling. */
+	pool.prefillinterleave = 0;
 	if((vlong)s->pos + ntokens > s->maxseq){
 		fprint(2, "aifs: prefill rejected: pos %ud + %d tokens would exceed maxseq %d\n", s->pos, ntokens, s->maxseq);
 		return -1;

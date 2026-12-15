@@ -540,7 +540,10 @@ enum {
 	TOKBUDGET = 8,
 	PREFILL_CHUNK = MOE_CHUNK,
 	PREFILLCOLDCHUNK = 256,
-	PREFILLINTERLEAVE = 256,
+	/* Interleaved prefill quantum: keep chunks small so a queued decode session
+	 * gets a step between prefill chunks instead of waiting a full 256-token
+	 * chunk (the prefill/decode speed cliff). */
+	PREFILLINTERLEAVE = 64,
 };
 
 struct ParallelPool {
@@ -556,6 +559,9 @@ struct ParallelPool {
 	int ntokens;
 	u32int startpos;
 	float *logitsout;
+	/* Set by the serving scheduler when a prefill chunk runs with decode
+	 * sessions queued, so the GPU final step throttles MoE promote bursts. */
+	int prefillinterleave;
 
 	int batchn;
 	int batchspec;
