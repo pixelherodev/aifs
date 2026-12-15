@@ -104,9 +104,11 @@ struct Session {
 	int stop;
 	int done;
 	int savepending;
+	int inqueue;
 	int saving;
 	u64int saveh1;
 	u64int saveh2;
+	vlong lastactive;
 
 	char *promptbuf;
 	HistTurn *hist;
@@ -132,6 +134,7 @@ struct ServerState {
 	QLock lk;
 	Rendez workrendez;
 	Rendez saverendez;
+	Rendez saveqrendez;
 
 	AI model;
 	AIRunState scratch;
@@ -654,6 +657,14 @@ closesession(Session *s)
 	s->session.abort = 1;
 	s->done = 1;
 	drainwaiters(s);
+	if(s->inqueue)
+		rwakeup(&srvstate.saveqrendez);
+#ifdef USE_GPU
+	if(!s->generating && !s->saving && s->session.gpusessid > 0){
+		gpusessionfree(s->session.gpusessid);
+		s->session.gpusessid = 0;
+	}
+#endif
 
 	fdir = s->fdir;
 	s->fdir = nil;
@@ -674,6 +685,34 @@ closesession(Session *s)
 	qunlock(&srvstate.lk);
 }
 
+static int
+evictidlesession(void)
+{
+	Session *s, *victim = nil;
+
+	qlock(&srvstate.lk);
+	for(s = srvstate.sessions; s != nil; s = s->next){
+		if(s->closing || s->generating || s->pending || s->saving || s->npromptfids > 0)
+			continue;
+		if(victim == nil || s->lastactive < victim->lastactive)
+			victim = s;
+	}
+	if(victim == nil){
+		qunlock(&srvstate.lk);
+		return 0;
+	}
+	victim->ref++;
+	qunlock(&srvstate.lk);
+
+	fprint(2, "aifs: evicting idle session %d\n", victim->id);
+	closesession(victim);
+
+	qlock(&srvstate.lk);
+	decrefsess(victim);
+	qunlock(&srvstate.lk);
+	return 1;
+}
+
 static Session*
 createsession(Srv *srv)
 {
@@ -688,10 +727,26 @@ createsession(Srv *srv)
 	if(config.sysprompt != nil)
 		cfg.sysprompt = strdup(config.sysprompt);
 
-	if(aisessioninitshared(&s->session, &srvstate.model, &cfg, &srvstate.scratch, srvstate.chunks) < 0){
-		free(cfg.sysprompt);
-		free(s);
-		return nil;
+	for(;;){
+		if(aisessioninitshared(&s->session, &srvstate.model, &cfg, &srvstate.scratch, srvstate.chunks) < 0){
+			if(evictidlesession())
+				continue;
+			free(cfg.sysprompt);
+			free(s);
+			return nil;
+		}
+#ifdef USE_GPU
+		if(usegpu && s->session.gpusessid <= 0){
+			aisessionfreeshared(&s->session);
+			if(evictidlesession())
+				continue;
+			fprint(2, "aifs: no GPU session slots available (all sessions active)\n");
+			free(cfg.sysprompt);
+			free(s);
+			return nil;
+		}
+#endif
+		break;
 	}
 	if(mtpk >= 0)
 		s->session.mtp_k = mtpk;
@@ -701,6 +756,7 @@ createsession(Srv *srv)
 	s->first = 1;
 	s->done = 1;
 	s->owner = srv;
+	s->lastactive = nsec();
 
 	qlock(&srvstate.lk);
 	s->id = srvstate.nextid++;
@@ -1545,11 +1601,9 @@ struct ActiveTurn {
 	int inprefill;
 };
 
-/* Turn-end snapshots are deferred off the finishing path (N3): the heavy
- * GPU-readback + disk write under pstore.lk used to run inline in turnfinish,
- * holding up every other session's decode and the finishing session's own EOF.
- * The scheduler drains this queue only when idle (nactive == 0 and no pending
- * work) while holding s->saving against concurrent ctl/prompt mutations. */
+/* Turn-end snapshots run in a dedicated background proc so disk I/O and
+ * GPU readback never stall active decode sessions, and closed sessions in
+ * the queue are reaped immediately without waiting for nactive == 0. */
 enum { SAVEQUEUECAP = 64 };
 static Session *savequeue[SAVEQUEUECAP];
 static int saveqhead, saveqcount;
@@ -1558,33 +1612,43 @@ static void
 savequeueadd(Session *s)
 {
 	qlock(&srvstate.lk);
+	if(s->closing){
+		qunlock(&srvstate.lk);
+		return;
+	}
 	s->saveh1 = s->turnh1;
 	s->saveh2 = s->turnh2;
-	if(!s->savepending && saveqcount < SAVEQUEUECAP){
+	if(s->inqueue){
+		s->savepending = 1;
+	}else if(saveqcount < SAVEQUEUECAP){
+		s->inqueue = 1;
 		s->savepending = 1;
 		s->ref++;
 		savequeue[(saveqhead + saveqcount) % SAVEQUEUECAP] = s;
 		saveqcount++;
-	}
+		rwakeup(&srvstate.saveqrendez);
+	}else
+		fprint(2, "aifs: save queue full (%d), dropping snapshot for id %d\n",
+			saveqcount, s->id);
 	qunlock(&srvstate.lk);
 }
 
 static void
-savesdrain(int idleonly)
+saveproc(void *arg)
 {
+	USED(arg);
 	for(;;){
 		Session *s;
 		u64int h1, h2;
 		char *snappath, *oldsnap = nil;
 
 		qlock(&srvstate.lk);
-		if(saveqcount == 0 || (idleonly && srvstate.workhead != nil)){
-			qunlock(&srvstate.lk);
-			break;
-		}
+		while(saveqcount == 0)
+			rsleep(&srvstate.saveqrendez);
 		s = savequeue[saveqhead];
 		saveqhead = (saveqhead + 1) % SAVEQUEUECAP;
 		saveqcount--;
+		s->inqueue = 0;
 		if(!s->savepending || s->closing || s->generating || s->pending || s->npromptfids > 0){
 			s->savepending = 0;
 			decrefsess(s);
@@ -1608,6 +1672,12 @@ savesdrain(int idleonly)
 			s->lastturnsnap = snappath;
 		}
 		s->saving = 0;
+#ifdef USE_GPU
+		if(s->closing && !s->generating && s->session.gpusessid > 0){
+			gpusessionfree(s->session.gpusessid);
+			s->session.gpusessid = 0;
+		}
+#endif
 		rwakeupall(&srvstate.saverendez);
 		decrefsess(s);
 		qunlock(&srvstate.lk);
@@ -1618,27 +1688,6 @@ savesdrain(int idleonly)
 			free(oldsnap);
 		}
 	}
-}
-
-static void
-turnsaveprefix(Session *s, char *pbuf, u32int *gentokens, vlong ngen)
-{
-	char *str;
-	int i;
-
-	if(gentokens == nil)
-		return;
-	prefixhashbytes(&s->turnh1, &s->turnh2, "\x01", 1);
-	prefixhashbytes(&s->turnh1, &s->turnh2, pbuf, strlen(pbuf));
-	prefixhashbytes(&s->turnh1, &s->turnh2, "\x02", 1);
-	for(i = 0; i < (int)ngen; i++){
-		str = aidecode(s->session.ai, gentokens[i]);
-		if(str != nil && str[0] != '\0')
-			prefixhashbytes(&s->turnh1, &s->turnh2, str, strlen(str));
-	}
-	/* Hash is already folded into turnh1/turnh2 above; hand the session to the
-	 * deferred queue so the snapshot write runs between ticks, not here. */
-	savequeueadd(s);
 }
 
 static void
@@ -1774,7 +1823,7 @@ turnprefillstep(ActiveTurn *at, int hasdecoders)
 		return -1;
 	}
 
-	maxchunk = hasdecoders ? PREFILLINTERLEAVE : PREFILL_CHUNK;
+	maxchunk = PREFILL_CHUNK;
 #ifdef USE_GPU
 	if(at->pfoff == 0 && at->pfntok > PREFILLCOLDCHUNK && gpumoecachecold())
 		maxchunk = PREFILLCOLDCHUNK;
@@ -1785,16 +1834,11 @@ turnprefillstep(ActiveTurn *at, int hasdecoders)
 	if(chunk > maxchunk)
 		chunk = maxchunk;
 
-	/* Decode sessions queued behind this prefill: tell the GPU final step so
-	 * MoE promote bursts are throttled instead of stalling every decoder.
-	 * Cleared right after the chunk so the flag cannot leak into other callers. */
-	pool.prefillinterleave = hasdecoders;
+	pool.prefillinterleave = 0;
 	if(aiprefillchunk(&s->session, at->pftoks + at->pfoff, chunk) < 0){
-		pool.prefillinterleave = 0;
 		turnabortprefill(at, -1);
 		return -1;
 	}
-	pool.prefillinterleave = 0;
 	at->pfoff += chunk;
 	if(at->pfsysend > 0 && at->pfoff == at->pfsysend){
 		prefixsave(&s->session, s->session.config.sysprompt);
@@ -1925,17 +1969,44 @@ turnfinish(ActiveTurn *at)
 	stopnow = s->closing || s->stop;
 	qunlock(&srvstate.lk);
 
-	if(!stopnow)
-		turnsaveprefix(s, at->pbuf, at->gentokens, at->ngen);
+	if(!stopnow){
+		char *str;
+		int i;
+		if(at->gentokens != nil){
+			prefixhashbytes(&s->turnh1, &s->turnh2, "\x01", 1);
+			prefixhashbytes(&s->turnh1, &s->turnh2, at->pbuf, strlen(at->pbuf));
+			prefixhashbytes(&s->turnh1, &s->turnh2, "\x02", 1);
+			for(i = 0; i < (int)at->ngen; i++){
+				str = aidecode(s->session.ai, at->gentokens[i]);
+				if(str != nil && str[0] != '\0')
+					prefixhashbytes(&s->turnh1, &s->turnh2, str, strlen(str));
+			}
+		}
+	}
 
 #ifdef USE_GPU
 	if(s->session.gpusessid > 0)
 		gpusessionpin(s->session.gpusessid, 0);
 #endif
 	qlock(&srvstate.lk);
+	s->lastactive = nsec();
 	s->done = 1;
 	s->generating = 0;
 	drainwaiters(s);
+#ifdef USE_GPU
+	if(s->closing && !s->saving && s->session.gpusessid > 0){
+		gpusessionfree(s->session.gpusessid);
+		s->session.gpusessid = 0;
+	}
+#endif
+	qunlock(&srvstate.lk);
+
+	/* Enqueue after generating=0 so saveproc doesn't see generating==1 and drop
+	 * the snapshot; turnfinish still holds its ref until decrefsess below. */
+	if(!stopnow && at->gentokens != nil)
+		savequeueadd(s);
+
+	qlock(&srvstate.lk);
 	decrefsess(s);
 	qunlock(&srvstate.lk);
 
@@ -2135,7 +2206,7 @@ threadmain(int argc, char **argv)
 {
 	vlong tstart, tload, tinit, tpool;
 	ActiveTurn slots[MAXBATCH];
-	int nactive = 0, maxslots, pfrr = 0;
+	int nactive = 0, maxslots;
 
 	tstart = nsec();
 	argparse(argc, argv);
@@ -2151,6 +2222,7 @@ threadmain(int argc, char **argv)
 	memset(slots, 0, sizeof(slots));
 	srvstate.workrendez.l = &srvstate.lk;
 	srvstate.saverendez.l = &srvstate.lk;
+	srvstate.saveqrendez.l = &srvstate.lk;
 
 	poolinit(config.nthreads);
 	tpool = nsec();
@@ -2199,11 +2271,12 @@ threadmain(int argc, char **argv)
 		threadpostmountsrv(&aisrv, srvname, mtpt, MREPL);
 	}
 
+	proccreate(saveproc, nil, 64*1024);
+
 	for(;;){
 		int i, ndec = 0, npf = 0, pfidx = -1;
 
 		if(nactive == 0){
-			savesdrain(1);
 			poolsetgenerating(0);
 			qlock(&srvstate.lk);
 			while(srvstate.workhead == nil)
@@ -2216,30 +2289,24 @@ threadmain(int argc, char **argv)
 			continue;
 
 		for(i = 0; i < nactive; i++){
-			if(slots[i].inprefill)
+			if(slots[i].inprefill){
+				if(pfidx < 0)
+					pfidx = i;
 				npf++;
-			else
+			} else
 				ndec++;
 		}
 		if(npf > 0){
-			/* Save any single decoder's pending token before prefill overwrites
-			 * the shared scratch.logits buffer. */
+			/* Run pending prefill to completion before resuming decode:
+			 * round-robin interleaving kills throughput. Save any decoder's
+			 * pending token before prefill overwrites scratch.logits. */
 			for(i = 0; i < nactive; i++){
 				if(!slots[i].inprefill)
 					aisamplepending(&slots[i].s->session);
 			}
-			for(i = 0; i < nactive; i++){
-				int k = (pfrr + i) % nactive;
-				if(slots[k].inprefill){
-					pfidx = k;
-					pfrr = (k + 1) % nactive;
-					break;
-				}
-			}
-			if(pfidx >= 0){
-				if(turnprefillstep(&slots[pfidx], ndec > 0) < 0)
-					schedcompact(slots, &nactive);
-			}
+			if(turnprefillstep(&slots[pfidx], ndec > 0) < 0)
+				schedcompact(slots, &nactive);
+			continue;
 		}
 		scheddecodetick(slots, &nactive);
 	}
