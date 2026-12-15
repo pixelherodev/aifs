@@ -959,20 +959,32 @@ DATA kv4m15_y+24(SB)/4, $0x0000000f
 DATA kv4m15_y+28(SB)/4, $0x0000000f
 GLOBL kv4m15_y(SB), $32
 
-TEXT attndotkv8gqa_avx2(SB), 0, $3136
+#define KV4_DEQ8_S(IDX, SREG, DST, OFF) \
+	VPERMPS_Y(2, IDX, 6); VPSRLD_Y(IDX, IDX, 0x3); VPSLLD_Y(IDX, IDX, 0x1f); \
+	VXORPS_Y(IDX, 2, IDX); VMULPS_Y(IDX, IDX, SREG); VMOVUPS_YST32(DST, OFF, IDX)
+
+#define KV4_DEQ8_U(IDX, DST, OFF) \
+	VPERMPS_Y(2, IDX, 6); VPSRLD_Y(IDX, IDX, 0x3); VPSLLD_Y(IDX, IDX, 0x1f); \
+	VXORPS_Y(IDX, 2, IDX); VMOVUPS_YST8(DST, OFF, IDX)
+
+TEXT attndotkv4gqa_avx2(SB), 0, $3136
 	MOVQ	BP, 0(SP)
 	MOVQ	kbase+16(FP), AX
 	MOVQ	AX, 8(SP)
 	MOVL	dhead+40(FP), AX
 	MOVQ	AX, BX
+	SHRQ	$1, BX
 	ADDQ	$4, BX
-	MOVQ	BX, 16(SP)		/* kstride = dhead + 4 bytes */
+	MOVQ	BX, 16(SP)		/* kstride = (dhead >> 1) + 4 bytes */
 	LEAQ	(BX)(BX*2), DX
 	MOVQ	DX, 48(SP)		/* kstride3 = 3 * kstride */
 	MOVL	AX, DX
-	SHRL	$3, DX
+	SHRL	$5, DX
 	TESTL	DX, DX
 	JLE	adg_done
+	MOVL	DX, 56(SP)		/* nblk = dhead >> 5 */
+	MOVL	AX, DX
+	SHRL	$3, DX
 	MOVL	DX, 40(SP)		/* dhead >> 3 */
 	MOVL	npos+32(FP), DX
 	TESTL	DX, DX
@@ -985,13 +997,17 @@ TEXT attndotkv8gqa_avx2(SB), 0, $3136
 	TESTL	DX, DX
 	JLE	adg_done
 	CMPL	AX, $256
-	JG	adg_p1_entry
+	JG	adg_done
 
 adg_p3:
 	CMPL	32(SP), $3
 	JL	adg_p1_entry
 
-	/* Interleave scaled K[p+0], K[p+1], K[p+2] Q8 -> F32 into 64(SP) (96B/8 dims) */
+	/* Interleave scaled K[p+0], K[p+1], K[p+2] Q4 Lloyd-Max -> F32 into 64(SP) (96B/8 dims) */
+	LEAQ	kv4pos_y(SB), AX
+	VMOVUPS_YLD0(6, R_AX)
+	LEAQ	kv4m15_y(SB), AX
+	VMOVUPS_YLD0(7, R_AX)
 	MOVQ	8(SP), R9
 	MOVQ	16(SP), BX
 	LEAQ	(R9)(BX*1), R10
@@ -1003,27 +1019,36 @@ adg_p3:
 	ADDQ	$4, R10
 	ADDQ	$4, R11
 	LEAQ	64(SP), DI
-	MOVL	40(SP), CX
+	MOVL	56(SP), CX
 adg_cvt3:
 	PREFETCHNTA_R32(R_R9, 1536)
 	PREFETCHNTA_R32(R_R10, 1536)
 	PREFETCHNTA_R32(R_R11, 1536)
-	VPMOVSXBD_YM0(0, R_R9)
-	VCVTDQ2PS_Y(0, 0)
-	VMULPS_Y(0, 0, 13)
-	VPMOVSXBD_YM0(1, R_R10)
-	VCVTDQ2PS_Y(1, 1)
-	VMULPS_Y(1, 1, 14)
-	VPMOVSXBD_YM0(2, R_R11)
-	VCVTDQ2PS_Y(2, 2)
-	VMULPS_Y(2, 2, 15)
-	VMOVUPS_YST0(R_DI, 0)
-	VMOVUPS_YST8(R_DI, 32, 1)
-	VMOVUPS_YST8(R_DI, 64, 2)
-	ADDQ	$8, R9
-	ADDQ	$8, R10
-	ADDQ	$8, R11
-	ADDQ	$96, DI
+	VPMOVZXBD_YM0(0, R_R9)
+	VPAND_Y(1, 0, 7); KV4_DEQ8_S(1, 13, R_DI, 0)
+	VPSRLD_Y(0, 0, 0x4); KV4_DEQ8_S(0, 13, R_DI, 192)
+	VPMOVZXBD_YM8(0, R_R9, 8)
+	VPAND_Y(1, 0, 7); KV4_DEQ8_S(1, 13, R_DI, 96)
+	VPSRLD_Y(0, 0, 0x4); KV4_DEQ8_S(0, 13, R_DI, 288)
+
+	VPMOVZXBD_YM0(0, R_R10)
+	VPAND_Y(1, 0, 7); KV4_DEQ8_S(1, 14, R_DI, 32)
+	VPSRLD_Y(0, 0, 0x4); KV4_DEQ8_S(0, 14, R_DI, 224)
+	VPMOVZXBD_YM8(0, R_R10, 8)
+	VPAND_Y(1, 0, 7); KV4_DEQ8_S(1, 14, R_DI, 128)
+	VPSRLD_Y(0, 0, 0x4); KV4_DEQ8_S(0, 14, R_DI, 320)
+
+	VPMOVZXBD_YM0(0, R_R11)
+	VPAND_Y(1, 0, 7); KV4_DEQ8_S(1, 15, R_DI, 64)
+	VPSRLD_Y(0, 0, 0x4); KV4_DEQ8_S(0, 15, R_DI, 256)
+	VPMOVZXBD_YM8(0, R_R11, 8)
+	VPAND_Y(1, 0, 7); KV4_DEQ8_S(1, 15, R_DI, 160)
+	VPSRLD_Y(0, 0, 0x4); KV4_DEQ8_S(0, 15, R_DI, 352)
+
+	ADDQ	$16, R9
+	ADDQ	$16, R10
+	ADDQ	$16, R11
+	ADDQ	$384, DI
 	DECL	CX
 	JNZ	adg_cvt3
 
@@ -1111,10 +1136,29 @@ adg_p1_entry:
 	JLE	adg_done
 
 adg_p:
+	LEAQ	kv4pos_y(SB), AX
+	VMOVUPS_YLD0(6, R_AX)
+	LEAQ	kv4m15_y(SB), AX
+	VMOVUPS_YLD0(7, R_AX)
 	MOVQ	8(SP), R9
 	MOVSS	0(R9), X11
 	MULSS	scale+48(FP), X11
 	VBROADCASTSS_XX(11, 11)
+	ADDQ	$4, R9
+	LEAQ	64(SP), DI
+	MOVL	56(SP), CX
+adg_cvt1:
+	VPMOVZXBD_YM0(0, R_R9)
+	VPAND_Y(1, 0, 7); KV4_DEQ8_U(1, R_DI, 0)
+	VPSRLD_Y(0, 0, 0x4); KV4_DEQ8_U(0, R_DI, 64)
+	VPMOVZXBD_YM8(0, R_R9, 8)
+	VPAND_Y(1, 0, 7); KV4_DEQ8_U(1, R_DI, 32)
+	VPSRLD_Y(0, 0, 0x4); KV4_DEQ8_U(0, R_DI, 96)
+	ADDQ	$16, R9
+	ADDQ	$128, DI
+	DECL	CX
+	JNZ	adg_cvt1
+
 	MOVQ	qs+8(FP), SI
 	MOVQ	0(SP), DI
 	MOVL	nq+24(FP), R14
@@ -1125,8 +1169,7 @@ adg_q4:
 	MOVQ	8(SI), R11
 	MOVQ	16(SI), R12
 	MOVQ	24(SI), R13
-	MOVQ	8(SP), R9
-	ADDQ	$4, R9
+	LEAQ	64(SP), R9
 	MOVL	40(SP), CX
 	VXORPS_Y(12, 12, 12)
 	VXORPS_Y(13, 13, 13)
@@ -1134,13 +1177,12 @@ adg_q4:
 	VXORPS_Y(15, 15, 15)
 
 adg_d:
-	VPMOVSXBD_YM0(0, R_R9)
-	VCVTDQ2PS_Y(0, 0)
+	VMOVUPS_YLD0(0, R_R9)
 	VFMADD231PS_YM0(12, 0, R_R10)
 	VFMADD231PS_YM0(13, 0, R_R11)
 	VFMADD231PS_YS0(14, 0, R_R12)
 	VFMADD231PS_YM8(15, 0, R_R13, 0)
-	ADDQ	$8, R9
+	ADDQ	$32, R9
 	ADDQ	$32, R10
 	ADDQ	$32, R11
 	ADDQ	$32, R12

@@ -21,7 +21,7 @@ typedef struct V3ActLut V3ActLut;
 
 #define AIMAGIC 0x49414f4e
 #define MTPMAGIC 0x4d414f4e /* "NOAM": standalone MTP/drafter sidecar */
-#define KVKROWBYTES(d) ((vlong)(d) + 4)
+#define KVKROWBYTES(d) (((vlong)(d) >> 1) + 4)
 #define KVVROWBYTES(d) (((vlong)(d) >> 1) + 4)
 #define PREFILLABORT -2	/* aiprefill: stop requested between chunks; not a failure */
 
@@ -673,7 +673,7 @@ struct Kernels {
 	void (*gdnhead)(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps);
 	void (*gdnchunk)(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
 	void (*copynt)(void *dst, void *src, int nbytes);
-	void (*attndotkv8gqa)(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
+	void (*attndotkv4gqa)(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
 	void (*attnacckv4gqa)(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
 	float (*attnsmvec)(float *p, int n, float mval);
 };

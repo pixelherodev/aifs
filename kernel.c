@@ -534,24 +534,28 @@ const float kv4lut[16] = {
 };
 
 void
-cattndotkv8gqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale)
+cattndotkv4gqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale)
 {
 	vlong stride = KVKROWBYTES(dhead);
-	int p, q, d;
-	uchar *kp;
-	schar *kd;
+	int p, q, b, j, nblk = dhead >> 5;
+	uchar *kp, *kd, by;
 	float *qp, kscale, ks, sum;
 
 	for(p = 0; p < npos; p++){
 		kp = kbase + (vlong)p * stride;
 		memmove(&kscale, kp, 4);
-		kd = (schar*)(kp + 4);
+		kd = kp + 4;
 		ks = kscale * scale;
 		for(q = 0; q < nq; q++){
 			qp = qs[q];
 			sum = 0.0f;
-			for(d = 0; d < dhead; d++)
-				sum += qp[d] * (float)kd[d];
+			for(b = 0; b < nblk; b++){
+				for(j = 0; j < 16; j++){
+					by = kd[b * 16 + j];
+					sum += qp[b * 32 + j] * kv4lut[by & 15];
+					sum += qp[b * 32 + j + 16] * kv4lut[by >> 4];
+				}
+			}
 			scores[(vlong)q * npos + p] = sum * ks;
 		}
 	}

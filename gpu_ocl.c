@@ -1467,7 +1467,7 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 	if(kvprec == KVBF16){
 		gs->krowb = gs->vrowb = 2 * (size_t)m->dhead;
 	} else {
-		gs->krowb = (size_t)m->dhead + 4;
+		gs->krowb = (size_t)(m->dhead >> 1) + 4;
 		gs->vrowb = (size_t)(m->dhead >> 1) + 4;
 	}
 	/* Evict LRU idle sessions before allocating: without this, a new

@@ -155,9 +155,9 @@ void gemvbf16_4_avx2(float **outs, void *wdata, int rows, int nblocks32, float *
 void gemvbf16_8_avx512(float **outs, void *wdata, int rows, int nblocks32, float **xs, int ntok);
 void gdnchunk_avx512(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
 void vecaddscaled_avx512(float *dst, float *src, int n, float scale);
-void attndotkv8gqa_avx512(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
+void attndotkv4gqa_avx512(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
 void attnacckv4gqa_avx512(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
-void cattndotkv8gqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
+void cattndotkv4gqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale);
 void cattnacckv4gqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead);
 extern const float kv4lut[16];
 float vecsumsqf32_avx512(Tensor *src);

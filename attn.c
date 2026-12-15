@@ -108,49 +108,21 @@ kvrhtinv(float *x, int n)
 }
 
 static void
-kvquantk(uchar *dst, float *src, int dhead)
+kvquant4(uchar *dst, float *src, int dhead)
 {
-	float tmp[256], amax = 0.0f, scale, invs;
-	schar *kd;
-	int i;
-
-	memmove(tmp, src, (ulong)dhead * sizeof(float));
-	kvrhtfwd(tmp, dhead);
-	for(i = 0; i < dhead; i++){
-		float av = (tmp[i] < 0.0f) ? -tmp[i] : tmp[i];
-		if(av > amax)
-			amax = av;
-	}
-	scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-	invs = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-	memmove(dst, &scale, 4);
-	kd = (schar*)(dst + 4);
-	for(i = 0; i < dhead; i++){
-		float v = tmp[i] * invs;
-		int q = (int)(v >= 0.0f ? v + 0.5f : v - 0.5f);
-		if(q > 127)
-			q = 127;
-		if(q < -127)
-			q = -127;
-		kd[i] = (schar)q;
-	}
-}
-
-static void
-kvquantv(uchar *dst, float *src, int dhead)
-{
-	float tmp[256], n2 = 0.0f, rms, invrms, num = 0.0f, den = 0.0f, vscale;
+	float tmp[256], n2 = 0.0f, rms, invrms, num = 0.0f, den = 0.0f, scale;
 	uchar code[256];
 	int i, b, j, nblk = dhead >> 5;
 
+	assert(dhead > 0 && dhead <= 256 && (dhead & 31) == 0);
 	memmove(tmp, src, (ulong)dhead * sizeof(float));
 	kvrhtfwd(tmp, dhead);
 	for(i = 0; i < dhead; i++)
 		n2 += tmp[i] * tmp[i];
 	rms = (float)sqrt((double)(n2 / dhead));
 	if(rms <= 0.0f){
-		vscale = 0.0f;
-		memmove(dst, &vscale, 4);
+		scale = 0.0f;
+		memmove(dst, &scale, 4);
 		memset(dst + 4, 0, (ulong)(dhead >> 1));
 		return;
 	}
@@ -165,8 +137,8 @@ kvquantv(uchar *dst, float *src, int dhead)
 		den += cv * cv;
 		code[i] = c;
 	}
-	vscale = (den > 0.0f) ? (num / den) : 0.0f;
-	memmove(dst, &vscale, 4);
+	scale = (den > 0.0f) ? (num / den) : 0.0f;
+	memmove(dst, &scale, 4);
 	for(b = 0; b < nblk; b++){
 		for(j = 0; j < 16; j++)
 			dst[4 + b * 16 + j] = (uchar)(code[b * 32 + j] | (code[b * 32 + j + 16] << 4));
@@ -392,8 +364,8 @@ attnnormrope(AttnCtx *c)
 						vd[d] = f32tobf16(vp[d]);
 					}
 				} else {
-					kvquantk((uchar*)kcache->data + slot * krowb, (float*)kh.data, c->headsize);
-					kvquantv((uchar*)vcache->data + slot * vrowb, vp, c->headsize);
+					kvquant4((uchar*)kcache->data + slot * krowb, (float*)kh.data, c->headsize);
+					kvquant4((uchar*)vcache->data + slot * vrowb, vp, c->headsize);
 				}
 			}
 		}
@@ -500,10 +472,10 @@ attnaccbf16gqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int d
 static void
 attndotgqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead, float scale)
 {
-	if((nq & 3) != 0)
-		cattndotkv8gqa(scores, qs, kbase, nq, npos, dhead, scale);
+	if((nq & 3) != 0 || dhead > 256 || (dhead & 31) != 0)
+		cattndotkv4gqa(scores, qs, kbase, nq, npos, dhead, scale);
 	else
-		kernels.attndotkv8gqa(scores, qs, kbase, nq, npos, dhead, scale);
+		kernels.attndotkv4gqa(scores, qs, kbase, nq, npos, dhead, scale);
 }
 
 static void
