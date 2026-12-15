@@ -103,6 +103,10 @@ struct Session {
 	int npromptfids;
 	int stop;
 	int done;
+	int savepending;
+	int saving;
+	u64int saveh1;
+	u64int saveh2;
 
 	char *promptbuf;
 	HistTurn *hist;
@@ -127,6 +131,7 @@ struct Session {
 struct ServerState {
 	QLock lk;
 	Rendez workrendez;
+	Rendez saverendez;
 
 	AI model;
 	AIRunState scratch;
@@ -749,6 +754,13 @@ fsopenclone(Req *r, int mode)
 }
 
 static void
+waitsaving(Session *s)
+{
+	while(s->saving)
+		rsleep(&srvstate.saverendez);
+}
+
+static void
 fsopenprompt(Req *r, FileTag *ft, int mode)
 {
 	Session *s = ft->sess;
@@ -759,6 +771,7 @@ fsopenprompt(Req *r, FileTag *ft, int mode)
 		return;
 	}
 	qlock(&srvstate.lk);
+	waitsaving(s);
 	if(s->closing){
 		qunlock(&srvstate.lk);
 		respond(r, "session closed");
@@ -778,6 +791,8 @@ fsopenprompt(Req *r, FileTag *ft, int mode)
 		s->npromptfids++;
 		s->resplen = 0;
 		s->done = 0;
+		s->stop = 0;
+		s->session.abort = 0;
 	}
 	qunlock(&srvstate.lk);
 
@@ -982,23 +997,30 @@ struct CtlCmd {
 };
 
 static void
-resetsession(Session *s)
+resetsessionstate(Session *s)
 {
 	aisessionreset(&s->session);
 	s->first = 1;
 	s->turn = 0;
 	s->turnh1 = 0;
 	s->turnh2 = 0;
+	s->savepending = 0;
 	s->pos0 = 0;
 	s->thinktokens = 0;
 	s->outputtokens = 0;
 	freehist(s);
-	s->resplen = 0;
-	s->done = 1;
 	free(s->metricsbuf);
 	s->metricsbuf = nil;
 	free(s->lastturnsnap);
 	s->lastturnsnap = nil;
+}
+
+static void
+resetsession(Session *s)
+{
+	resetsessionstate(s);
+	s->resplen = 0;
+	s->done = 1;
 }
 
 static char*
@@ -1134,6 +1156,7 @@ ctlprefix(Session *s, Cmdbuf *cb, int *doclose)
 	s->first = 0;
 	s->turnh1 = h1;
 	s->turnh2 = h2;
+	s->savepending = 0;
 	fprint(2, "aifs: prefix cache hit (%ud tokens)\n", s->session.pos);
 	return nil;
 }
@@ -1208,6 +1231,8 @@ handlectl(Session *s, char *data, long count)
 		}
 		if(c->flags & CTL_LOCK){
 			qlock(&srvstate.lk);
+			if(c->flags & CTL_IDLE)
+				waitsaving(s);
 			if((c->flags & CTL_IDLE) && s->closing)
 				err = "session closed";
 			else if((c->flags & CTL_IDLE) && (s->generating || s->pending || s->npromptfids > 0))
@@ -1520,10 +1545,85 @@ struct ActiveTurn {
 	int inprefill;
 };
 
+/* Turn-end snapshots are deferred off the finishing path (N3): the heavy
+ * GPU-readback + disk write under pstore.lk used to run inline in turnfinish,
+ * holding up every other session's decode and the finishing session's own EOF.
+ * The scheduler drains this queue only when idle (nactive == 0 and no pending
+ * work) while holding s->saving against concurrent ctl/prompt mutations. */
+enum { SAVEQUEUECAP = 64 };
+static Session *savequeue[SAVEQUEUECAP];
+static int saveqhead, saveqcount;
+
+static void
+savequeueadd(Session *s)
+{
+	qlock(&srvstate.lk);
+	s->saveh1 = s->turnh1;
+	s->saveh2 = s->turnh2;
+	if(!s->savepending && saveqcount < SAVEQUEUECAP){
+		s->savepending = 1;
+		s->ref++;
+		savequeue[(saveqhead + saveqcount) % SAVEQUEUECAP] = s;
+		saveqcount++;
+	}
+	qunlock(&srvstate.lk);
+}
+
+static void
+savesdrain(int idleonly)
+{
+	for(;;){
+		Session *s;
+		u64int h1, h2;
+		char *snappath, *oldsnap = nil;
+
+		qlock(&srvstate.lk);
+		if(saveqcount == 0 || (idleonly && srvstate.workhead != nil)){
+			qunlock(&srvstate.lk);
+			break;
+		}
+		s = savequeue[saveqhead];
+		saveqhead = (saveqhead + 1) % SAVEQUEUECAP;
+		saveqcount--;
+		if(!s->savepending || s->closing || s->generating || s->pending || s->npromptfids > 0){
+			s->savepending = 0;
+			decrefsess(s);
+			qunlock(&srvstate.lk);
+			continue;
+		}
+		s->savepending = 0;
+		s->saving = 1;
+		h1 = s->saveh1;
+		h2 = s->saveh2;
+		qunlock(&srvstate.lk);
+
+		snappath = prefixsavehash(&s->session, h1, h2, nil, 0);
+
+		qlock(&srvstate.lk);
+		if(snappath != nil){
+			if(s->lastturnsnap != nil && strcmp(s->lastturnsnap, snappath) != 0)
+				oldsnap = s->lastturnsnap;
+			else
+				free(s->lastturnsnap);
+			s->lastturnsnap = snappath;
+		}
+		s->saving = 0;
+		rwakeupall(&srvstate.saverendez);
+		decrefsess(s);
+		qunlock(&srvstate.lk);
+
+		if(oldsnap != nil){
+			fprint(2, "aifs: dropping superseded turn snapshot %s\n", oldsnap);
+			remove(oldsnap);
+			free(oldsnap);
+		}
+	}
+}
+
 static void
 turnsaveprefix(Session *s, char *pbuf, u32int *gentokens, vlong ngen)
 {
-	char *str, *snappath;
+	char *str;
 	int i;
 
 	if(gentokens == nil)
@@ -1536,15 +1636,9 @@ turnsaveprefix(Session *s, char *pbuf, u32int *gentokens, vlong ngen)
 		if(str != nil && str[0] != '\0')
 			prefixhashbytes(&s->turnh1, &s->turnh2, str, strlen(str));
 	}
-	snappath = prefixsavehash(&s->session, s->turnh1, s->turnh2, nil, 0);
-	if(snappath != nil){
-		if(s->lastturnsnap != nil && strcmp(s->lastturnsnap, snappath) != 0){
-			fprint(2, "aifs: dropping superseded turn snapshot %s\n", s->lastturnsnap);
-			remove(s->lastturnsnap);
-		}
-		free(s->lastturnsnap);
-		s->lastturnsnap = snappath;
-	}
+	/* Hash is already folded into turnh1/turnh2 above; hand the session to the
+	 * deferred queue so the snapshot write runs between ticks, not here. */
+	savequeueadd(s);
 }
 
 static void
@@ -1589,13 +1683,21 @@ turnbegin(ActiveTurn *at, Session *s, char *pbuf)
 	char *sys = nil;
 	char **roles = nil, **texts = nil;
 	ulong syslen;
-	int hit = 0, nhist = 0, ntok, i;
+	int hit = 0, nhist = 0, ntok, i, stopnow;
 
 	memset(at, 0, sizeof(*at));
 	at->s = s;
 	at->pbuf = pbuf;
 	at->tstart = nsec();
 	at->pos0 = (vlong)s->session.pos;
+
+	qlock(&srvstate.lk);
+	stopnow = s->stop || s->closing || s->session.abort;
+	qunlock(&srvstate.lk);
+	if(stopnow){
+		turnabortprefill(at, PREFILLABORT);
+		return -1;
+	}
 
 	if(s->first){
 		sys = s->session.config.sysprompt;
@@ -1636,6 +1738,13 @@ turnbegin(ActiveTurn *at, Session *s, char *pbuf)
 	free(texts);
 	if(nhist > 0)
 		freehist(s);
+	qlock(&srvstate.lk);
+	stopnow = s->stop || s->closing || s->session.abort;
+	qunlock(&srvstate.lk);
+	if(stopnow){
+		turnabortprefill(at, PREFILLABORT);
+		return -1;
+	}
 	if(ntok <= 0 || (vlong)s->session.pos + ntok > s->session.maxseq){
 		if(ntok > 0)
 			fprint(2, "aifs: prefill rejected: pos %ud + %d tokens would exceed maxseq %d\n",
@@ -1837,6 +1946,40 @@ turnfinish(ActiveTurn *at)
 }
 
 static void
+turnfailbatch(ActiveTurn *at)
+{
+	Session *s = at->s;
+	int sid = s->id;
+
+	/* Decode failed: the GPU forward may have already folded tokens into KV and
+	 * recurrent state while host pos never advanced. Reset session state without
+	 * zeroing resplen so the client's 9P reader at its current offset actually
+	 * receives the error marker instead of silent EOF. */
+	qlock(&srvstate.lk);
+	resetsessionstate(s);
+	if(s->resplen > 0)
+		respappend(s, "\nerror: decode failed\n", 22);
+	else
+		respappend(s, "error: decode failed\n", 21);
+	s->done = 1;
+	s->generating = 0;
+	drainwaiters(s);
+#ifdef USE_GPU
+	if(s->session.gpusessid > 0)
+		gpusessionpin(s->session.gpusessid, 0);
+#endif
+	decrefsess(s);
+	qunlock(&srvstate.lk);
+	fprint(2, "aifs: decode failed; session %d reset\n", sid);
+
+	free(at->pftoks);
+	free(at->gentokens);
+	free(at->pmbuf);
+	free(at->pbuf);
+	memset(at, 0, sizeof(*at));
+}
+
+static void
 schedcompact(ActiveTurn *slots, int *nactive)
 {
 	int i, w = 0;
@@ -1873,16 +2016,19 @@ schedadmit(ActiveTurn *slots, int *nactive, int maxslots)
 		pbuf = s->promptbuf;
 		s->promptbuf = nil;
 		s->pending = 0;
-		if(s->closing){
+		if(s->closing || s->stop || s->session.abort){
+			s->stop = 0;
+			s->session.abort = 0;
+			s->done = 1;
+			drainwaiters(s);
 			qunlock(&srvstate.lk);
 			free(pbuf);
 			continue;
 		}
+		s->savepending = 0;
 		s->ref++;
 		s->generating = 1;
 		s->prefill = 1;
-		s->stop = 0;
-		s->session.abort = 0;
 		qunlock(&srvstate.lk);
 
 		if(!hadactive){
@@ -1925,7 +2071,9 @@ scheddecodetick(ActiveTurn *slots, int *nactive)
 	}
 	if(ndec == 1){
 		vlong tok = aistep(&dec[0]->s->session);
-		if(turnemittok(dec[0], tok))
+		if(tok < 0)
+			turnfailbatch(dec[0]);
+		else if(turnemittok(dec[0], tok))
 			turnfinish(dec[0]);
 		schedcompact(slots, nactive);
 		return;
@@ -1954,12 +2102,14 @@ scheddecodetick(ActiveTurn *slots, int *nactive)
 
 	if(nbat == 1){
 		vlong tok = aistep(bsess[0]);
-		if(turnemittok(bat[0], tok))
+		if(tok < 0)
+			turnfailbatch(bat[0]);
+		else if(turnemittok(bat[0], tok))
 			turnfinish(bat[0]);
 	} else if(nbat >= 2){
 		if(aistepbatch(bsess, nbat, btoks) < 0){
 			for(i = 0; i < nbat; i++)
-				turnfinish(bat[i]);
+				turnfailbatch(bat[i]);
 		} else {
 			for(i = 0; i < nbat; i++){
 				AISession *as = bsess[i];
@@ -2000,6 +2150,7 @@ threadmain(int argc, char **argv)
 	memset(&srvstate, 0, sizeof(srvstate));
 	memset(slots, 0, sizeof(slots));
 	srvstate.workrendez.l = &srvstate.lk;
+	srvstate.saverendez.l = &srvstate.lk;
 
 	poolinit(config.nthreads);
 	tpool = nsec();
@@ -2052,6 +2203,7 @@ threadmain(int argc, char **argv)
 		int i, ndec = 0, npf = 0, pfidx = -1;
 
 		if(nactive == 0){
+			savesdrain(1);
 			poolsetgenerating(0);
 			qlock(&srvstate.lk);
 			while(srvstate.workhead == nil)

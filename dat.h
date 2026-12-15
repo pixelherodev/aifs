@@ -695,10 +695,10 @@ struct GpuOps {
 	int  (*sessrestore)(AISession *s);
 	void (*sessreset)(AISession *s);
 	void (*sessfree)(AISession *s);
-	void (*snapsave)(AISession *s, AISessionSnapshot *snap);
-	void (*snaprestore)(AISession *s, AISessionSnapshot *snap);
-	void (*snapkvsave)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
-	void (*snapkvrestore)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
+	int  (*snapsave)(AISession *s, AISessionSnapshot *snap);
+	int  (*snaprestore)(AISession *s, AISessionSnapshot *snap);
+	int  (*snapkvsave)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
+	int  (*snapkvrestore)(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos);
 	void (*gdnrollback)(AISession *s, int slot);
 	void (*gdnrollbackslot)(AISession *s, int bslot, int slot);
 	void (*mtpidxsync)(AISession *s, int restore);

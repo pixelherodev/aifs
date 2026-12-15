@@ -366,11 +366,18 @@ prefixslotfill(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *syspro
 		prefixcacheclear(pc);
 		return -1;
 	}
-	aisnapsave(s, &pc->snap);
-	if(s->gpusessid > 0)
-		gpu.snapkvsave(s, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
-	else
+	if(aisnapsave(s, &pc->snap) < 0){
+		prefixcacheclear(pc);
+		return -1;
+	}
+	if(s->gpusessid > 0){
+		if(gpu.snapkvsave(s, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos) < 0){
+			prefixcacheclear(pc);
+			return -1;
+		}
+	} else {
 		prefixkvcopy(s, pc, 1);
+	}
 	pc->valid = 1;
 	return 0;
 }
@@ -418,8 +425,9 @@ prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong
 			&& ioif(fd, pstore.tmpl->mtpidxkraw, hdr->mtpidxkrawsize, 0) == 0
 			&& ioif(fd, s->mtp_h, hdr->mtphsize, 0) == 0);
 		if(ok){
-			gpu.snapkvrestore(s, kvbuf, mtpkvbuf, (int)hdr->pos, (int)hdr->mtppos);
-			gpu.snaprestore(s, pstore.tmpl);
+			if(gpu.snapkvrestore(s, kvbuf, mtpkvbuf, (int)hdr->pos, (int)hdr->mtppos) < 0
+			|| gpu.snaprestore(s, pstore.tmpl) < 0)
+				ok = 0;
 		}
 		free(kvbuf);
 		free(mtpkvbuf);
@@ -565,11 +573,16 @@ prefixloadhashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 				return 0;
 			}
 			pc->lastused = ++pstore.gen;
-			aisnaprestore(s, &pc->snap);
-			if(s->gpusessid > 0)
-				gpu.snapkvrestore(s, pc->kv, pc->mtpkv, (int)s->pos, s->mtp_pos);
-			else
+			if(s->gpusessid > 0){
+				if(gpu.snapkvrestore(s, pc->kv, pc->mtpkv, (int)pc->snap.pos, pc->snap.mtp_pos) < 0
+				|| aisnaprestore(s, &pc->snap) < 0){
+					fprint(2, "aifs: prefix load %016llux%016llux hit: gpu kv restore failed\n", h1, h2);
+					return 0;
+				}
+			} else {
+				aisnaprestore(s, &pc->snap);
 				prefixkvcopy(s, pc, 0);
+			}
 			fprint(2, "aifs: prefix load %016llux%016llux hit: %ud tokens from memory\n", h1, h2, pc->snap.pos);
 			return 1;
 		}
@@ -724,8 +737,13 @@ prefixsavehashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 				free(mtpkvbuf);
 				return nil;
 			}
-			aisnapsave(s, pstore.tmpl);
-			gpu.snapkvsave(s, kvbuf, mtpkvbuf, (int)s->pos, s->mtp_pos);
+			if(aisnapsave(s, pstore.tmpl) < 0
+			|| gpu.snapkvsave(s, kvbuf, mtpkvbuf, (int)s->pos, s->mtp_pos) < 0){
+				fprint(2, "aifs: prefix save %016llux%016llux: gpu readback failed\n", h1, h2);
+				free(kvbuf);
+				free(mtpkvbuf);
+				return nil;
+			}
 			path = prefixwritedisk(s, h1, h2, nil, 0, pstore.tmpl, kvbuf, mtpkvbuf);
 			free(kvbuf);
 			free(mtpkvbuf);

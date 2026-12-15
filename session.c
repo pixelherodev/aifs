@@ -88,6 +88,13 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 
 	if(gpu.sessinit != nil)
 		gpu.sessinit(s, nfull, nlinear);
+	/* Fail fast when GPU offload is active and session init failed: falling
+	 * through to s->gpusessid==0 silently allocates multi-GiB CPU KV and
+	 * grinds prefill on CPU at pos 0. */
+	if(gpu.active != nil && gpu.active() && ai->gpuropecos > 0 && s->gpusessid == 0){
+		werrstr("GPU session allocation failed");
+		return -1;
+	}
 
 	s->kcache.kind = I8;
 	s->kcache.rows = (nfull > 0 ? nfull : 1);
@@ -666,17 +673,15 @@ aisnapinitmodel(AI *ai, AIRunState *st, AISessionSnapshot *snap)
 	return 0;
 }
 
-static void
+static int
 snapxferbufs(AISession *s, AISessionSnapshot *snap, int save)
 {
 	if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
 		memmove(save ? snap->mtp_h : s->mtp_h, save ? s->mtp_h : snap->mtp_h, (ulong)snap->mtp_hsize);
 	if(s->gpusessid > 0){
 		if(save)
-			gpu.snapsave(s, snap);
-		else
-			gpu.snaprestore(s, snap);
-		return;
+			return gpu.snapsave(s, snap);
+		return gpu.snaprestore(s, snap);
 	}
 	if(snap->gdnconv != nil && s->state.gdn_conv.data != nil && snap->convsize > 0)
 		memmove(save ? snap->gdnconv : s->state.gdn_conv.data, save ? s->state.gdn_conv.data : snap->gdnconv, (ulong)snap->convsize);
@@ -688,11 +693,14 @@ snapxferbufs(AISession *s, AISessionSnapshot *snap, int save)
 		memmove(save ? snap->idxkraw : s->idxkraw, save ? s->idxkraw : snap->idxkraw, (ulong)snap->idxkrawsize);
 	if(snap->mtpidxkraw != nil && s->mtpidxkraw != nil && snap->mtpidxkrawsize > 0)
 		memmove(save ? snap->mtpidxkraw : s->mtpidxkraw, save ? s->mtpidxkraw : snap->mtpidxkraw, (ulong)snap->mtpidxkrawsize);
+	return 0;
 }
 
-void
+int
 aisnapsave(AISession *s, AISessionSnapshot *snap)
 {
+	if(snapxferbufs(s, snap, 1) < 0)
+		return -1;
 	snap->pos = s->pos;
 	snap->mtp_pos = s->mtp_pos;
 	snap->mtp_h_valid = s->mtp_h_valid;
@@ -700,12 +708,14 @@ aisnapsave(AISession *s, AISessionSnapshot *snap)
 	snap->rep_pos = s->rep_pos;
 	memmove(snap->rep_hist, s->rep_hist, sizeof(s->rep_hist));
 	memmove(snap->pletokhist, s->pletokhist, sizeof(s->pletokhist));
-	snapxferbufs(s, snap, 1);
+	return 0;
 }
 
-void
+int
 aisnaprestore(AISession *s, AISessionSnapshot *snap)
 {
+	if(snapxferbufs(s, snap, 0) < 0)
+		return -1;
 	s->pos = snap->pos;
 	s->mtp_pos = snap->mtp_pos;
 	s->mtp_h_valid = snap->mtp_h_valid;
@@ -717,7 +727,7 @@ aisnaprestore(AISession *s, AISessionSnapshot *snap)
 	s->mtp_qtail = 0;
 	s->mtp_has_pending = 0;
 	s->mtpbypass = 0;
-	snapxferbufs(s, snap, 0);
+	return 0;
 }
 
 void

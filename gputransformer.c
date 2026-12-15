@@ -417,30 +417,30 @@ gpusessfree(AISession *s)
 	}
 }
 
-static void
+static int
 gpusesssnapsave(AISession *s, AISessionSnapshot *snap)
 {
-	gpusnapsave(s->gpusessid, snap->gdnstate, snap->statesize, snap->gdnconv, snap->convsize,
+	return gpusnapsave(s->gpusessid, snap->gdnstate, snap->statesize, snap->gdnconv, snap->convsize,
 		snap->pleconv, snap->pleconvsize, snap->idxkraw, snap->idxkrawsize, snap->mtpidxkraw, snap->mtpidxkrawsize);
 }
 
-static void
+static int
 gpusesssnaprestore(AISession *s, AISessionSnapshot *snap)
 {
-	gpusnaprestore(s->gpusessid, snap->gdnstate, snap->statesize, snap->gdnconv, snap->convsize,
+	return gpusnaprestore(s->gpusessid, snap->gdnstate, snap->statesize, snap->gdnconv, snap->convsize,
 		snap->pleconv, snap->pleconvsize, snap->idxkraw, snap->idxkrawsize, snap->mtpidxkraw, snap->mtpidxkrawsize);
 }
 
-static void
+static int
 gpusesskvsave(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos)
 {
-	gpusnapkvsave(s->gpusessid, kv, mtpkv, npos, mtpnpos);
+	return gpusnapkvsave(s->gpusessid, kv, mtpkv, npos, mtpnpos);
 }
 
-static void
+static int
 gpusesskvrestore(AISession *s, uchar *kv, uchar *mtpkv, int npos, int mtpnpos)
 {
-	gpusnapkvrestore(s->gpusessid, kv, mtpkv, npos, mtpnpos);
+	return gpusnapkvrestore(s->gpusessid, kv, mtpkv, npos, mtpnpos);
 }
 
 static void
@@ -836,6 +836,13 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 			gpucoldworker(s, ai->layers, bstride, tid, nactive, localsense);
 		} else {
 			for(layer = 0; layer < (int)ai->nlayers; layer++){
+				/* C1: a latched GPU error must stop us issuing more work. Breaking
+				 * at this layer boundary lets the gpucpulayer=-1 epilogue below
+				 * release the cold workers uniformly; the barrier senses stay
+				 * matched, instead of one fault amplifying into a per-layer
+				 * timeout storm across every batched session. */
+				if(gpuhaserr())
+					break;
 				if(ai->arch == AQWEN4 && ai->layerple[layer] && ai->plefd >= 0){
 					vlong pw0 = nsec();
 					if(doasyncple && layer == ai->plelayer){
@@ -885,7 +892,13 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 			}
 			gpulayerstep(s, &ai->layers[layer], layer, st->full_idx[layer], st->gdn_idx[layer], 0, tid, nactive, localsense);
 		}
+		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncgpu);
 	}
+	/* Skip gpufinalstep when a layer already latched gpu_err: every thread has
+	 * passed the loop-exit barrier above, so the check is uniform and avoids
+	 * issuing final CLS/DFlash2/promote work on a faulted GPU. */
+	if(gpuhaserr())
+		return 0;
 	gpufinalstep(s, tid, nactive, localsense);
 	if(gpuhaserr())
 		return 0;

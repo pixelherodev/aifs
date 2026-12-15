@@ -11,8 +11,8 @@ int aiscratchinit(AIRunState *st, Chunk **chunks, AI *ai);
 int aisessioninitshared(AISession *s, AI *ai, AISessionConfig *cfg, AIRunState *scratch, Chunk *chunks);
 void aisessionfreeshared(AISession *s);
 int aisnapinitmodel(AI *ai, AIRunState *st, AISessionSnapshot *snap);
-void aisnapsave(AISession *s, AISessionSnapshot *snap);
-void aisnaprestore(AISession *s, AISessionSnapshot *snap);
+int aisnapsave(AISession *s, AISessionSnapshot *snap);
+int aisnaprestore(AISession *s, AISessionSnapshot *snap);
 void aisnapfree(AISessionSnapshot *snap);
 
 int aitokenize(AISession *s, char *text, u32int *tokbuf, int maxbuf);

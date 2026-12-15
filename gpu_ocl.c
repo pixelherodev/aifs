@@ -234,13 +234,13 @@ static int gpu_err;
 void
 gpuerrclear(void)
 {
-	gpu_err = 0;
+	__atomic_store_n(&gpu_err, 0, __ATOMIC_RELEASE);
 }
 
 int
 gpuhaserr(void)
 {
-	return gpu_err;
+	return __atomic_load_n(&gpu_err, __ATOMIC_ACQUIRE);
 }
 
 static void
@@ -254,7 +254,7 @@ static void
 gpuwarn(const char *msg, cl_int err)
 {
 	fprintf(stderr, "gpu_ocl: error: %s (cl_int=%d)\n", msg, (int)err);
-	gpu_err = 1;
+	__atomic_store_n(&gpu_err, 1, __ATOMIC_RELEASE);
 }
 
 static void
@@ -464,15 +464,24 @@ cllaunch(cl_kernel k, const char *name, cl_uint dim, const size_t *gsz, const si
 	cl_event *evp = evout;
 	int i;
 
+	if(evout != NULL)
+		*evout = NULL;
 	if(gpuprof.sampleon && evp == NULL)
 		evp = &ev;
 	for(i = 0; i < nargs; i++)
 		err |= clSetKernelArg(k, (cl_uint)i, args[i].sz, args[i].val);
-	if(err != CL_SUCCESS)
-		cldie(name, err);
+	/* Transient arg/enqueue failures must not kill the whole 9P server (C2):
+	 * latch gpu_err and drop the launch; the forward's gpuhaserr check aborts
+	 * the turn instead of exit(1). */
+	if(err != CL_SUCCESS){
+		gpuwarn(name, err);
+		return;
+	}
 	err = clEnqueueNDRangeKernel(gpuq, k, dim, NULL, gsz, lsz, 0, NULL, evp);
-	if(err != CL_SUCCESS)
-		cldie(name, err);
+	if(err != CL_SUCCESS){
+		gpuwarn(name, err);
+		return;
+	}
 	if(gpuprof.sampleon && evp != NULL && *evp != NULL)
 		gpuprofpush(*evp, gpuprof.bucket);
 	if(ev != NULL)
@@ -827,22 +836,28 @@ clbufnew(cl_mem_flags flags, size_t bytes, void *host, const char *what)
 	return m;
 }
 
-static void
+static int
 clread(cl_mem buf, cl_bool block, size_t off, size_t bytes, void *dst, const char *what)
 {
 	cl_int err = clEnqueueReadBuffer(gpuq, buf, block, off, bytes, dst, 0, NULL, NULL);
 
-	if(err != CL_SUCCESS)
-		cldie(what, err);
+	if(err != CL_SUCCESS){
+		gpuwarn(what, err);
+		return -1;
+	}
+	return 0;
 }
 
-static void
+static int
 clwrite(cl_mem buf, cl_bool block, size_t off, size_t bytes, const void *src, const char *what)
 {
 	cl_int err = clEnqueueWriteBuffer(gpuq, buf, block, off, bytes, src, 0, NULL, NULL);
 
-	if(err != CL_SUCCESS)
-		cldie(what, err);
+	if(err != CL_SUCCESS){
+		gpuwarn(what, err);
+		return -1;
+	}
+	return 0;
 }
 
 static int
@@ -893,7 +908,8 @@ gpuuploadfd(int kind, int rows, int cols, int gsize, int ngroups, int fd, long l
 				cldie("gpuuploadfd pread failed", (cl_int)r);
 			got += r;
 		}
-		clwrite(buf, CL_TRUE, (size_t)done, (size_t)chunk, stage, "gpuuploadfd write");
+		if(clwrite(buf, CL_TRUE, (size_t)done, (size_t)chunk, stage, "gpuuploadfd write") < 0)
+			cldie("gpuuploadfd write", -1);
 		done += chunk;
 	}
 	return gputensoradd(kind, rows, cols, gsize, ngroups, blkbytes, totbytes, buf);
@@ -2100,58 +2116,60 @@ gpusessionfree(int sessid)
 	pthread_mutex_unlock(&gpulock);
 }
 
-static void
+static int
 gpusnapxfer(int sessid, float *gdnstate, long long statesz, float *gdnconv, long long convsz,
 	float *pleconv, long long pleconvsz, float *idxkraw, long long idxkrawsz,
 	float *mtpidxkraw, long long mtpidxkrawsz, int tohost)
 {
 	GpuSession *gs;
+	int err = 0;
 
 	if(!gpuenabled || sessid <= 0)
-		return;
+		return 0;
 	pthread_mutex_lock(&gpulock);
 	if(sessrestorelocked(sessid) < 0){
 		pthread_mutex_unlock(&gpulock);
-		return;
+		return -1;
 	}
 	gs = &gpusessions[sessid - 1];
 	if(gdnstate != NULL && gs->gdn_state != NULL && statesz > 0){
-		if(tohost) clread(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnapsave gdn_state");
-		else clwrite(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnaprestore gdn_state");
+		err |= tohost ? clread(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnapsave gdn_state")
+			: clwrite(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnaprestore gdn_state");
 	}
 	if(gdnconv != NULL && gs->gdn_conv != NULL && convsz > 0){
-		if(tohost) clread(gs->gdn_conv, CL_TRUE, 0, (size_t)convsz, gdnconv, "gpusnapsave gdn_conv");
-		else clwrite(gs->gdn_conv, CL_TRUE, 0, (size_t)convsz, gdnconv, "gpusnaprestore gdn_conv");
+		err |= tohost ? clread(gs->gdn_conv, CL_TRUE, 0, (size_t)convsz, gdnconv, "gpusnapsave gdn_conv")
+			: clwrite(gs->gdn_conv, CL_TRUE, 0, (size_t)convsz, gdnconv, "gpusnaprestore gdn_conv");
 	}
 	if(pleconv != NULL && gs->pleconv != NULL && pleconvsz > 0){
-		if(tohost) clread(gs->pleconv, CL_TRUE, 0, (size_t)pleconvsz, pleconv, "gpusnapsave pleconv");
-		else clwrite(gs->pleconv, CL_TRUE, 0, (size_t)pleconvsz, pleconv, "gpusnaprestore pleconv");
+		err |= tohost ? clread(gs->pleconv, CL_TRUE, 0, (size_t)pleconvsz, pleconv, "gpusnapsave pleconv")
+			: clwrite(gs->pleconv, CL_TRUE, 0, (size_t)pleconvsz, pleconv, "gpusnaprestore pleconv");
 	}
 	if(idxkraw != NULL && gs->idxkraw != NULL && idxkrawsz > 0){
-		if(tohost) clread(gs->idxkraw, CL_TRUE, 0, (size_t)idxkrawsz, idxkraw, "gpusnapsave idxkraw");
-		else clwrite(gs->idxkraw, CL_TRUE, 0, (size_t)idxkrawsz, idxkraw, "gpusnaprestore idxkraw");
+		err |= tohost ? clread(gs->idxkraw, CL_TRUE, 0, (size_t)idxkrawsz, idxkraw, "gpusnapsave idxkraw")
+			: clwrite(gs->idxkraw, CL_TRUE, 0, (size_t)idxkrawsz, idxkraw, "gpusnaprestore idxkraw");
 	}
 	if(mtpidxkraw != NULL && gs->mtpidxkraw != NULL && mtpidxkrawsz > 0){
-		if(tohost) clread(gs->mtpidxkraw, CL_TRUE, 0, (size_t)mtpidxkrawsz, mtpidxkraw, "gpusnapsave mtpidxkraw");
-		else clwrite(gs->mtpidxkraw, CL_TRUE, 0, (size_t)mtpidxkrawsz, mtpidxkraw, "gpusnaprestore mtpidxkraw");
+		err |= tohost ? clread(gs->mtpidxkraw, CL_TRUE, 0, (size_t)mtpidxkrawsz, mtpidxkraw, "gpusnapsave mtpidxkraw")
+			: clwrite(gs->mtpidxkraw, CL_TRUE, 0, (size_t)mtpidxkrawsz, mtpidxkraw, "gpusnaprestore mtpidxkraw");
 	}
 	pthread_mutex_unlock(&gpulock);
+	return err ? -1 : 0;
 }
 
-void
+int
 gpusnapsave(int sessid, float *gdnstate, long long statesz, float *gdnconv, long long convsz,
 	float *pleconv, long long pleconvsz, float *idxkraw, long long idxkrawsz,
 	float *mtpidxkraw, long long mtpidxkrawsz)
 {
-	gpusnapxfer(sessid, gdnstate, statesz, gdnconv, convsz, pleconv, pleconvsz, idxkraw, idxkrawsz, mtpidxkraw, mtpidxkrawsz, 1);
+	return gpusnapxfer(sessid, gdnstate, statesz, gdnconv, convsz, pleconv, pleconvsz, idxkraw, idxkrawsz, mtpidxkraw, mtpidxkrawsz, 1);
 }
 
-void
+int
 gpusnaprestore(int sessid, float *gdnstate, long long statesz, float *gdnconv, long long convsz,
 	float *pleconv, long long pleconvsz, float *idxkraw, long long idxkrawsz,
 	float *mtpidxkraw, long long mtpidxkrawsz)
 {
-	gpusnapxfer(sessid, gdnstate, statesz, gdnconv, convsz, pleconv, pleconvsz, idxkraw, idxkrawsz, mtpidxkraw, mtpidxkrawsz, 0);
+	return gpusnapxfer(sessid, gdnstate, statesz, gdnconv, convsz, pleconv, pleconvsz, idxkraw, idxkrawsz, mtpidxkraw, mtpidxkrawsz, 0);
 }
 
 static void
@@ -2242,14 +2260,14 @@ gpumtpidxsync(int sessid, int restore)
 	pthread_mutex_unlock(&gpulock);
 }
 
-static void
+static int
 kvslicecopy(cl_mem kbuf, cl_mem vbuf, unsigned char *kvpacked, int nlayers, int nkvheads, int maxseq, size_t krowb, size_t vrowb, int npos, int tohost)
 {
 	size_t kstride, vstride, kspan, vspan, pstride, koff, voff, poff;
-	int i, n;
+	int i, n, err = 0;
 
 	if(kbuf == NULL || vbuf == NULL || kvpacked == NULL || nlayers <= 0 || npos <= 0)
-		return;
+		return 0;
 	assert(npos <= maxseq);
 	kstride = (size_t)maxseq * krowb;
 	vstride = (size_t)maxseq * vrowb;
@@ -2262,35 +2280,37 @@ kvslicecopy(cl_mem kbuf, cl_mem vbuf, unsigned char *kvpacked, int nlayers, int 
 		voff = (size_t)i * vstride;
 		poff = (size_t)i * pstride;
 		if(tohost){
-			clread(kbuf, CL_FALSE, koff, kspan, kvpacked + poff, "kvslicecopy k read");
-			clread(vbuf, CL_FALSE, voff, vspan, kvpacked + poff + kspan, "kvslicecopy v read");
+			err |= clread(kbuf, CL_FALSE, koff, kspan, kvpacked + poff, "kvslicecopy k read");
+			err |= clread(vbuf, CL_FALSE, voff, vspan, kvpacked + poff + kspan, "kvslicecopy v read");
 		} else {
-			clwrite(kbuf, CL_FALSE, koff, kspan, kvpacked + poff, "kvslicecopy k write");
-			clwrite(vbuf, CL_FALSE, voff, vspan, kvpacked + poff + kspan, "kvslicecopy v write");
+			err |= clwrite(kbuf, CL_FALSE, koff, kspan, kvpacked + poff, "kvslicecopy k write");
+			err |= clwrite(vbuf, CL_FALSE, voff, vspan, kvpacked + poff + kspan, "kvslicecopy v write");
 		}
 	}
+	return err ? -1 : 0;
 }
 
-static void
+static int
 idxslicecopy(cl_mem blkbuf, unsigned char *dst, int nlayers, int maxseq, int comp, int hd, int npos, int tohost)
 {
 	size_t nblk, maxblks, stride, span;
-	int l;
+	int l, err = 0;
 
 	if(blkbuf == NULL || dst == NULL || nlayers <= 0 || comp <= 0 || hd <= 0)
-		return;
+		return 0;
 	nblk = (size_t)(npos / comp);
 	if(nblk == 0)
-		return;
+		return 0;
 	maxblks = (size_t)(maxseq / comp);
 	stride = maxblks * (size_t)hd * sizeof(unsigned short);
 	span = nblk * (size_t)hd * sizeof(unsigned short);
 	for(l = 0; l < nlayers; l++){
 		if(tohost)
-			clread(blkbuf, CL_FALSE, (size_t)l * stride, span, dst + (size_t)l * span, "idxslicecopy read");
+			err |= clread(blkbuf, CL_FALSE, (size_t)l * stride, span, dst + (size_t)l * span, "idxslicecopy read");
 		else
-			clwrite(blkbuf, CL_FALSE, (size_t)l * stride, span, dst + (size_t)l * span, "idxslicecopy write");
+			err |= clwrite(blkbuf, CL_FALSE, (size_t)l * stride, span, dst + (size_t)l * span, "idxslicecopy write");
 	}
+	return err ? -1 : 0;
 }
 
 static int
@@ -2306,8 +2326,8 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		size_t newstride;
 	} items[6];
 	cl_mem nb[6];
-	int nitems = 0, i;
-	long long delta = 0, peakneed = 0;
+	int nitems, i, retried = 0;
+	long long delta, peakneed;
 
 	if(needpos <= oldcap)
 		return 0;
@@ -2331,6 +2351,10 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		}
 	}
 
+retry:
+	nitems = 0;
+	delta = 0;
+	peakneed = 0;
 	if(gs->kvresident && gs->kcache != NULL && gs->nfull > 0){
 		items[nitems++] = (typeof(items[0])){ &gs->kcache, (size_t)gs->nfull * (size_t)m->nkvheads, (size_t)oldcap * krowb, (size_t)newcap * krowb };
 		items[nitems++] = (typeof(items[0])){ &gs->vcache, (size_t)gs->nfull * (size_t)m->nkvheads, (size_t)oldcap * vrowb, (size_t)newcap * vrowb };
@@ -2354,6 +2378,19 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		delta += (long long)(items[i].nslice * (items[i].newstride - items[i].oldstride));
 		peakneed += (long long)(items[i].nslice * items[i].newstride);
 	}
+	/* A session born small (capseq=16384) starts kvresident=1; evict_lru_locked
+	 * excludes sessid itself from demote_kv_locked, so growing to 400k+ would
+	 * otherwise wipe the MoE cache and OOM instead of self-demoting to DRAM KV. */
+	if(!retried && gs->kvresident && gs->kcache != NULL && gs->nfull > 0
+	&& newcap > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16
+	&& gpuvramtotal > 0 && gpuvrambytes + peakneed > (gpuvramtotal * MAXUSAGE) / 100){
+		evict_idle_sessions_locked(peakneed, sessid);
+		demote_kv_locked(peakneed, sessid);
+		if(gpuvrambytes + peakneed > (gpuvramtotal * MAXUSAGE) / 100 && demotekv_locked(sessid) == 0){
+			retried = 1;
+			goto retry;
+		}
+	}
 	/* All new buffers are allocated before any old buffer is released so the
 	 * swap stays atomic; evict for peakneed (full new size), not delta. */
 	if(peakneed > 0)
@@ -2367,6 +2404,20 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		size_t newsz = items[i].nslice * items[i].newstride;
 		nb[i] = clbufalloc_retry(CL_MEM_READ_WRITE, newsz, NULL, sessid, &err);
 		if(nb[i] == NULL){
+			if(!retried && gs->kvresident && gs->kcache != NULL && gs->nfull > 0
+			&& newcap > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16){
+				int j;
+				for(j = 0; j < nitems; j++){
+					if(nb[j] != NULL){
+						clReleaseMemObject(nb[j]);
+						nb[j] = NULL;
+					}
+				}
+				if(demotekv_locked(sessid) == 0){
+					retried = 1;
+					goto retry;
+				}
+			}
 			gpuwarn("gpusessionensurecap clCreateBuffer", err);
 			goto fail;
 		}
@@ -2380,13 +2431,14 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		}
 	}
 	if(!gs->kvresident && gs->nfull > 0){
+		int comp = (m->idxcompress > 0) ? m->idxcompress : 4;
 		size_t nsl = (size_t)gs->nfull * (size_t)m->nkvheads;
 		size_t oldks = (size_t)oldcap * krowb, newks = (size_t)newcap * krowb;
 		size_t oldvs = (size_t)oldcap * vrowb, newvs = (size_t)newcap * vrowb;
 		unsigned char *nhk = calloc(1, nsl * newks);
 		unsigned char *nhv = calloc(1, nsl * newvs);
 		size_t si;
-		if(nhk == NULL || nhv == NULL){
+		if(nhk == NULL || nhv == NULL || kvcachegrow(gs, (newcap + comp - 1) / comp) < 0){
 			free(nhk);
 			free(nhv);
 			goto fail;
@@ -2402,11 +2454,6 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		free(gs->hostvcache);
 		gs->hostkcache = nhk;
 		gs->hostvcache = nhv;
-		{
-			int comp = (m->idxcompress > 0) ? m->idxcompress : 4;
-			if(kvcachegrow(gs, (newcap + comp - 1) / comp) < 0)
-				goto fail;
-		}
 	}
 	for(i = 0; i < nitems; i++){
 		clReleaseMemObject(*items[i].slot);
@@ -2424,20 +2471,22 @@ fail:
 	return -1;
 }
 
-static void
+static int
 gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, int npos, int mtp_npos, int tohost)
 {
 	GpuModelCfg *m = &gpumodel;
 	GpuSession *gs;
 	size_t pairrow;
+	int err = 0;
+	cl_int ferr;
 
 	if(!gpuenabled || sessid <= 0 || npos <= 0)
-		return;
+		return 0;
 	assert(sessid <= MAXGPUSESSIONS);
 	pthread_mutex_lock(&gpulock);
 	if(sessrestorelocked(sessid) < 0){
 		pthread_mutex_unlock(&gpulock);
-		return;
+		return -1;
 	}
 	gs = &gpusessions[sessid - 1];
 	pairrow = gs->krowb + gs->vrowb;
@@ -2445,18 +2494,23 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 		int need = npos > mtp_npos ? npos : mtp_npos;
 		if(gpusessionensurecap(sessid, gs, need) < 0){
 			pthread_mutex_unlock(&gpulock);
-			return;
+			return -1;
 		}
 	}
 	if(gs->kvresident){
-		kvslicecopy(gs->kcache, gs->vcache, kvpacked, gs->nfull, m->nkvheads, gs->capseq, gs->krowb, gs->vrowb, npos, tohost);
+		err |= kvslicecopy(gs->kcache, gs->vcache, kvpacked, gs->nfull, m->nkvheads, gs->capseq, gs->krowb, gs->vrowb, npos, tohost);
 	} else if(gs->hostkcache != NULL && gs->hostvcache != NULL){
 		int l, h;
 		size_t klen = (size_t)npos * gs->krowb, vlen = (size_t)npos * gs->vrowb;
 		size_t kstr = (size_t)gs->capseq * gs->krowb, vstr = (size_t)gs->capseq * gs->vrowb;
 		unsigned char *p = kvpacked;
-		if(tohost)
-			gpufinish("gpusnapkvxfer dramkv");
+		if(tohost){
+			ferr = clFinish(gpuq);
+			if(ferr != CL_SUCCESS){
+				gpuwarn("gpusnapkvxfer dramkv", ferr);
+				err = -1;
+			}
+		}
 		for(l = 0; l < gs->nfull; l++){
 			for(h = 0; h < m->nkvheads; h++){
 				size_t sl = (size_t)l * (size_t)m->nkvheads + (size_t)h;
@@ -2481,36 +2535,41 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 				for(l = 0; l < gs->nfull; l++){
 					for(h = 0; h < m->nkvheads; h++){
 						size_t sl = (size_t)l * (size_t)m->nkvheads + (size_t)h;
-						clwrite(gs->kcache, CL_FALSE, sl * ckstr, klen, gs->hostkcache + sl * kstr, "gpusnapkvxfer kcache");
-						clwrite(gs->vcache, CL_FALSE, sl * cvstr, vlen, gs->hostvcache + sl * vstr, "gpusnapkvxfer vcache");
+						err |= clwrite(gs->kcache, CL_FALSE, sl * ckstr, klen, gs->hostkcache + sl * kstr, "gpusnapkvxfer kcache");
+						err |= clwrite(gs->vcache, CL_FALSE, sl * cvstr, vlen, gs->hostvcache + sl * vstr, "gpusnapkvxfer vcache");
 					}
 				}
 			}
 		}
 	}
 	if(m->idxnheads > 0 && gs->idxkblk != NULL)
-		idxslicecopy(gs->idxkblk, kvpacked + (size_t)gs->nfull * (size_t)m->nkvheads * (size_t)npos * pairrow,
+		err |= idxslicecopy(gs->idxkblk, kvpacked + (size_t)gs->nfull * (size_t)m->nkvheads * (size_t)npos * pairrow,
 			gs->nfull, gs->capseq, m->idxcompress, m->idxheaddim, npos, tohost);
 	if(mtp_npos > 0){
-		kvslicecopy(gs->mtp_kcache, gs->mtp_vcache, mtpkvpacked, m->mtpnlayers, m->nkvheads, gs->capseq, gs->krowb, gs->vrowb, mtp_npos, tohost);
+		err |= kvslicecopy(gs->mtp_kcache, gs->mtp_vcache, mtpkvpacked, m->mtpnlayers, m->nkvheads, gs->capseq, gs->krowb, gs->vrowb, mtp_npos, tohost);
 		if(m->idxnheads > 0 && gs->mtpidxkblk != NULL)
-			idxslicecopy(gs->mtpidxkblk, mtpkvpacked + (size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)mtp_npos * pairrow,
+			err |= idxslicecopy(gs->mtpidxkblk, mtpkvpacked + (size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)mtp_npos * pairrow,
 				m->mtpnlayers, gs->capseq, m->idxcompress, m->idxheaddim, mtp_npos, tohost);
 	}
-	gpufinish("gpusnapkvxfer clFinish");
+	ferr = clFinish(gpuq);
+	if(ferr != CL_SUCCESS){
+		gpuwarn("gpusnapkvxfer clFinish", ferr);
+		err = -1;
+	}
 	pthread_mutex_unlock(&gpulock);
+	return err ? -1 : 0;
 }
 
-void
+int
 gpusnapkvsave(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, int npos, int mtp_npos)
 {
-	gpusnapkvxfer(sessid, kvpacked, mtpkvpacked, npos, mtp_npos, 1);
+	return gpusnapkvxfer(sessid, kvpacked, mtpkvpacked, npos, mtp_npos, 1);
 }
 
-void
+int
 gpusnapkvrestore(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, int npos, int mtp_npos)
 {
-	gpusnapkvxfer(sessid, kvpacked, mtpkvpacked, npos, mtp_npos, 0);
+	return gpusnapkvxfer(sessid, kvpacked, mtpkvpacked, npos, mtp_npos, 0);
 }
 
 static cl_mem
@@ -3468,10 +3527,13 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 				gpuprofpush(evq8, GPROFXFER);
 				clReleaseEvent(evq8);
 			}
+			/* Do not bail here: the router-logits read below is the critical
+			 * data. Skipping it left stale expert-dispatch logits for the whole
+			 * batch; gpuwarn has already latched gpu_err, so the forward still
+			 * aborts via its gpuhaserr check. */
 			if(err != CL_SUCCESS){
 				gpuwarn("finishffnprep read xbq8 piggyback", err);
-				pthread_mutex_unlock(&gpulock);
-				return;
+				bounceq8 = 0;
 			}
 		}
 		err = clEnqueueReadBuffer(gpuq, devmoelogits.mem, CL_FALSE, 0, lbytes, logitsout, 0, NULL, &evread);
