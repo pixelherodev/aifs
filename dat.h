@@ -554,7 +554,8 @@ enum {
 enum {
 	MAXBATCH = 8,
 	MAXSPECBATCH = 8,
-	TOKBUDGET = 8,
+	MAXBATCHTOK = 64,
+	TOKBUDGET = 16,
 	PREFILL_CHUNK = MOE_CHUNK,
 	PREFILLCOLDCHUNK = 256,
 	/* Interleaved prefill quantum: keep chunks small so a queued decode session
@@ -597,10 +598,10 @@ struct ParallelPool {
 	long moecoldnext;
 	int moecoldord[512];
 	int pledone;
-	int gpuargmaxout[MTP_MAX_DRAFT + 1];
+	int gpuargmaxout[MAXBATCHTOK];
 	float gpup1out;
-	float gputopkv[(MTP_MAX_DRAFT + 1) * 256];
-	int gputopki[(MTP_MAX_DRAFT + 1) * 256];
+	float gputopkv[MAXBATCHTOK * 256];
+	int gputopki[MAXBATCHTOK * 256];
 	float *mtp_h_in;
 	float *mtp_h_out;
 	float *verify_logits;

@@ -553,7 +553,7 @@ plelookupbatchwork(AISession **sess, u32int *tokens, int *ntoks, int nbatch, int
 	int nheads = (int)ai->pleheads;
 	int totheads = ctxlen * nheads;
 	int tottoks = 0, b, idx;
-	int toksess[MAXBATCH * 8], toklocal[MAXBATCH * 8];
+	int toksess[MAXBATCHTOK], toklocal[MAXBATCHTOK];
 	uchar raw[512];
 
 	for(b = 0; b < nbatch; b++){
@@ -1189,7 +1189,7 @@ aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int *ntoks, int 
 			isspec = 1;
 		tot += ntoks[b];
 	}
-	assert(tot <= MOE_CHUNK && tot <= MTP_MAX_DRAFT + 1);
+	assert(tot <= MOE_CHUNK && tot <= MAXBATCHTOK);
 
 	pool.session = sess[0];
 	pool.tokens = tokens;

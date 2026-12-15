@@ -1147,6 +1147,22 @@ aistep(AISession *s)
 	return (vlong)tok[0];
 }
 
+static int
+batchtokbudget(void)
+{
+	static int cached = -1;
+	if(cached < 0){
+		char *e = getenv("AI_TOKBUDGET");
+		int v = (e != nil && e[0] != '\0') ? atoi(e) : TOKBUDGET;
+		if(v < 1)
+			v = TOKBUDGET;
+		if(v > MAXBATCHTOK)
+			v = MAXBATCHTOK;
+		cached = v;
+	}
+	return cached;
+}
+
 int
 aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 {
@@ -1154,15 +1170,15 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 	static vlong batchlogitscap;
 	AI *ai;
 	AISession *gsess[MAXBATCH];
-	u32int gtok0[MAXBATCH], flattoks[MAXBATCH * 4];
+	u32int gtok0[MAXBATCH], flattoks[MAXBATCHTOK];
 	SampleDist qdist[MAXSPECBATCH][MTP_MAX_DRAFT];
 	int gpos[MAXBATCH], gntok[MAXBATCH], gtoff[MAXBATCH], gndraft[MAXBATCH], gfromng[MAXBATCH], dfntok[MAXBATCH];
-	int b, d, ng = 0, tot = 0, usegputopk = 1;
+	int b, d, ng = 0, tot = 0, usegputopk = 1, tokbudget = batchtokbudget();
 	vlong need;
 
 	assert(sess != nil && tokout != nil && nbatch >= 2 && nbatch <= MAXBATCH);
 	ai = sess[0]->ai;
-	need = (vlong)(TOKBUDGET > MAXBATCH ? TOKBUDGET : MAXBATCH) * (vlong)ai->nvocab;
+	need = (vlong)(tokbudget > MAXBATCH ? tokbudget : MAXBATCH) * (vlong)ai->nvocab;
 	if(batchlogitscap < need){
 		float *nb = realloc(batchlogits, (ulong)need * sizeof(float));
 		if(nb == nil)
@@ -1221,8 +1237,8 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 				usegputopk = 0;
 
 			if(ng <= MAXSPECBATCH && usedflash){
-				int base = (TOKBUDGET / ng) - 1;
-				int rem = TOKBUDGET % ng;
+				int base = (tokbudget / ng) - 1;
+				int rem = tokbudget % ng;
 				kb = base + (b < rem ? 1 : 0);
 				if(kb > s->mtp_k)
 					kb = s->mtp_k;

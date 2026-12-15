@@ -17,6 +17,7 @@ enum {
 	MAXGPUTENSORS = 8192,
 	MAXGPUSESSIONS = 16,
 	MTP_MAX_DRAFT_GPU = 8,
+	MAXBATCHTOK_GPU = 64,
 	V3XACTSZ = 272,
 	MAXATTNSPLITS = 64,
 	ATTNFLASHSLICE = 48,
@@ -729,9 +730,9 @@ initluts(signed char *q4sub, float *log5e8)
 	if(err != CL_SUCCESS) cldie("clCreateBuffer buf_log5e8", err);
 	buf_dummy = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 64, NULL, &err);
 	if(err != CL_SUCCESS) cldie("clCreateBuffer buf_dummy", err);
-	dev_rmax = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 16 * 256 * sizeof(float), NULL, &err);
+	dev_rmax = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, MAXBATCHTOK_GPU * 256 * sizeof(float), NULL, &err);
 	if(err != CL_SUCCESS) cldie("clCreateBuffer dev_rmax", err);
-	dev_ridx = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 16 * 256 * sizeof(int), NULL, &err);
+	dev_ridx = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, MAXBATCHTOK_GPU * 256 * sizeof(int), NULL, &err);
 	if(err != CL_SUCCESS) cldie("clCreateBuffer dev_ridx", err);
 	dev_rsum = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, 128 * sizeof(float), NULL, &err);
 	if(err != CL_SUCCESS) cldie("clCreateBuffer dev_rsum", err);
@@ -972,7 +973,7 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 				ClArg a[] = { AMEM(outbuf), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(rg0), AINT(add_res) };
 				cllaunch(k_q8_t1, "q8_t1", 2, gsz, lsz, a, 6, NULL);
 			}
-		} else if(ntok >= 16){
+		} else if(ntok >= 32){
 			size_t gsz[3] = { (size_t)((nrg + 3) / 4) * 16, 4, (size_t)((ntok + 31) / 32) };
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
 			cllaunch(k_q8_t32_xmx, "q8_t32_xmx", 3, gsz, lsz, a, 10, NULL);
@@ -1127,7 +1128,7 @@ enqueuegemm_qkv(cl_mem o1, int s1, GpuTensor *g1, cl_mem o2, int s2, GpuTensor *
 			AMEM(xbuf), AINT(nblk),
 		};
 		cllaunch(k_q8_qkv_t1, "q8_qkv_t1", 2, gsz, lsz, a, 11, NULL);
-	} else if(ntok >= 16){
+	} else if(ntok >= 32){
 		size_t gsz[3] = { (size_t)((ntot + 3) / 4) * 16, 4, (size_t)((ntok + 31) / 32) };
 		ClArg a[] = {
 			AMEM(o1), AINT(s1), AMEM(g1->buf), AINT(nrg1),
@@ -2676,8 +2677,8 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 			ClArg a[] = { AMEM(devhcq8.mem), AMEM(devhcmid.mem), AMEM(iout), AMEM(ipart), AINT(m->hclowrank), AFLT(invhc), AINT(ksplit), AINT(ntok), AINT(hcc), AINT(fuseinj) };
 			cllaunch(k_hc_silu_scale_quant, "hc_silu_scale_quant", 2, gsz, lsz, a, 10, NULL);
 		}
-		/* Only fuse W_up + hc_mix_reduce_quant for ntok >= 16 where nsbd * ceil(ntok/32) WGs saturate all 20 Xe-cores. */
-		if(gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && ntok >= 16){
+		/* Only fuse W_up + hc_mix_reduce_quant for ntok >= 32 where nsbd * ceil(ntok/16) >= 32 WGs saturate all 20 Xe-cores. */
+		if(gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && ntok >= 32){
 			int nblkup = m->hclowrank >> 6;
 			size_t lsz[3] = { 16, 8, 1 };
 			size_t gsz[3] = { (size_t)nsbd * 16UL, 8UL, (size_t)((ntok + 15) >> 4) };
@@ -2726,7 +2727,7 @@ static void
 enqgemmhcinj(cl_mem xbuf, cl_mem tmpbuf, GpuTensor *gt, cl_mem xq8buf, cl_mem injbuf, int dim, int hccount, int ntok)
 {
 	int nrg = dim >> 4;
-	if(gt->kind == GPU_Q8_K64 && ntok <= 15 && nrg < 256){
+	if(gt->kind == GPU_Q8_K64 && ntok <= 31 && nrg < 256){
 		int nblk = gt->cols >> 6;
 		int nsb = (gt->cols + 127) >> 7;
 		size_t lsz[3] = { 16, 4, 1 };
@@ -3453,7 +3454,7 @@ enqsharedasync(GpuLayerCfg *lc, cl_mem xq8buf, int ntok)
 	devbufensure(&scratchshout, outbytes, CL_MEM_WRITE_ONLY);
 
 	gpuprof.bucket = GPROFSHARED;
-	if(gw1->kind == GPU_Q8_K64 && gw3->kind == GPU_Q8_K64 && ntok <= 15 && (sdim >> 4) < 256){
+	if(gw1->kind == GPU_Q8_K64 && gw3->kind == GPU_Q8_K64 && ntok <= 31 && (sdim >> 4) < 256){
 		int nrg = sdim >> 4;
 		int nblk = gw1->cols >> 6;
 		int nsbx = (gw1->cols + 127) >> 7;
@@ -5759,14 +5760,14 @@ clsargmaxreduce(int na, int nb, int r0b, int ntok, int wantp1, int *argmaxout, f
 	int nparts = 128, r0a = 0, t, i;
 	cl_mem o1 = (na > 0) ? scratcho1.mem : buf_dummy;
 	cl_mem o2 = (nb > 0) ? scratcho2.mem : buf_dummy;
-	float hmax[16 * 128], hsum[128];
-	int hidx[16 * 128];
+	float hmax[MAXBATCHTOK_GPU * 128], hsum[128];
+	int hidx[MAXBATCHTOK_GPU * 128];
 	size_t gsz[2] = { (size_t)nparts * 256, (size_t)ntok };
 	size_t lsz[2] = { 256, 1 };
 	ClArg ma[] = { AMEM(o1), AINT(na), AINT(r0a), AMEM(o2), AINT(nb), AINT(r0b), AMEM(dev_rmax), AMEM(dev_ridx) };
 	cl_int err;
 
-	assert(ntok <= 16);
+	assert(ntok <= MAXBATCHTOK_GPU);
 	cllaunch(k_logits_max, "logits_reduce_max", 2, gsz, lsz, ma, 8, NULL);
 	if(wantp1 && ntok == 1){
 		size_t pgsz = (size_t)nparts * 256, plsz = 256;
@@ -5817,7 +5818,7 @@ clstopkreduce(int na, int nb, int r0b, int ntok, float *topkv, int *topki)
 	ClArg ma[] = { AMEM(o1), AINT(na), AINT(r0a), AMEM(o2), AINT(nb), AINT(r0b), AMEM(dev_rmax), AMEM(dev_ridx) };
 	cl_int err;
 
-	assert(ntok <= 16);
+	assert(ntok <= MAXBATCHTOK_GPU);
 	cllaunch(klogitstopk, "logitsreducetopk", 2, gsz, lsz, ma, 8, NULL);
 	err = clEnqueueReadBuffer(gpuq, dev_rmax, CL_FALSE, 0, ncand * sizeof(float), topkv, 0, NULL, NULL);
 	err |= clEnqueueReadBuffer(gpuq, dev_ridx, CL_TRUE, 0, ncand * sizeof(int), topki, 0, NULL, NULL);

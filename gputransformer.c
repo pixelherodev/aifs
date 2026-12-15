@@ -705,7 +705,7 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 	mh.hashot = 0;
 
 	int dummy, needxb = (actprepkind(lw->ew1[0].kind, dim, &dummy) != ACT_V3Q8);
-	int prefq8 = (!needxb && cnt <= 16);
+	int prefq8 = (!needxb && cnt <= 32);
 
 	w0 = nsec();
 	cycles(&t0);

@@ -604,7 +604,8 @@ moeroutercpuparse(int tid, int nactive, int *localsense)
 	barriersync(tid, nactive, localsense, moeroutergroup, &pool.metrics[tid].syncrouter);
 }
 
-static float coldacc[MAXTHREADS][16 * 2048];
+enum { COLDMAX = 32 };
+static float coldacc[MAXTHREADS][COLDMAX * 2048];
 
 static int
 moecoldexp(MoeCtx *c)
@@ -613,13 +614,13 @@ moecoldexp(MoeCtx *c)
 	int nu = st->moe_nu, dim = (int)c->dim, moedim = (int)c->moedim;
 	int cnt = c->cnt, w2str = c->w2str, u, r0, r1, nrows, j, t, ti;
 	float *acc = coldacc[c->tid];
-	float hb2loc[16 * 2 * 128], hbloc[128], w2outbuf[16 * 128];
-	uchar w2q8raw[16 * 8 * sizeof(V3XAct) + 64], *w2q8 = align64(w2q8raw);
-	float *outs[16], *uouts[16], *xs[16], *w2outs[16];
-	void *acts[16], *w2acts[16];
+	float hb2loc[COLDMAX * 2 * 128], hbloc[128], w2outbuf[COLDMAX * 128];
+	uchar w2q8raw[COLDMAX * 8 * sizeof(V3XAct) + 64], *w2q8 = align64(w2q8raw);
+	float *outs[COLDMAX], *uouts[COLDMAX], *xs[COLDMAX], *w2outs[COLDMAX];
+	void *acts[COLDMAX], *w2acts[COLDMAX];
 	uvlong c0;
 
-	if(cnt <= 0 || cnt > 16 || dim > 2048 || moedim > 1024 || (moedim & 127) != 0)
+	if(cnt <= 0 || cnt > COLDMAX || dim > 2048 || moedim > 1024 || (moedim & 127) != 0)
 		return 0;
 	if(nu < c->nactive || nu > (int)nelem(pool.moecoldord) || c->lw->ew1[0].shards != nil || c->lw->ew2[0].shards != nil || !c->w2fusedok)
 		return 0;
@@ -636,7 +637,7 @@ moecoldexp(MoeCtx *c)
 		u = pool.moecoldord[idx];
 		expert = st->moe_uexp[u];
 		nitems = st->moe_ucnt[u];
-		assert(nitems > 0 && nitems <= 16);
+		assert(nitems > 0 && nitems <= COLDMAX);
 		toks = st->moe_utok + u * MOE_CHUNK;
 		slots = st->moe_uslot + u * MOE_CHUNK;
 
