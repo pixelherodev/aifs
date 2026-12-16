@@ -494,7 +494,7 @@ gpuprofdrain(int waitall)
 				if(clGetEventInfo(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(st), &st, NULL) != CL_SUCCESS || st != CL_COMPLETE)
 					break;
 			} else {
-				clWaitForEvents(1, &ev);
+				gpuwaitevent(&ev, "cllaunch prof wait", -1);
 			}
 			if(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, NULL) == CL_SUCCESS &&
 			   clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, NULL) == CL_SUCCESS &&
@@ -1047,13 +1047,17 @@ uploadx(void *xq8, int xq8stride, int cols, int ntok)
 
 	devbufensure(&scratchx, totbytes, CL_MEM_READ_ONLY);
 	if(ntok == 1 || (size_t)xq8stride == rowbytes){
+		gpuwdarm("uploadx clEnqueueWriteBuffer", -1);
 		err = clEnqueueWriteBuffer(gpuq, scratchx.mem, CL_TRUE, 0, totbytes, xq8, 0, NULL, NULL);
+		gpuwddisarm();
 	} else {
 		int t;
 		ensurehostx(totbytes);
 		for(t = 0; t < ntok; t++)
 			memcpy(host_xbuf + (size_t)t * rowbytes, (unsigned char*)xq8 + (size_t)t * (size_t)xq8stride, rowbytes);
+		gpuwdarm("uploadx clEnqueueWriteBuffer", -1);
 		err = clEnqueueWriteBuffer(gpuq, scratchx.mem, CL_TRUE, 0, totbytes, host_xbuf, 0, NULL, NULL);
+		gpuwddisarm();
 	}
 	if(err != CL_SUCCESS)
 		cldie("uploadx clEnqueueWriteBuffer failed", err);
@@ -1301,7 +1305,9 @@ readout(float *dst, long long dststride, cl_mem devbuf, int rows, int ntok, cl_b
 		if(bytes >= 65536){
 			ensurepinnedo(bytes);
 			if(pinned_optr != NULL){
+				gpuwdarm("readout pinned", -1);
 				err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, pinned_optr, 0, NULL, NULL);
+				gpuwddisarm();
 				if(err != CL_SUCCESS){
 					gpuwarn("readout pinned clEnqueueReadBuffer", err);
 					return;
@@ -1312,7 +1318,11 @@ readout(float *dst, long long dststride, cl_mem devbuf, int rows, int ntok, cl_b
 			/* Pinned map failed (e.g. VRAM contention): clear transient error and read directly into dst. */
 			gpuerrclear();
 		}
+		if(blocking)
+			gpuwdarm("readout", -1);
 		err = clEnqueueReadBuffer(gpuq, devbuf, blocking, 0, bytes, dst, 0, NULL, NULL);
+		if(blocking)
+			gpuwddisarm();
 		if(err != CL_SUCCESS){
 			gpuwarn("readout clEnqueueReadBuffer", err);
 			return;
@@ -1321,7 +1331,9 @@ readout(float *dst, long long dststride, cl_mem devbuf, int rows, int ntok, cl_b
 		int t;
 		ensurepinnedo(bytes);
 		if(pinned_optr != NULL){
+			gpuwdarm("readout scatter pinned", -1);
 			err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, pinned_optr, 0, NULL, NULL);
+			gpuwddisarm();
 			if(err != CL_SUCCESS){
 				gpuwarn("readout clEnqueueReadBuffer scatter", err);
 				return;
@@ -1335,7 +1347,9 @@ readout(float *dst, long long dststride, cl_mem devbuf, int rows, int ntok, cl_b
 				gpuwarn("readout malloc", CL_OUT_OF_HOST_MEMORY);
 				return;
 			}
+			gpuwdarm("readout scatter", -1);
 			err = clEnqueueReadBuffer(gpuq, devbuf, CL_TRUE, 0, bytes, tmp, 0, NULL, NULL);
+			gpuwddisarm();
 			if(err != CL_SUCCESS){
 				free(tmp);
 				gpuwarn("readout clEnqueueReadBuffer scatter", err);
@@ -1403,7 +1417,7 @@ gpumtpfcq4(int embid, int hidid, float *xb, float *hcnorm, int ntok)
 		static cl_event mtpwrev;
 
 		if(mtpwrev != NULL){
-			clWaitForEvents(1, &mtpwrev);
+			gpuwaitevent(&mtpwrev, "mtpwrev wait", -1);
 			clReleaseEvent(mtpwrev);
 			mtpwrev = NULL;
 		}
