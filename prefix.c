@@ -729,14 +729,7 @@ prefixsavehashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 				free(mtpkvbuf);
 				return nil;
 			}
-			/* Same evicted-session hazard as the load path: the xfers
-			 * below would write nothing into pstore.tmpl/kvbuf. */
-			if(gpu.sessrestore != nil && gpu.sessrestore(s) < 0){
-				fprint(2, "aifs: prefix save %016llux%016llux: gpu restore failed (%r)\n", h1, h2);
-				free(kvbuf);
-				free(mtpkvbuf);
-				return nil;
-			}
+			/* Save path reads directly from hostbuf[] if evicted; no VRAM restore needed. */
 			if(aisnapsave(s, pstore.tmpl) < 0
 			|| gpu.snapkvsave(s, kvbuf, mtpkvbuf, (int)s->pos, s->mtp_pos) < 0){
 				fprint(2, "aifs: prefix save %016llux%016llux: gpu readback failed\n", h1, h2);

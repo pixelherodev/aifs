@@ -267,10 +267,83 @@ gpuflush(const char *what)
 		gpuwarn(what, err);
 }
 
+enum {
+	CLXFERCHUNK = (32UL << 20),
+	GPUWDSECS = 60,
+};
+
+static const char *gpuwdop;
+static int gpuwdlayer = -1;
+static long long gpuwdstart;
+static int gpuwdstarted;
+
+static long long
+wdnowsec(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec;
+}
+
+static void *
+gpuwdthread(void *arg)
+{
+	struct timespec ts = { 1, 0 };
+	(void)arg;
+	for(;;){
+		long long st;
+		nanosleep(&ts, NULL);
+		st = __atomic_load_n(&gpuwdstart, __ATOMIC_ACQUIRE);
+		if(st > 0 && (wdnowsec() - st) >= GPUWDSECS){
+			const char *op = __atomic_load_n(&gpuwdop, __ATOMIC_ACQUIRE);
+			int layer = __atomic_load_n(&gpuwdlayer, __ATOMIC_ACQUIRE);
+			fprintf(stderr, "gpu_ocl: FATAL: OpenCL wait hung >=%ds in %s (layer=%d); exiting for restart\n",
+				GPUWDSECS, op ? op : "unknown", layer);
+			fflush(stderr);
+			_exit(2);
+		}
+	}
+	return NULL;
+}
+
+static void
+gpuwdarm(const char *op, int layer)
+{
+	if(!__atomic_load_n(&gpuwdstarted, __ATOMIC_ACQUIRE)){
+		if(__atomic_exchange_n(&gpuwdstarted, 1, __ATOMIC_ACQ_REL) == 0){
+			pthread_t th;
+			if(pthread_create(&th, NULL, gpuwdthread, NULL) == 0)
+				pthread_detach(th);
+		}
+	}
+	__atomic_store_n(&gpuwdop, op, __ATOMIC_RELAXED);
+	__atomic_store_n(&gpuwdlayer, layer, __ATOMIC_RELAXED);
+	__atomic_store_n(&gpuwdstart, wdnowsec(), __ATOMIC_RELEASE);
+}
+
+static void
+gpuwddisarm(void)
+{
+	__atomic_store_n(&gpuwdstart, 0, __ATOMIC_RELEASE);
+}
+
+static cl_int
+gpuwaitevent(cl_event *ev, const char *what, int layer)
+{
+	cl_int err;
+	gpuwdarm(what, layer);
+	err = clWaitForEvents(1, ev);
+	gpuwddisarm();
+	return err;
+}
+
 static void
 gpufinish(const char *what)
 {
-	cl_int err = clFinish(gpuq);
+	cl_int err;
+	gpuwdarm(what, -1);
+	err = clFinish(gpuq);
+	gpuwddisarm();
 	if(err != CL_SUCCESS)
 		gpuwarn(what, err);
 }
@@ -839,14 +912,34 @@ clbufnew(cl_mem_flags flags, size_t bytes, void *host, const char *what)
 	return m;
 }
 
+/* Chunk pageable H2D/D2H transfers to <= 32 MiB to stay below Intel NEO's
+ * 64 MiB 2 MiB-aligned userptr/VM_BIND threshold (intel/compute-runtime#1010),
+ * avoiding xe hmm_range_fault timeouts under host compaction/reclaim. */
 static int
 clread(cl_mem buf, cl_bool block, size_t off, size_t bytes, void *dst, const char *what)
 {
-	cl_int err = clEnqueueReadBuffer(gpuq, buf, block, off, bytes, dst, 0, NULL, NULL);
+	unsigned char *p = (unsigned char *)dst;
+	size_t done = 0;
 
-	if(err != CL_SUCCESS){
-		gpuwarn(what, err);
-		return -1;
+	if(bytes == 0)
+		return 0;
+	while(done < bytes){
+		size_t chunk = bytes - done;
+		cl_bool last;
+		cl_int err;
+		if(chunk > CLXFERCHUNK)
+			chunk = CLXFERCHUNK;
+		last = (done + chunk == bytes) ? block : CL_FALSE;
+		if(last)
+			gpuwdarm(what, -1);
+		err = clEnqueueReadBuffer(gpuq, buf, last, off + done, chunk, p + done, 0, NULL, NULL);
+		if(last)
+			gpuwddisarm();
+		if(err != CL_SUCCESS){
+			gpuwarn(what, err);
+			return -1;
+		}
+		done += chunk;
 	}
 	return 0;
 }
@@ -854,11 +947,28 @@ clread(cl_mem buf, cl_bool block, size_t off, size_t bytes, void *dst, const cha
 static int
 clwrite(cl_mem buf, cl_bool block, size_t off, size_t bytes, const void *src, const char *what)
 {
-	cl_int err = clEnqueueWriteBuffer(gpuq, buf, block, off, bytes, src, 0, NULL, NULL);
+	const unsigned char *p = (const unsigned char *)src;
+	size_t done = 0;
 
-	if(err != CL_SUCCESS){
-		gpuwarn(what, err);
-		return -1;
+	if(bytes == 0)
+		return 0;
+	while(done < bytes){
+		size_t chunk = bytes - done;
+		cl_bool last;
+		cl_int err;
+		if(chunk > CLXFERCHUNK)
+			chunk = CLXFERCHUNK;
+		last = (done + chunk == bytes) ? block : CL_FALSE;
+		if(last)
+			gpuwdarm(what, -1);
+		err = clEnqueueWriteBuffer(gpuq, buf, last, off + done, chunk, p + done, 0, NULL, NULL);
+		if(last)
+			gpuwddisarm();
+		if(err != CL_SUCCESS){
+			gpuwarn(what, err);
+			return -1;
+		}
+		done += chunk;
 	}
 	return 0;
 }
@@ -1706,11 +1816,8 @@ sess_evict_locked(int sid)
 			gpuwarn("sess_evict oom", -1);
 			goto evictfail;
 		}
-		err = clEnqueueReadBuffer(gpuq, *devp[i], CL_TRUE, 0, sz, tmpbuf[i], 0, NULL, NULL);
-		if(err != CL_SUCCESS){
-			gpuwarn("sess_evict clEnqueueReadBuffer", err);
+		if(clread(*devp[i], CL_TRUE, 0, sz, tmpbuf[i], "sess_evict clread") < 0)
 			goto evictfail;
-		}
 		tmpsz[i] = sz;
 	}
 	for(i = 0; i < SESSNBUFS; i++){
@@ -1990,9 +2097,10 @@ sessrestorelocked(int sessid)
 		cl_int err;
 		if(gs->hostbuf[i] == NULL || gs->bufsz[i] == 0)
 			continue;
-		tmpdev[i] = clbufalloc_retry(CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, gs->bufsz[i], gs->hostbuf[i], sessid, &err);
-		if(tmpdev[i] == NULL){
-			gpuwarn("gpusessionrestore clCreateBuffer", err);
+		tmpdev[i] = clbufalloc_retry(CL_MEM_READ_WRITE, gs->bufsz[i], NULL, sessid, &err);
+		if(tmpdev[i] == NULL || clwrite(tmpdev[i], CL_TRUE, 0, gs->bufsz[i], gs->hostbuf[i], "gpusessionrestore write") < 0){
+			if(tmpdev[i] == NULL)
+				gpuwarn("gpusessionrestore clCreateBuffer", err);
 			for(i = 0; i < SESSNBUFS; i++)
 				if(tmpdev[i] != NULL)
 					clReleaseMemObject(tmpdev[i]);
@@ -2131,11 +2239,31 @@ gpusnapxfer(int sessid, float *gdnstate, long long statesz, float *gdnconv, long
 	if(!gpuenabled || sessid <= 0)
 		return 0;
 	pthread_mutex_lock(&gpulock);
+	gs = &gpusessions[sessid - 1];
+	if(!gs->used){
+		pthread_mutex_unlock(&gpulock);
+		return -1;
+	}
+	/* Evicted snapshot reads come straight from hostbuf[] without restoring
+	 * VRAM, avoiding evict/restore cascades and large transfers during .aisnap drains. */
+	if(tohost && gs->evicted){
+		if(gdnstate != NULL && statesz > 0 && gs->hostbuf[4] != NULL && gs->bufsz[4] >= (size_t)statesz)
+			memcpy(gdnstate, gs->hostbuf[4], (size_t)statesz);
+		if(gdnconv != NULL && convsz > 0 && gs->hostbuf[5] != NULL && gs->bufsz[5] >= (size_t)convsz)
+			memcpy(gdnconv, gs->hostbuf[5], (size_t)convsz);
+		if(pleconv != NULL && pleconvsz > 0 && gs->hostbuf[6] != NULL && gs->bufsz[6] >= (size_t)pleconvsz)
+			memcpy(pleconv, gs->hostbuf[6], (size_t)pleconvsz);
+		if(idxkraw != NULL && idxkrawsz > 0 && gs->hostbuf[8] != NULL && gs->bufsz[8] >= (size_t)idxkrawsz)
+			memcpy(idxkraw, gs->hostbuf[8], (size_t)idxkrawsz);
+		if(mtpidxkraw != NULL && mtpidxkrawsz > 0 && gs->hostbuf[10] != NULL && gs->bufsz[10] >= (size_t)mtpidxkrawsz)
+			memcpy(mtpidxkraw, gs->hostbuf[10], (size_t)mtpidxkrawsz);
+		pthread_mutex_unlock(&gpulock);
+		return 0;
+	}
 	if(sessrestorelocked(sessid) < 0){
 		pthread_mutex_unlock(&gpulock);
 		return -1;
 	}
-	gs = &gpusessions[sessid - 1];
 	if(gdnstate != NULL && gs->gdn_state != NULL && statesz > 0){
 		err |= tohost ? clread(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnapsave gdn_state")
 			: clwrite(gs->gdn_state, CL_TRUE, 0, (size_t)statesz, gdnstate, "gpusnaprestore gdn_state");
@@ -2500,12 +2628,80 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 		return 0;
 	assert(sessid <= MAXGPUSESSIONS);
 	pthread_mutex_lock(&gpulock);
+	gs = &gpusessions[sessid - 1];
+	if(!gs->used){
+		pthread_mutex_unlock(&gpulock);
+		return -1;
+	}
+	pairrow = gs->krowb + gs->vrowb;
+	if(tohost && gs->evicted){
+		int l, h;
+		size_t klen = (size_t)npos * gs->krowb, vlen = (size_t)npos * gs->vrowb;
+		size_t kstr = (size_t)gs->capseq * gs->krowb, vstr = (size_t)gs->capseq * gs->vrowb;
+		unsigned char *ksrc = gs->kvresident ? (unsigned char *)gs->hostbuf[0] : gs->hostkcache;
+		unsigned char *vsrc = gs->kvresident ? (unsigned char *)gs->hostbuf[1] : gs->hostvcache;
+		unsigned char *p = kvpacked;
+		if(ksrc != NULL && vsrc != NULL){
+			for(l = 0; l < gs->nfull; l++){
+				for(h = 0; h < m->nkvheads; h++){
+					size_t sl = (size_t)l * (size_t)m->nkvheads + (size_t)h;
+					memcpy(p, ksrc + sl * kstr, klen);
+					memcpy(p + klen, vsrc + sl * vstr, vlen);
+					p += klen + vlen;
+				}
+			}
+		}
+		if(m->idxnheads > 0 && gs->hostbuf[7] != NULL){
+			int nblks = npos / m->idxcompress;
+			int maxblks = gs->capseq / m->idxcompress;
+			size_t bbytes = (size_t)nblks * (size_t)m->idxheaddim * sizeof(unsigned short);
+			size_t bstr = (size_t)maxblks * (size_t)m->idxheaddim * sizeof(unsigned short);
+			unsigned char *ip = kvpacked + (size_t)gs->nfull * (size_t)m->nkvheads * (size_t)npos * pairrow;
+			unsigned char *isrc = (unsigned char *)gs->hostbuf[7];
+			if(nblks > 0){
+				for(l = 0; l < gs->nfull; l++){
+					memcpy(ip, isrc + (size_t)l * bstr, bbytes);
+					ip += bbytes;
+				}
+			}
+		}
+		if(mtp_npos > 0 && mtpkvpacked != NULL){
+			size_t mklen = (size_t)mtp_npos * gs->krowb, mvlen = (size_t)mtp_npos * gs->vrowb;
+			unsigned char *mp = mtpkvpacked;
+			unsigned char *mksrc = (unsigned char *)gs->hostbuf[2];
+			unsigned char *mvsrc = (unsigned char *)gs->hostbuf[3];
+			if(mksrc != NULL && mvsrc != NULL){
+				for(l = 0; l < m->mtpnlayers; l++){
+					for(h = 0; h < m->nkvheads; h++){
+						size_t sl = (size_t)l * (size_t)m->nkvheads + (size_t)h;
+						memcpy(mp, mksrc + sl * kstr, mklen);
+						memcpy(mp + mklen, mvsrc + sl * vstr, mvlen);
+						mp += mklen + mvlen;
+					}
+				}
+			}
+			if(m->idxnheads > 0 && gs->hostbuf[9] != NULL){
+				int nblks = mtp_npos / m->idxcompress;
+				int maxblks = gs->capseq / m->idxcompress;
+				size_t bbytes = (size_t)nblks * (size_t)m->idxheaddim * sizeof(unsigned short);
+				size_t bstr = (size_t)maxblks * (size_t)m->idxheaddim * sizeof(unsigned short);
+				unsigned char *ip = mtpkvpacked + (size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)mtp_npos * pairrow;
+				unsigned char *isrc = (unsigned char *)gs->hostbuf[9];
+				if(nblks > 0){
+					for(l = 0; l < m->mtpnlayers; l++){
+						memcpy(ip, isrc + (size_t)l * bstr, bbytes);
+						ip += bbytes;
+					}
+				}
+			}
+		}
+		pthread_mutex_unlock(&gpulock);
+		return 0;
+	}
 	if(sessrestorelocked(sessid) < 0){
 		pthread_mutex_unlock(&gpulock);
 		return -1;
 	}
-	gs = &gpusessions[sessid - 1];
-	pairrow = gs->krowb + gs->vrowb;
 	if(!tohost){
 		int need = npos > mtp_npos ? npos : mtp_npos;
 		if(gpusessionensurecap(sessid, gs, need) < 0){
@@ -3582,7 +3778,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 			gpuflush("finishffnprep shared flush");
 		}
 		pthread_mutex_unlock(&gpulock);
-		err = clWaitForEvents(1, &evread);
+		err = gpuwaitevent(&evread, "finishffnprep router wait", -1);
 		clReleaseEvent(evread);
 		if(err != CL_SUCCESS)
 			gpuwarn("finishffnprep router wait", err);
@@ -3634,7 +3830,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 	}
 	/* Release gpulock before waiting so 9P session init/free does not stall behind layer execution. */
 	pthread_mutex_unlock(&gpulock);
-	err = clWaitForEvents(1, &evread);
+	err = gpuwaitevent(&evread, "finishffnprep clWaitForEvents", -1);
 	clReleaseEvent(evread);
 	if(err != CL_SUCCESS){
 		gpuwarn("finishffnprep clWaitForEvents", err);
@@ -3683,7 +3879,7 @@ gpureadffnin(float *xbout, void *xbq8out, int xbq8stride, int ntok)
 		gpuprofpush(evread, GPROFXFER);
 	gpuflush("gpureadffnin flush");
 	pthread_mutex_unlock(&gpulock);
-	err = clWaitForEvents(1, &evread);
+	err = gpuwaitevent(&evread, "finishffnprep clWaitForEvents", -1);
 	clReleaseEvent(evread);
 	if(err != CL_SUCCESS){
 		gpuwarn("gpureadffnin wait", err);
