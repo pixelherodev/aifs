@@ -368,13 +368,14 @@ copynt(void *dst, void *src, int nbytes)
 }
 
 #ifdef ARCH6
-// Zen 1 and newer only.
+// Zen 1+ MONITORX/MWAITX wait. Spin 128 pauses (~4us at 3.5 GHz) catches
+// short barrier waits; falls back to MONITORX/MWAITX for long waits.
 static void
 waitmwaitx(volatile u32int *addr, u32int target)
 {
 	void monitorx(void*);
 	void mwaitx(void);
-	int spin = 230;
+	int spin = 128;
 	coherence();
 	while(spin > 0 && *addr != target){
 		pause();
