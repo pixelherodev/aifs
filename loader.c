@@ -869,6 +869,16 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 	ai->nvocab    = r32(&ptr);
 	ai->maxseq    = r32(&ptr);
 
+	/* attn.c's attntile stacks qs/os[MAXATTNQ(144)]; a GQA ratio
+	 * (nheads/nkvheads) above that overflows them mid-inference. Gate at
+	 * load time so CPU-only builds - which never run gpumodelreg's
+	 * registration assert - are covered too. Keep in sync with MAXATTNQ
+	 * (attn.c) and ATTNMAXQ (gpu.h). */
+	if(ai->nkvheads > 0 && (int)ai->nheads / (int)ai->nkvheads > 144){
+		werrstr("unsupported gqa geometry in %s: nheads %ud nkvheads %ud (max ratio 144)", aifile, ai->nheads, ai->nkvheads);
+		return -1;
+	}
+
 	ai->bos        = r32(&ptr);
 	ai->eos        = r32(&ptr);
 	ai->imstart    = r32(&ptr);
