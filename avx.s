@@ -1993,6 +1993,7 @@ q81b:
 	VPXOR_Y(13, 13, 13)
 	MOVQ $16, CX
 q81s:
+	PREFETCHNTA_R32(R_R8, 1024)
 	VPBROADCASTD_YM0(1, R_R9)
 	VPBROADCASTD_YM32(2, R_R9, 128)
 	VMOVDQU_YLD0(0, R_R8)
@@ -2075,6 +2076,7 @@ q84b:
 	VPXOR_Y(12, 12, 12); VPXOR_Y(13, 13, 13); VPXOR_Y(14, 14, 14); VPXOR_Y(15, 15, 15)
 	MOVQ $8, CX
 q84s:
+	PREFETCHNTA_R32(R_R8, 1024)
 	VMOVDQU_YLD0(0, R_R8);     VPXOR_Y(0, 0, 6)
 	VMOVDQU_YLD8(4, R_R8, 32); VPXOR_Y(4, 4, 6)
 	V3_Q8D16_4_S0
@@ -2140,9 +2142,11 @@ v3q8_done:
 #define V3Q4_SUBINIT \
 	MOVQ 440(SP), DX; SHLQ $3, DX; LEAQ 16(BX)(DX*1), AX; MOVQ AX, 488(SP); \
 	MOVQ 440(SP), DX; SHLQ $5, DX; LEAQ 32(BX)(DX*1), R8
+/* PREFETCHNTA in the block loop mirrors the bf16 kernel above: contiguous weight stream, NTA avoids L3 pollution. */
 #define V3Q4_INNER(PL, TOK) \
 	MOVQ $4, CX; \
 PL: \
+	PREFETCHNTA_R32(R_R8, 1024); \
 	VMOVDQU_YLD0(0, R_R8); \
 	VPAND_Y(1, 0, 5); VPSHUFB_Y(4, 6, 1); \
 	VPSRLW_Y(2, 0, 0x4); VPAND_Y(2, 2, 5); VPSHUFB_Y(0, 6, 2); \
@@ -2155,6 +2159,7 @@ SL: \
 	MOVBLZX 0(SI)(DX*1), AX; SHRL CL, AX; ANDL $3, AX; \
 	MOVL 0(DI)(AX*4), R13; MOVL R13, 0(R14)(DX*4); INCQ DX; CMPQ DX, $8; JL SL
 
+/* Per-row prefetch: 24B/iter stride is sub-cache-line; inner-loop prefetch would be redundant. */
 #define V3Z7_SUBINIT(UL) \
 	MOVQ 440(SP), DX; IMULQ $12, DX; LEAQ 16(BX)(DX*1), SI; LEAQ 512(SP), R14; MOVQ $0, CX; \
 UL: \
@@ -2163,7 +2168,8 @@ UL: \
 	MOVL AX, DX; ANDL $0xfff, DX; MOVL DX, 0(R14)(CX*8); \
 	SHRL $12, AX; ANDL $0xfff, AX; MOVL AX, 4(R14)(CX*8); \
 	ADDQ $3, SI; INCQ CX; CMPQ CX, $4; JL UL; \
-	MOVQ 440(SP), DX; IMULQ $12, DX; LEAQ 40(BX)(DX*1), R8
+	MOVQ 440(SP), DX; IMULQ $12, DX; LEAQ 40(BX)(DX*1), R8; \
+	PREFETCHNTA_M32(R_BX, 848)
 #define V3Z7_INNER(SL, TOK) \
 	MOVQ $8, CX; \
 SL: \
@@ -2328,7 +2334,7 @@ L5: \
 	MOVBLZX 0(BX)(CX*1), AX; MOVL 0(DI)(AX*4), R13; MOVL R13, 0(R14)(CX*4); INCQ CX; CMPQ CX, $16; JL L5; \
 	VMOVUPS_YLS32(4, R_SP, 384); VMOVUPS_YLS0(0, R_SP); VMULPS_Y(4, 0, 4); VMOVUPS_YSS8(R_SP, 64, 4); \
 	VMOVUPS_YLS32(5, R_SP, 416); VMOVUPS_YLS8(1, R_SP, 32); VMULPS_Y(5, 1, 5); VMOVUPS_YSS8(R_SP, 96, 5); \
-	LEAQ 16(BX), R8; \
+	LEAQ 16(BX), R8; PREFETCHNTA_M32(R_BX, 352); \
 	MOVQ 552(SP), AX; SHLQ $9, AX; ADDQ $272, AX; MOVQ 472(SP), SI; LX; \
 	LEAQ v3_ones8(SB), AX; VMOVDQU_YLD0(4, R_AX); \
 	VPXOR_Y(5, 5, 5); \
