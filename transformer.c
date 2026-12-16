@@ -1163,8 +1163,11 @@ aiforward(AISession *s, u32int *tokens, int ntokens, int startpos)
 	return pool.logitsout;
 }
 
+/* argmode: 0 = full logits readback into logitsout, 1 = GPU argmax into
+ * pool.gpuargmaxout, 2 = GPU top-256 candidates into pool.gputopkv/gputopki.
+ * Sole caller: aistepbatch in mtp.c. */
 float*
-aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int *ntoks, int nbatch, int usegputopk, float *logitsout)
+aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int *ntoks, int nbatch, int argmode, float *logitsout)
 {
 	AI *ai;
 	vlong dim, e0;
@@ -1173,7 +1176,8 @@ aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int *ntoks, int 
 
 	assert(sess != nil && tokens != nil && startpos != nil && ntoks != nil);
 	assert(nbatch >= 2 && nbatch <= MAXBATCH);
-	assert(usegputopk || logitsout != nil);
+	assert(argmode >= 0 && argmode <= 2);
+	assert(argmode != 0 || logitsout != nil);
 	ai = sess[0]->ai;
 	dim = ai->dmodel;
 
@@ -1199,7 +1203,7 @@ aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int *ntoks, int 
 	pool.batchspec = isspec;
 	pool.batchlogits = logitsout;
 	pool.verify_mode = 0;
-	pool.gpuargmax = usegputopk ? 2 : 0;
+	pool.gpuargmax = argmode;
 	pool.logitsout = nil;
 	pool.nactive = pool.nthreads;
 	boundsinitai(ai, pool.nactive);

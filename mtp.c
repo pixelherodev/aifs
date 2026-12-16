@@ -1163,29 +1163,37 @@ batchtokbudget(void)
 	return cached;
 }
 
+static float *batchlogits;
+static vlong batchlogitscap;
+
+static int
+batchlogitsensure(vlong rows, vlong nvocab)
+{
+	vlong need = rows * nvocab;
+	float *nb;
+
+	if(batchlogitscap >= need)
+		return 0;
+	nb = realloc(batchlogits, (ulong)need * sizeof(float));
+	if(nb == nil)
+		return -1;
+	batchlogits = nb;
+	batchlogitscap = need;
+	return 0;
+}
+
 int
 aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 {
-	static float *batchlogits;
-	static vlong batchlogitscap;
 	AI *ai;
 	AISession *gsess[MAXBATCH];
 	u32int gtok0[MAXBATCH], flattoks[MAXBATCHTOK];
 	SampleDist qdist[MAXSPECBATCH][MTP_MAX_DRAFT];
 	int gpos[MAXBATCH], gntok[MAXBATCH], gtoff[MAXBATCH], gndraft[MAXBATCH], gfromng[MAXBATCH], dfntok[MAXBATCH];
-	int b, d, ng = 0, tot = 0, usegputopk = 1, tokbudget = batchtokbudget();
-	vlong need;
+	int b, d, ng = 0, tot = 0, anyfull = 0, allgreedy = 1, argmode = 0, tokbudget = batchtokbudget();
 
 	assert(sess != nil && tokout != nil && nbatch >= 2 && nbatch <= MAXBATCH);
 	ai = sess[0]->ai;
-	need = (vlong)(tokbudget > MAXBATCH ? tokbudget : MAXBATCH) * (vlong)ai->nvocab;
-	if(batchlogitscap < need){
-		float *nb = realloc(batchlogits, (ulong)need * sizeof(float));
-		if(nb == nil)
-			return -1;
-		batchlogits = nb;
-		batchlogitscap = need;
-	}
 
 	for(b = 0; b < nbatch; b++){
 		AISession *s = sess[b];
@@ -1221,6 +1229,19 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 		return 0;
 	}
 
+	/* Scale the draft budget with the number of active sessions. The fixed
+	 * TOKBUDGET gave B=8 a single draft token per session (16/8-1), but the
+	 * verify GEMMs are weight-bound: the dominant per-step cost is reading the
+	 * weights once, not per-token compute, so extra verify tokens are nearly
+	 * free while raising the acceptance ceiling. 4*ng keeps ~3 draft tokens
+	 * per session at every batch size. Tradeoff: rejected drafts still ride
+	 * the forward, so low-acceptance sessions burn the extra verify compute,
+	 * and attention/KV-write cost grows linearly with total tokens; MAXBATCHTOK
+	 * bounds both. AI_TOKBUDGET still overrides upward (batchtokbudget caps at
+	 * MAXBATCHTOK). */
+	if(4 * ng > tokbudget && 4 * ng <= MAXBATCHTOK)
+		tokbudget = 4 * ng;
+
 	{
 		u32int ltok[MAXBATCH][MTP_MAX_DRAFT + 1];
 		AISession *dfsess[MAXSPECBATCH];
@@ -1232,9 +1253,23 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 			int usedflash = (s->mtp_k > 0 && dflashready(s));
 			int kb = 0, nd = 0, fromng = 0;
 
-			if(!(s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64
-				&& gpu.spineready != nil && gpu.spineready(s)))
-				usegputopk = 0;
+			/* Per-session eligibility for the GPU sampling path. The old gate
+			 * (topk>1 && topk<=64) forced a full-vocab readback for the ENTIRE
+			 * batch when one session fell outside: a topk=128 session or a lone
+			 * greedy neighbour cost every session ~nvocab*4 bytes per token.
+			 * The 256-candidate path is equivalent for any topk (both
+			 * distfromgpu and distfromlogits cap at TOPKMAX=256, and top-K of
+			 * top-256 is top-K of the full vocab) and for greedy (top-1 of
+			 * top-256 is top-1 of the full vocab). Only reppen>1 truly needs
+			 * the full distribution: repetition penalty must apply before
+			 * top-K selection, and a penalised token can re-enter the top-K
+			 * from outside the raw candidate set (possible once K >= 193 with
+			 * REPPEN_WIN=64). Any reppen>1 session, or any session without the
+			 * GPU final path, drops the batch to full readback. */
+			if(!(s->config.reppen <= 1.0f && gpu.spineready != nil && gpu.spineready(s)))
+				anyfull = 1;
+			else if(!(s->config.° <= 0.0f || s->config.topk == 1))
+				allgreedy = 0;
 
 			if(ng <= MAXSPECBATCH && usedflash){
 				int base = (tokbudget / ng) - 1;
@@ -1318,7 +1353,13 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 		}
 	}
 
-	if(aiforwardbatch(gsess, flattoks, gpos, gntok, ng, usegputopk, batchlogits) == nil)
+	/* 0 = full logits readback, 1 = GPU argmax (4 B/token), 2 = GPU top-256
+	 * candidates (2 KB/token). All-greedy batches take the argmax path; the
+	 * candidate path serves mixed greedy/stochastic batches. */
+	argmode = anyfull ? 0 : allgreedy ? 1 : 2;
+	if(batchlogitsensure(tokbudget > MAXBATCH ? tokbudget : MAXBATCH, ai->nvocab) < 0)
+		return -1;
+	if(aiforwardbatch(gsess, flattoks, gpos, gntok, ng, argmode, batchlogits) == nil)
 		return -1;
 
 	for(b = 0; b < ng; b++){
@@ -1330,7 +1371,9 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 			tokhistpush(s, (u32int)gpos[b], tb[0]);
 			s->pos++;
 			s->mtp_h_valid = 0;
-			if(usegputopk)
+			if(argmode == 1)
+				s->mtp_pending_tok = (u32int)pool.gpuargmaxout[off];
+			else if(argmode == 2)
 				s->mtp_pending_tok = samplegputopk(s, pool.gputopkv + off * 256, pool.gputopki + off * 256, 256);
 			else
 				s->mtp_pending_tok = samplelogits(s, batchlogits + (vlong)off * ai->nvocab);
@@ -1351,7 +1394,10 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 				s->mtp_drafted_pos[d]++;
 				if(stochastic){
 					SampleDist pdist;
-					if(usegputopk)
+					/* argmode 1 implies every session is greedy, so a stochastic
+					 * session can never appear in an argmax-mode batch. */
+					assert(argmode != 1);
+					if(argmode == 2)
 						distfromgpu(s, pool.gputopkv + (off + d) * 256, pool.gputopki + (off + d) * 256, 256, &pdist);
 					else
 						distfromlogits(s, batchlogits + (vlong)(off + d) * ai->nvocab, (int)ai->nvocab, 1, &pdist);
@@ -1359,7 +1405,9 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 					if(accepted)
 						target = tb[1 + d];
 				} else {
-					if(usegputopk)
+					if(argmode == 1)
+						target = (u32int)pool.gpuargmaxout[off + d];
+					else if(argmode == 2)
 						target = samplegputopk(s, pool.gputopkv + (off + d) * 256, pool.gputopki + (off + d) * 256, 256);
 					else
 						target = samplelogits(s, batchlogits + (vlong)(off + d) * ai->nvocab);
@@ -1401,7 +1449,9 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 				gdnrollback(s, ncommit);
 			}
 			if(!hiteos && !s->mtp_has_pending){
-				if(usegputopk)
+				if(argmode == 1)
+					s->mtp_pending_tok = (u32int)pool.gpuargmaxout[off + ncommit];
+				else if(argmode == 2)
 					s->mtp_pending_tok = samplegputopk(s, pool.gputopkv + (off + ncommit) * 256, pool.gputopki + (off + ncommit) * 256, 256);
 				else
 					s->mtp_pending_tok = samplelogits(s, batchlogits + (vlong)(off + ncommit) * ai->nvocab);
