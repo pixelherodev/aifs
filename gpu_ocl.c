@@ -370,7 +370,7 @@ clbufalloc_retry(cl_mem_flags flags, size_t bytes, void *host, int exclude_sid, 
 		return m;
 	}
 	evict_lru_locked((long long)bytes, exclude_sid);
-	clFinish(gpuq);
+	gpufinish("clbufalloc_retry evict");
 	m = clCreateBuffer(gpuctx, flags, bytes, host, &err);
 	if(err == CL_SUCCESS && m != NULL){
 		if(errp) *errp = CL_SUCCESS;
@@ -378,7 +378,7 @@ clbufalloc_retry(cl_mem_flags flags, size_t bytes, void *host, int exclude_sid, 
 	}
 	/* Last resort: reclaim all remaining MoE cache slabs before giving up. */
 	moecacheshrink(gpuvramtotal > 0 ? gpuvramtotal : (long long)bytes);
-	clFinish(gpuq);
+	gpufinish("clbufalloc_retry shrink");
 	m = clCreateBuffer(gpuctx, flags, bytes, host, &err);
 	if(errp) *errp = err;
 	return (err == CL_SUCCESS) ? m : NULL;
@@ -1986,10 +1986,8 @@ demotekv_locked(int sid)
 		free(hv);
 		return -1;
 	}
-	err = clEnqueueReadBuffer(gpuq, gs->kcache, CL_FALSE, 0, ksz, hk, 0, NULL, NULL);
-	err |= clEnqueueReadBuffer(gpuq, gs->vcache, CL_TRUE, 0, vsz, hv, 0, NULL, NULL);
-	if(err != CL_SUCCESS){
-		gpuwarn("demotekv readback", err);
+	if(clread(gs->kcache, CL_FALSE, 0, ksz, hk, "demotekv readback k") < 0
+	|| clread(gs->vcache, CL_TRUE, 0, vsz, hv, "demotekv readback v") < 0){
 		free(hk);
 		free(hv);
 		return -1;
@@ -2717,7 +2715,9 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 		size_t kstr = (size_t)gs->capseq * gs->krowb, vstr = (size_t)gs->capseq * gs->vrowb;
 		unsigned char *p = kvpacked;
 		if(tohost){
+			gpuwdarm("gpusnapkvxfer dramkv", -1);
 			ferr = clFinish(gpuq);
+			gpuwddisarm();
 			if(ferr != CL_SUCCESS){
 				gpuwarn("gpusnapkvxfer dramkv", ferr);
 				err = -1;
@@ -2763,7 +2763,9 @@ gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, i
 			err |= idxslicecopy(gs->mtpidxkblk, mtpkvpacked + (size_t)m->mtpnlayers * (size_t)m->nkvheads * (size_t)mtp_npos * pairrow,
 				m->mtpnlayers, gs->capseq, m->idxcompress, m->idxheaddim, mtp_npos, tohost);
 	}
+	gpuwdarm("gpusnapkvxfer clFinish", -1);
 	ferr = clFinish(gpuq);
+	gpuwddisarm();
 	if(ferr != CL_SUCCESS){
 		gpuwarn("gpusnapkvxfer clFinish", ferr);
 		err = -1;
@@ -3554,8 +3556,10 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 
 				kvublkensure(ngrp * maxu);
 				gpuprof.bucket = GPROFXFER;
+				gpuwdarm("dramkv read ublk", -1);
 				err = clEnqueueReadBuffer(gpuq, devqsaucnt.mem, CL_FALSE, 0, (size_t)ngrp * sizeof(int), ucnts, 0, NULL, NULL);
 				err |= clEnqueueReadBuffer(gpuq, devqsaublk.mem, CL_TRUE, 0, (size_t)ngrp * (size_t)maxu * sizeof(int), kvublkbuf, 0, NULL, NULL);
+				gpuwddisarm();
 				if(err != CL_SUCCESS){
 					gpuwarn("dramkv read ublk", err);
 					return;
@@ -3595,7 +3599,9 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 
 				kvublkensure(cur * kblk);
 				gpuprof.bucket = GPROFXFER;
+				gpuwdarm("dramkv read topblk", -1);
 				err = clEnqueueReadBuffer(gpuq, devqsatopblk.mem, CL_TRUE, 0, (size_t)cur * (size_t)kblk * sizeof(int), kvublkbuf, 0, NULL, NULL);
+				gpuwddisarm();
 				if(err != CL_SUCCESS){
 					gpuwarn("dramkv read topblk", err);
 					return;
@@ -4836,7 +4842,7 @@ moecacheshrink(long long need)
 		pthread_mutex_unlock(&moecache.lock);
 		if(dropk < 0)
 			break;
-		clFinish(gpuq);
+		gpufinish("moecacheshrink clFinish");
 		mem = moeslabs[dropk];
 		moeslabs[dropk] = NULL;
 		gpuvrambytes -= (long long)moeslabcap[dropk];
@@ -4871,7 +4877,7 @@ moeprofdrain(int waitall)
 			if(st != CL_COMPLETE){
 				if(!waitall)
 					break;
-				clWaitForEvents(1, &e1);
+				gpuwaitevent(&e1, "moecache e1", -1);
 			}
 			if(e0 != NULL &&
 			   clGetEventProfilingInfo(e0, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, NULL) == CL_SUCCESS &&
@@ -5022,7 +5028,7 @@ moepromupload(MoePromItem *plan, int nplan)
 			cl_int werr = perr[cur];
 			if(ev[cur] != NULL){
 				if(werr == CL_SUCCESS)
-					werr = clWaitForEvents(1, &ev[cur]);
+					werr = gpuwaitevent(&ev[cur], "moecache ev[cur]", -1);
 				clReleaseEvent(ev[cur]);
 				ev[cur] = NULL;
 			}
@@ -5095,8 +5101,11 @@ moepromupload(MoePromItem *plan, int nplan)
 			err |= moerepackgpu(slab, base + src->off1, src->kind1, src->rows1, src->cols1);
 			err |= moerepackgpu(slab, base + src->off3, src->kind3, src->rows3, src->cols3);
 			err |= moerepackgpu(slab, base + src->off2, src->kind2, src->rows2, src->cols2);
-			if(err == CL_SUCCESS)
+			if(err == CL_SUCCESS){
+				gpuwdarm("moecache gpuxferq clFinish", -1);
 				err = clFinish(gpuxferq);
+				gpuwddisarm();
+			}
 			moeprompublish(it, 1, err);
 			if(err == CL_SUCCESS)
 				done++;
@@ -5110,7 +5119,7 @@ moepromupload(MoePromItem *plan, int nplan)
 			cl_int werr = perr[s];
 			if(ev[s] != NULL){
 				if(werr == CL_SUCCESS)
-					werr = clWaitForEvents(1, &ev[s]);
+					werr = gpuwaitevent(&ev[s], "moecache ev[s]", -1);
 				clReleaseEvent(ev[s]);
 				ev[s] = NULL;
 			}
@@ -5234,7 +5243,7 @@ moecacheplan(MoePromItem *plan, int maxn)
 		pthread_mutex_unlock(&moecache.lock);
 
 		if(oldslab >= 0 && !didfinish){
-			clFinish(gpuq);
+			gpufinish("moecacheshrink clFinish");
 			didfinish = 1;
 		}
 		if(oldslab >= 0 && oldcap >= src->totbytes){
@@ -5986,12 +5995,16 @@ clsargmaxreduce(int na, int nb, int r0b, int ntok, int wantp1, int *argmaxout, f
 		size_t pgsz = (size_t)nparts * 256, plsz = 256;
 		ClArg pa[] = { AMEM(o1), AINT(na), AMEM(o2), AINT(nb), AMEM(dev_rmax), AINT(nparts), AMEM(dev_rsum) };
 		cllaunch(k_logits_p1, "logits_reduce_p1", 1, &pgsz, &plsz, pa, 7, NULL);
+		gpuwdarm("clsargmax read", -1);
 		err = clEnqueueReadBuffer(gpuq, dev_rmax, CL_FALSE, 0, (size_t)nparts * sizeof(float), hmax, 0, NULL, NULL);
 		err |= clEnqueueReadBuffer(gpuq, dev_ridx, CL_FALSE, 0, (size_t)nparts * sizeof(int), hidx, 0, NULL, NULL);
 		err |= clEnqueueReadBuffer(gpuq, dev_rsum, CL_TRUE, 0, (size_t)nparts * sizeof(float), hsum, 0, NULL, NULL);
+		gpuwddisarm();
 	} else {
+		gpuwdarm("clsargmax batch read", -1);
 		err = clEnqueueReadBuffer(gpuq, dev_rmax, CL_FALSE, 0, (size_t)ntok * (size_t)nparts * sizeof(float), hmax, 0, NULL, NULL);
 		err |= clEnqueueReadBuffer(gpuq, dev_ridx, CL_TRUE, 0, (size_t)ntok * (size_t)nparts * sizeof(int), hidx, 0, NULL, NULL);
+		gpuwddisarm();
 	}
 	if(err != CL_SUCCESS){
 		gpuwarn("clsargmaxreduce read", err);
@@ -6033,8 +6046,10 @@ clstopkreduce(int na, int nb, int r0b, int ntok, float *topkv, int *topki)
 
 	assert(ntok <= MAXBATCHTOK_GPU);
 	cllaunch(klogitstopk, "logitsreducetopk", 2, gsz, lsz, ma, 8, NULL);
+	gpuwdarm("clstopk read", -1);
 	err = clEnqueueReadBuffer(gpuq, dev_rmax, CL_FALSE, 0, ncand * sizeof(float), topkv, 0, NULL, NULL);
 	err |= clEnqueueReadBuffer(gpuq, dev_ridx, CL_TRUE, 0, ncand * sizeof(int), topki, 0, NULL, NULL);
+	gpuwddisarm();
 	if(err != CL_SUCCESS)
 		gpuwarn("clstopkreduce read", err);
 }
