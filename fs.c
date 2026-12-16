@@ -156,6 +156,9 @@ struct ServerState {
 static AISessionConfig config;
 static int maxctx;
 static int mtpk = -1;
+/* ms a decoder may wait without emitting a token before prefill-first yields
+ * one decode tick; 0 disables the guard (pure prefill-to-completion). */
+static int pfslo = 500;
 static int usegpu = 0;
 static char *plepath;
 static char *mtpfile;
@@ -169,7 +172,7 @@ int mainstacksize = 1024 * 1024;
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-G] [-X] [-Q quant|bf16] [-T taufrac] [-E plefile|none] [-W mtpfile] [-s sysprompt] -m model\n");
+	fprint(2, "usage: ai/aifs [-D] [-S srvname] [-M mtpt] [-a addr] [-° temp] [-p topp] [-k topk] [-r reppen] [-n maxsteps] [-c maxctx] [-t threads] [-d mtpk] [-U slo-ms] [-G] [-X] [-Q quant|bf16] [-T taufrac] [-E plefile|none] [-W mtpfile] [-s sysprompt] -m model\n");
 	threadexitsall("usage");
 }
 
@@ -225,6 +228,11 @@ argparse(int argc, char **argv)
 	case 'd':
 		mtpk = atoi(EARGF(usage()));
 		if(mtpk < 0 || mtpk > MTP_MAX_DRAFT)
+			usage();
+		break;
+	case 'U':
+		pfslo = atoi(EARGF(usage()));
+		if(pfslo < 0)
 			usage();
 		break;
 	case 'G':
@@ -1588,6 +1596,7 @@ struct ActiveTurn {
 	int pfsysend;
 	int pfcachehit;
 	vlong tstart;
+	vlong lasttokns;
 	vlong tprefill;
 	vlong pos0;
 	vlong nprefill;
@@ -1736,6 +1745,7 @@ turnbegin(ActiveTurn *at, Session *s, char *pbuf)
 	at->s = s;
 	at->pbuf = pbuf;
 	at->tstart = nsec();
+	at->lasttokns = at->tstart;
 	at->pos0 = (vlong)s->session.pos;
 
 	qlock(&srvstate.lk);
@@ -1807,8 +1817,11 @@ turnbegin(ActiveTurn *at, Session *s, char *pbuf)
 	return 0;
 }
 
+/* interleave: this chunk runs because a decoder hit the prefill SLO guard;
+ * pool.prefillinterleave caps the MoE promote burst so the gpulock-held DMA
+ * upload cannot stall the decode tick that follows the chunk. */
 static int
-turnprefillstep(ActiveTurn *at, int hasdecoders)
+turnprefillstep(ActiveTurn *at, int hasdecoders, int interleave)
 {
 	Session *s = at->s;
 	int stopnow, maxchunk, chunk;
@@ -1831,8 +1844,13 @@ turnprefillstep(ActiveTurn *at, int hasdecoders)
 		chunk = at->pfsysend - at->pfoff;
 	if(chunk > maxchunk)
 		chunk = maxchunk;
+	/* SLO guard: cap the quantum so a starved decoder resumes after one
+	 * PREFILLINTERLEAVE chunk (~0.6s at 109 tok/s) instead of a full
+	 * PREFILL_CHUNK (~9.4s, 19x the 500ms threshold). */
+	if(interleave && chunk > PREFILLINTERLEAVE)
+		chunk = PREFILLINTERLEAVE;
 
-	pool.prefillinterleave = 0;
+	pool.prefillinterleave = interleave;
 	if(aiprefillchunk(&s->session, at->pftoks + at->pfoff, chunk) < 0){
 		turnabortprefill(at, -1);
 		return -1;
@@ -1848,6 +1866,7 @@ turnprefillstep(ActiveTurn *at, int hasdecoders)
 	/* Prefill complete: sample the first pending token before any other session
 	 * can overwrite the shared scratch logits buffer. */
 	aisamplepending(&s->session);
+	at->lasttokns = nsec();
 	free(at->pftoks);
 	at->pftoks = nil;
 	at->tprefill = nsec();
@@ -1895,6 +1914,7 @@ turnemittok(ActiveTurn *at, vlong tok)
 
 	if(at->gentokens != nil && at->ngen < s->session.maxseq)
 		at->gentokens[at->ngen] = (u32int)tok;
+	at->lasttokns = nsec();
 	at->ngen++;
 	/* Emit think boundary tokens as private-use sentinels (U+E000 ends
 	 * thought, U+E001 starts it) instead of their decoded text. The
@@ -2294,13 +2314,33 @@ threadmain(int argc, char **argv)
 		if(npf > 0){
 			/* Run pending prefill to completion before resuming decode:
 			 * round-robin interleaving kills throughput. Save any decoder's
-			 * pending token before prefill overwrites scratch.logits. */
+			 * pending token before prefill overwrites scratch.logits.
+			 * SLO guard (pfslo): if a decoder has gone pfslo ms without a
+			 * token, run one prefill chunk and then one decode tick instead,
+			 * so a single long prefill cannot freeze every decoder for its
+			 * whole duration. The guard re-arms per tick: prefill-first
+			 * resumes as soon as no decoder is still starving. */
+			int starve = 0;
+			vlong now = nsec();
+
+			if(pfslo > 0){
+				for(i = 0; i < nactive; i++){
+					if(!slots[i].inprefill && now - slots[i].lasttokns > (vlong)pfslo * 1000000){
+						starve = 1;
+						break;
+					}
+				}
+			}
 			for(i = 0; i < nactive; i++){
 				if(!slots[i].inprefill)
 					aisamplepending(&slots[i].s->session);
 			}
-			if(turnprefillstep(&slots[pfidx], ndec > 0) < 0)
+			if(turnprefillstep(&slots[pfidx], ndec > 0, starve) < 0){
 				schedcompact(slots, &nactive);
+				continue;
+			}
+			if(starve)
+				scheddecodetick(slots, &nactive);
 			continue;
 		}
 		scheddecodetick(slots, &nactive);
