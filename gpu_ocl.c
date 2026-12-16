@@ -5342,6 +5342,8 @@ void
 gpumoepromesync(int isprefill, int interleave)
 {
 	static unsigned int decstep;
+	static unsigned long long winhits, winmiss;
+	static unsigned int winsteps, winmissy;
 	int budget, nplan;
 	MoePromItem *plan;
 	struct timespec ts0, ts1;
@@ -5357,9 +5359,32 @@ gpumoepromesync(int isprefill, int interleave)
 	} else {
 		decstep++;
 		if(!moecache.vramfull && moecache.statpromotes < (unsigned long long)moecache.nslots){
-			if((decstep & 15U) != 0)
-				return;
-			budget = 4;
+			/* While the cache is still filling, every promote converts into a
+			 * future hit, so the refill rate should follow lookup demand instead
+			 * of the old fixed 4-per-16-step trickle that kept warmup open for
+			 * an epoch and held the hit rate depressed. Resample the rolling
+			 * hit/miss window every 16 decode steps: recent miss rate >= 25% (or
+			 * an empty window) promotes 8 experts every 8 steps, otherwise the
+			 * trickle stands. Both budgets stay bounded so the gpulock-held
+			 * pinned-copy + enqueue burst cannot stall decoders. */
+			winsteps++;
+			if(winsteps >= 16){
+				unsigned long long dh = moecache.stathits - winhits;
+				unsigned long long dm = moecache.statmisses - winmiss;
+				winhits = moecache.stathits;
+				winmiss = moecache.statmisses;
+				winsteps = 0;
+				winmissy = (dh + dm == 0) || (dm * 4 >= dh + dm);
+			}
+			if(winmissy){
+				if((decstep & 7U) != 0)
+					return;
+				budget = 8;
+			} else {
+				if((decstep & 15U) != 0)
+					return;
+				budget = 4;
+			}
 		} else if((decstep & 31U) == 0){
 			budget = 1;
 		} else {
