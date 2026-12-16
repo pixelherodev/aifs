@@ -9,6 +9,11 @@ enum {
 };
 #endif
 
+/* attn.c's attntile stacks qs/os pointer arrays sized MAXATTNQ(144);
+ * a GQA ratio (nheads/nkvheads) above this overflows them. Keep in
+ * sync with the MAXATTNQ enum in attn.c. */
+#define ATTNMAXQ 144
+
 struct GpuModelCfg {
 	int dmodel;
 	int nvocab;
