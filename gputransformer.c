@@ -129,6 +129,11 @@ gpumodelreg(AI *ai)
 	u32int l;
 
 	memset(&mc, 0, sizeof(mc));
+	/* attntile (attn.c) sizes its qs/os stacks as MAXATTNQ(144) pointers;
+	 * a GQA ratio above that silently overflows them mid-decode. Fail at
+	 * model registration instead, where the geometry is still intact. */
+	if(ai->nkvheads == 0 || (int)ai->nheads / (int)ai->nkvheads > ATTNMAXQ)
+		sysfatal("bad gqa geometry: nheads %ud nkvheads %ud (limit %d)", ai->nheads, ai->nkvheads, ATTNMAXQ);
 	mc.dmodel = (int)ai->dmodel;
 	mc.nvocab = (int)ai->nvocab;
 	mc.nheads = (int)ai->nheads;
