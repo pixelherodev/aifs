@@ -280,17 +280,22 @@ dfgroupedconv(float *out, float *x, float *proj, float *base,
 			int gt = tokoff + t;
 			float *op = out + (vlong)gt * dim;
 			float *rp = add_res ? (res + (vlong)gt * dim) : nil;
-			for(i = i0; i < i1; i++){
+			for(i = i0; i < i1; ){
 				int grp = i / grpsz;
-				float sum = 0.0f;
-				for(k = 0; k < taps; k++){
-					if(t >= k){
-						float w = base[(vlong)(side * taps + k) * dim + i]
-							+ proj[(vlong)(gt * 2 * taps + side * taps + k) * ngroups + grp];
-						sum += w * x[(vlong)(gt - k) * dim + i];
+				int gend = (grp + 1) * grpsz;
+				if(gend > i1)
+					gend = i1;
+				for(; i < gend; i++){
+					float sum = 0.0f;
+					for(k = 0; k < taps; k++){
+						if(t >= k){
+							float w = base[(vlong)(side * taps + k) * dim + i]
+								+ proj[(vlong)(gt * 2 * taps + side * taps + k) * ngroups + grp];
+							sum += w * x[(vlong)(gt - k) * dim + i];
+						}
 					}
+					op[i] = add_res ? (rp[i] + sum) : sum;
 				}
-				op[i] = add_res ? (rp[i] + sum) : sum;
 			}
 		}
 		tokoff += blk;
