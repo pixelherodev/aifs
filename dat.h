@@ -459,6 +459,9 @@ struct ThreadMetric {
 	uvlong syncgdnconv;   /* Wait time after GDN Conv1d + SiLU */
 	uvlong syncgdnrec;    /* Wait time after GDN Recurrence */
 	uvlong syncgpu;       /* Worker barrier wait during GPU phases */
+	/* 34 uvlong fields = 272 bytes; pad to 320 (5 cache lines) so adjacent
+	 * ThreadMetric entries in pool.metrics[] never share a cache line. */
+	uchar pad[48];
 };
 
 struct WallMetric {
@@ -622,7 +625,10 @@ struct ParallelPool {
 	int rmsnbatch;
 
 	Barrier bar;
-	ThreadMetric metrics[MAXTHREADS];
+	/* 64-byte aligned: with 320-byte entries the array base must be a cache
+	 * line multiple, else pool's default 8-byte alignment can leave adjacent
+	 * entries sharing a boundary line. */
+	ThreadMetric metrics[MAXTHREADS] __attribute__((aligned(64)));
 	WallMetric wall;
 	ThreadBounds bounds[MAXTHREADS];
 };
