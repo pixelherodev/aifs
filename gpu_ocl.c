@@ -2936,7 +2936,11 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 			};
 			gpuprof.bucket = GPROFHCGEMM;
 			cllaunch(khcupmixq8xmx16, "hcupmixq8xmx16", 3, gsz, lsz, a, 13, NULL);
-		} else if(gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && (m->hclowrank >> 6) <= 4 && ntok >= 2 && ntok <= 8){
+		/* ntok=1 is valid: the kernel zero-fills the 7 inactive token slots
+	 * (lx/ld/lxsum) and every write guards on nt, so m=1 contributes nothing
+	 * to the DPAS beyond slot 0. ntok 9-31 would need z=(ntok+7)>>3 groups;
+	 * left unfused per the xmx16 occupancy rationale above. */
+		} else if(gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && (m->hclowrank >> 6) <= 4 && ntok >= 1 && ntok <= 8){
 			int nblkup = m->hclowrank >> 6;
 			size_t lsz[3] = { 16, 8, 1 };
 			size_t gsz[3] = { (size_t)nsbd * 16UL, 8UL, 1UL };
