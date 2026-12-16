@@ -2470,13 +2470,17 @@ kvslicecopy(cl_mem kbuf, cl_mem vbuf, unsigned char *kvpacked, int nlayers, int 
 		koff = (size_t)i * kstride;
 		voff = (size_t)i * vstride;
 		poff = (size_t)i * pstride;
+		/* Blocking per head keeps NEO's pageable staging pool bounded to one
+		 * slice instead of queuing 1+ GiB of CL_FALSE transfers (CL_OUT_OF_RESOURCES). */
 		if(tohost){
-			err |= clread(kbuf, CL_FALSE, koff, kspan, kvpacked + poff, "kvslicecopy k read");
-			err |= clread(vbuf, CL_FALSE, voff, vspan, kvpacked + poff + kspan, "kvslicecopy v read");
+			err |= clread(kbuf, CL_TRUE, koff, kspan, kvpacked + poff, "kvslicecopy k read");
+			err |= clread(vbuf, CL_TRUE, voff, vspan, kvpacked + poff + kspan, "kvslicecopy v read");
 		} else {
-			err |= clwrite(kbuf, CL_FALSE, koff, kspan, kvpacked + poff, "kvslicecopy k write");
-			err |= clwrite(vbuf, CL_FALSE, voff, vspan, kvpacked + poff + kspan, "kvslicecopy v write");
+			err |= clwrite(kbuf, CL_TRUE, koff, kspan, kvpacked + poff, "kvslicecopy k write");
+			err |= clwrite(vbuf, CL_TRUE, voff, vspan, kvpacked + poff + kspan, "kvslicecopy v write");
 		}
+		if(err)
+			break;
 	}
 	return err ? -1 : 0;
 }
@@ -2497,9 +2501,11 @@ idxslicecopy(cl_mem blkbuf, unsigned char *dst, int nlayers, int maxseq, int com
 	span = nblk * (size_t)hd * sizeof(unsigned short);
 	for(l = 0; l < nlayers; l++){
 		if(tohost)
-			err |= clread(blkbuf, CL_FALSE, (size_t)l * stride, span, dst + (size_t)l * span, "idxslicecopy read");
+			err |= clread(blkbuf, CL_TRUE, (size_t)l * stride, span, dst + (size_t)l * span, "idxslicecopy read");
 		else
-			err |= clwrite(blkbuf, CL_FALSE, (size_t)l * stride, span, dst + (size_t)l * span, "idxslicecopy write");
+			err |= clwrite(blkbuf, CL_TRUE, (size_t)l * stride, span, dst + (size_t)l * span, "idxslicecopy write");
+		if(err)
+			break;
 	}
 	return err ? -1 : 0;
 }
