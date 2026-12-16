@@ -259,23 +259,22 @@ gpuwarn(const char *msg, cl_int err)
 	__atomic_store_n(&gpu_err, 1, __ATOMIC_RELEASE);
 }
 
-static void
-gpuflush(const char *what)
-{
-	cl_int err = clFlush(gpuq);
-	if(err != CL_SUCCESS)
-		gpuwarn(what, err);
-}
-
 enum {
 	CLXFERCHUNK = (32UL << 20),
 	GPUWDSECS = 60,
+	GPUWDSLOTS = 16,
 };
 
-static const char *gpuwdop;
-static int gpuwdlayer = -1;
-static long long gpuwdstart;
+typedef struct {
+	long long start;
+	const char *op;
+	int layer;
+} GpuWdSlot;
+
+static GpuWdSlot gpuwdslots[GPUWDSLOTS];
 static int gpuwdstarted;
+static __thread int gpuwdslot = -1;
+static __thread int gpuwddepth = 0;
 
 static long long
 wdnowsec(void)
@@ -291,16 +290,20 @@ gpuwdthread(void *arg)
 	struct timespec ts = { 1, 0 };
 	(void)arg;
 	for(;;){
-		long long st;
+		int i;
+		long long now;
 		nanosleep(&ts, NULL);
-		st = __atomic_load_n(&gpuwdstart, __ATOMIC_ACQUIRE);
-		if(st > 0 && (wdnowsec() - st) >= GPUWDSECS){
-			const char *op = __atomic_load_n(&gpuwdop, __ATOMIC_ACQUIRE);
-			int layer = __atomic_load_n(&gpuwdlayer, __ATOMIC_ACQUIRE);
-			fprintf(stderr, "gpu_ocl: FATAL: OpenCL wait hung >=%ds in %s (layer=%d); exiting for restart\n",
-				GPUWDSECS, op ? op : "unknown", layer);
-			fflush(stderr);
-			_exit(2);
+		now = wdnowsec();
+		for(i = 0; i < GPUWDSLOTS; i++){
+			long long st = __atomic_load_n(&gpuwdslots[i].start, __ATOMIC_ACQUIRE);
+			if(st > 0 && (now - st) >= GPUWDSECS){
+				const char *op = __atomic_load_n(&gpuwdslots[i].op, __ATOMIC_ACQUIRE);
+				int layer = __atomic_load_n(&gpuwdslots[i].layer, __ATOMIC_ACQUIRE);
+				fprintf(stderr, "gpu_ocl: FATAL: OpenCL wait hung >=%ds in %s (layer=%d); exiting for restart\n",
+					GPUWDSECS, op ? op : "unknown", layer);
+				fflush(stderr);
+				_exit(2);
+			}
 		}
 	}
 	return NULL;
@@ -316,15 +319,36 @@ gpuwdarm(const char *op, int layer)
 				pthread_detach(th);
 		}
 	}
-	__atomic_store_n(&gpuwdop, op, __ATOMIC_RELAXED);
-	__atomic_store_n(&gpuwdlayer, layer, __ATOMIC_RELAXED);
-	__atomic_store_n(&gpuwdstart, wdnowsec(), __ATOMIC_RELEASE);
+	if(gpuwddepth++ > 0)
+		return;
+	{
+		long long now = wdnowsec();
+		int i;
+		if(now <= 0)
+			now = 1;
+		for(i = 0; i < GPUWDSLOTS; i++){
+			long long zero = 0;
+			if(__atomic_compare_exchange_n(&gpuwdslots[i].start, &zero, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)){
+				__atomic_store_n(&gpuwdslots[i].op, op, __ATOMIC_RELAXED);
+				__atomic_store_n(&gpuwdslots[i].layer, layer, __ATOMIC_RELAXED);
+				gpuwdslot = i;
+				break;
+			}
+		}
+	}
 }
 
 static void
 gpuwddisarm(void)
 {
-	__atomic_store_n(&gpuwdstart, 0, __ATOMIC_RELEASE);
+	if(gpuwddepth <= 0)
+		return;
+	if(--gpuwddepth > 0)
+		return;
+	if(gpuwdslot >= 0){
+		__atomic_store_n(&gpuwdslots[gpuwdslot].start, 0, __ATOMIC_RELEASE);
+		gpuwdslot = -1;
+	}
 }
 
 static cl_int
@@ -335,6 +359,17 @@ gpuwaitevent(cl_event *ev, const char *what, int layer)
 	err = clWaitForEvents(1, ev);
 	gpuwddisarm();
 	return err;
+}
+
+static void
+gpuflush(const char *what)
+{
+	cl_int err;
+	gpuwdarm(what, -1);
+	err = clFlush(gpuq);
+	gpuwddisarm();
+	if(err != CL_SUCCESS)
+		gpuwarn(what, err);
 }
 
 static void
