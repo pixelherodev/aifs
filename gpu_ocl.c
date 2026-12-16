@@ -22,7 +22,7 @@ enum {
 	MAXATTNSPLITS = 64,
 	ATTNFLASHSLICE = 48,
 	ATTNFLASHWORKCAP = 4194304,
-	MAXUSAGE = 85,
+	MAXUSAGE = 73,
 };
 
 enum {
@@ -3759,6 +3759,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 	cl_event evread = NULL;
 	cl_int err;
 
+	gpuwdarm("finishffnprep", -1);
 	devbufensure(&devxb, xbbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, q8tot, CL_MEM_READ_WRITE);
 
@@ -3823,6 +3824,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		if(err != CL_SUCCESS){
 			gpuwarn("finishffnprep read moelogits", err);
 			pthread_mutex_unlock(&gpulock);
+			gpuwddisarm();
 			return;
 		}
 		if(gpuprof.active && evread != NULL)
@@ -3842,6 +3844,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 			for(t = 0; t < ntok; t++)
 				memcpy((unsigned char*)xbq8out + (size_t)t * (size_t)xbq8stride, host_xbuf + (size_t)t * q8row, q8row);
 		}
+		gpuwddisarm();
 		return;
 	}
 
@@ -3856,6 +3859,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 	if(err != CL_SUCCESS){
 		gpuwarn("finishffnprep read xb", err);
 		pthread_mutex_unlock(&gpulock);
+		gpuwddisarm();
 		return;
 	}
 	if(ntok == 1 || (size_t)xbq8stride == q8row){
@@ -3863,6 +3867,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		if(err != CL_SUCCESS){
 			gpuwarn("finishffnprep read xbq8", err);
 			pthread_mutex_unlock(&gpulock);
+			gpuwddisarm();
 			return;
 		}
 	} else {
@@ -3871,6 +3876,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		if(err != CL_SUCCESS){
 			gpuwarn("finishffnprep read xbq8 bounce", err);
 			pthread_mutex_unlock(&gpulock);
+			gpuwddisarm();
 			return;
 		}
 	}
@@ -3889,6 +3895,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 	clReleaseEvent(evread);
 	if(err != CL_SUCCESS){
 		gpuwarn("finishffnprep clWaitForEvents", err);
+		gpuwddisarm();
 		return;
 	}
 
@@ -3897,6 +3904,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		for(t = 0; t < ntok; t++)
 			memcpy((unsigned char*)xbq8out + (size_t)t * (size_t)xbq8stride, host_xbuf + (size_t)t * q8row, q8row);
 	}
+	gpuwddisarm();
 }
 
 void
