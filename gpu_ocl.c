@@ -263,6 +263,7 @@ enum {
 	CLXFERCHUNK = (32UL << 20),
 	GPUWDSECS = 60,
 	GPUWDSLOTS = 16,
+	GPUWDHIST = 8,
 };
 
 typedef struct {
@@ -271,10 +272,29 @@ typedef struct {
 	int layer;
 } GpuWdSlot;
 
+typedef struct {
+	const char *name;
+	size_t g0, g1, g2;
+	int sid;
+} GpuWdLaunch;
+
 static GpuWdSlot gpuwdslots[GPUWDSLOTS];
+static GpuWdLaunch gpuwdhist[GPUWDHIST];
+static unsigned int gpuwdhistpos;
 static int gpuwdstarted;
 static __thread int gpuwdslot = -1;
 static __thread int gpuwddepth = 0;
+
+static void
+gpuwdrecord(const char *name, cl_uint dim, const size_t *gsz, int sid)
+{
+	unsigned int idx = __atomic_fetch_add(&gpuwdhistpos, 1, __ATOMIC_RELAXED) & (GPUWDHIST - 1);
+	gpuwdhist[idx].name = name;
+	gpuwdhist[idx].g0 = dim > 0 ? gsz[0] : 0;
+	gpuwdhist[idx].g1 = dim > 1 ? gsz[1] : 0;
+	gpuwdhist[idx].g2 = dim > 2 ? gsz[2] : 0;
+	gpuwdhist[idx].sid = sid;
+}
 
 static long long
 wdnowsec(void)
@@ -299,8 +319,16 @@ gpuwdthread(void *arg)
 			if(st > 0 && (now - st) >= GPUWDSECS){
 				const char *op = __atomic_load_n(&gpuwdslots[i].op, __ATOMIC_ACQUIRE);
 				int layer = __atomic_load_n(&gpuwdslots[i].layer, __ATOMIC_ACQUIRE);
-				fprintf(stderr, "gpu_ocl: FATAL: OpenCL wait hung >=%ds in %s (layer=%d); exiting for restart\n",
-					GPUWDSECS, op ? op : "unknown", layer);
+				unsigned int pos = __atomic_load_n(&gpuwdhistpos, __ATOMIC_ACQUIRE);
+				int j;
+				fprintf(stderr, "gpu_ocl: FATAL: OpenCL wait hung >=%ds in %s (layer=%d); last %d launches:\n",
+					GPUWDSECS, op ? op : "unknown", layer, GPUWDHIST);
+				for(j = GPUWDHIST; j > 0; j--){
+					GpuWdLaunch *h = &gpuwdhist[(pos - (unsigned int)j) & (GPUWDHIST - 1)];
+					if(h->name != NULL)
+						fprintf(stderr, "  [-%d] %s gsz=(%zu,%zu,%zu) sid=%d\n",
+							j, h->name, h->g0, h->g1, h->g2, h->sid);
+				}
 				fflush(stderr);
 				_exit(2);
 			}
@@ -587,6 +615,7 @@ cllaunch(cl_kernel k, const char *name, cl_uint dim, const size_t *gsz, const si
 		gpuwarn(name, err);
 		return;
 	}
+	gpuwdrecord(name, dim, gsz, gpuactivesid);
 	err = clEnqueueNDRangeKernel(gpuq, k, dim, NULL, gsz, lsz, 0, NULL, evp);
 	if(err != CL_SUCCESS){
 		gpuwarn(name, err);
