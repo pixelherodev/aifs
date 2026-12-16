@@ -22,6 +22,9 @@ int aiprefillchunk(AISession *s, u32int *tokens, int ntokens);
 int aiprefill(AISession *s, u32int *tokens, int ntokens);
 void aisamplepending(AISession *s);
 vlong aistep(AISession *s);
+/* aistepbatch's local qdist[MAXSPECBATCH][MTP_MAX_DRAFT] (mtp.c) is
+ * indexed by batch slot b < nbatch <= MAXBATCH; MAXSPECBATCH must stay
+ * >= MAXBATCH in dat.h or that declaration under-allocates rows. */
 int aistepbatch(AISession **sess, int nbatch, vlong *tokout);
 void aiwarmup(AISession *s);
 float* aiforward(AISession *s, u32int *tokens, int ntokens, int startpos);
