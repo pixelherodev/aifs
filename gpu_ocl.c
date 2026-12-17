@@ -26,7 +26,7 @@ enum {
 };
 
 enum {
-	SESSNBUFS = 14,
+	SESSNBUFS = 17,
 	KVCSLOTS = 1024,
 	KVCTAIL = 256,
 	KVCCAP = KVCSLOTS * 4 + KVCTAIL,
@@ -42,6 +42,8 @@ struct GpuSession {
 	cl_mem idxkblk, idxkraw;
 	cl_mem mtpidxkblk, mtpidxkraw, mtpidxkrawbak;
 	cl_mem df_kcache, df_vcache;
+	cl_mem devcblk, devcage, devcslot;
+	int devcslotblks;
 	long long vrambytes;
 	int evicted;
 	int pinned;
@@ -1867,6 +1869,9 @@ sessbufs(GpuSession *gs, cl_mem **devp)
 	devp[11] = &gs->mtpidxkrawbak;
 	devp[12] = &gs->df_kcache;
 	devp[13] = &gs->df_vcache;
+	devp[14] = &gs->devcblk;
+	devp[15] = &gs->devcage;
+	devp[16] = &gs->devcslot;
 }
 
 static int
@@ -1960,6 +1965,103 @@ kvcachefree(GpuSession *gs)
 	gs->kvcstep = 0;
 }
 
+/* Device-resident mirror of the host LRU arrays - slot->block (cblk),
+ * per-slot age stamps (cage), block->slot (cslot) - so a device kernel can
+ * run the block-cache policy without reading the arrays back over PCIe.
+ * Allocated once in kvcacheinit and initialized to the same empty state as
+ * the host arrays; the host arrays remain authoritative until a device-side
+ * resolve lands. Registered in sessbufs, so eviction reads the mirror back
+ * to host RAM and restore re-uploads it like any other session buffer.
+ * devcslotblks pins the cslot mirror's capacity at allocation time: a later
+ * kvcachegrow extends only the host cslot, so sizing any mirror operation
+ * from the live kvcmaxblks would overflow the buffer once capseq grows past
+ * init. Mirror failure is not fatal: the host LRU path keeps working exactly
+ * as before. */
+static int
+kvcachemirrorinit(GpuSession *gs)
+{
+	size_t bbytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(int);
+	size_t sbytes = (size_t)gs->nfull * (size_t)gs->kvcmaxblks * sizeof(int);
+	size_t abytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(unsigned int);
+	unsigned char *hinit;
+	cl_int err = CL_SUCCESS;
+
+	hinit = malloc(bbytes + sbytes + abytes);
+	if(hinit == NULL)
+		return -1;
+	/* 0xFF fills the cblk/cslot int regions with -1 (empty); the age region
+	 * follows the two int blocks and is zeroed. */
+	memset(hinit, 0xFF, bbytes + sbytes);
+	memset(hinit + bbytes + sbytes, 0, abytes);
+	gs->devcblk = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, bbytes, hinit, &err);
+	gs->devcslot = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sbytes, hinit + bbytes, &err);
+	gs->devcage = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, abytes, hinit + bbytes + sbytes, &err);
+	free(hinit);
+	if(err != CL_SUCCESS || gs->devcblk == NULL || gs->devcage == NULL || gs->devcslot == NULL){
+		if(gs->devcblk != NULL)
+			clReleaseMemObject(gs->devcblk);
+		if(gs->devcage != NULL)
+			clReleaseMemObject(gs->devcage);
+		if(gs->devcslot != NULL)
+			clReleaseMemObject(gs->devcslot);
+		gs->devcblk = NULL;
+		gs->devcage = NULL;
+		gs->devcslot = NULL;
+		return -1;
+	}
+	gs->devcslotblks = gs->kvcmaxblks;
+	gs->vrambytes += (long long)(bbytes + sbytes + abytes);
+	gpuvrambytes += (long long)(bbytes + sbytes + abytes);
+	return 0;
+}
+
+/* Reset the device mirror to the same empty state kvcacheclear just applied
+ * to the host arrays. NULL-safe: the mirror only exists after kvcacheinit.
+ * Sizes come from devcslotblks, not the live kvcmaxblks: kvcachegrow can
+ * raise kvcmaxblks after the mirror was allocated, and a fill sized from the
+ * grown value would exceed the cslot buffer and fail, leaving stale device
+ * LRU state behind a reset. */
+static void
+kvcachemirrorreset(GpuSession *gs)
+{
+	cl_uint m1 = ~0U, z = 0;
+	size_t bbytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(int);
+	size_t abytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(unsigned int);
+	size_t sbytes = (size_t)gs->nfull * (size_t)gs->devcslotblks * sizeof(int);
+	cl_int err;
+
+	if(gs->devcblk == NULL && gs->devcage == NULL && gs->devcslot == NULL)
+		return;
+	if(gs->devcblk != NULL){
+		err = clEnqueueFillBuffer(gpuq, gs->devcblk, &m1, sizeof(m1), 0, bbytes, 0, NULL, NULL);
+		if(err != CL_SUCCESS)
+			gpuwarn("kvcachemirrorreset cblk", err);
+	}
+	if(gs->devcage != NULL){
+		err = clEnqueueFillBuffer(gpuq, gs->devcage, &z, sizeof(z), 0, abytes, 0, NULL, NULL);
+		if(err != CL_SUCCESS)
+			gpuwarn("kvcachemirrorreset cage", err);
+	}
+	if(gs->devcslot != NULL){
+		err = clEnqueueFillBuffer(gpuq, gs->devcslot, &m1, sizeof(m1), 0, sbytes, 0, NULL, NULL);
+		if(err != CL_SUCCESS)
+			gpuwarn("kvcachemirrorreset cslot", err);
+	}
+}
+
+/* Fill an evicted mirror host copy: ones=1 writes the int -1 empty pattern,
+ * 0 writes the zero age pattern. Sizes are multiples of sizeof(unsigned int). */
+static void
+kvcachemirrorfill(void *dst, size_t bytes, int ones)
+{
+	unsigned int *p = dst;
+	unsigned int v = ones ? ~0U : 0U;
+	size_t i, n = bytes / sizeof(unsigned int);
+
+	for(i = 0; i < n; i++)
+		p[i] = v;
+}
+
 static void
 kvcacheclear(GpuSession *gs)
 {
@@ -1977,6 +2079,7 @@ kvcacheclear(GpuSession *gs)
 			gs->kvcslot[i] = -1;
 	}
 	gs->kvcstep = 0;
+	kvcachemirrorreset(gs);
 }
 
 static int
@@ -1993,6 +2096,8 @@ kvcacheinit(GpuSession *gs, int maxblks)
 	}
 	gs->kvcmaxblks = maxblks;
 	kvcacheclear(gs);
+	if(kvcachemirrorinit(gs) != 0)
+		fprintf(stderr, "gpu_ocl: kvcacheinit: LRU device mirror unavailable\n");
 	return 0;
 }
 
@@ -2252,6 +2357,16 @@ gpusessionreset(int sessid)
 		for(j = 0; j < 5; j++)
 			if(gs->hostbuf[zidx[j]] != NULL)
 				memset(gs->hostbuf[zidx[j]], 0, gs->bufsz[zidx[j]]);
+		/* Mirror host copies of the LRU arrays (sessbufs indices 14-16:
+		 * devcblk, devcage, devcslot) need the -1/0 empty pattern, not zero
+		 * fill, so a later restore cannot resurrect the prior conversation's
+		 * block cache. */
+		if(gs->hostbuf[14] != NULL)
+			kvcachemirrorfill(gs->hostbuf[14], gs->bufsz[14], 1);
+		if(gs->hostbuf[15] != NULL)
+			kvcachemirrorfill(gs->hostbuf[15], gs->bufsz[15], 0);
+		if(gs->hostbuf[16] != NULL)
+			kvcachemirrorfill(gs->hostbuf[16], gs->bufsz[16], 1);
 		pthread_mutex_unlock(&gpulock);
 		return;
 	}
