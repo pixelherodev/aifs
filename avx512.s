@@ -1071,6 +1071,7 @@ GLOBL v3a5_w16(SB), $64
 #define V3A5_E128_4 V3A5_E128_1; V3A5_E128_T(8, 17, 25); V3A5_E128_T(16, 18, 26); V3A5_E128_T(24, 19, 27)
 #define V3A5_E128_8 V3A5_E128_4; V3A5_E128_T(32, 20, 28); V3A5_E128_T(40, 21, 29); V3A5_E128_T(48, 22, 30); V3A5_E128_T(56, 23, 31)
 
+/* PREFETCHNTA mirrors gemvbf16 (avx.s:122): contiguous weight stream, 1024B lookahead covers the next row block, NTA avoids L3 pollution. */
 #define V3A5_Q8BODY(RL, BL, SL, SO, ZF, LX, ZI, DP, E64, ST) \
 	MOVQ 8(SP), BX; MOVQ $0, 40(SP); \
 RL: \
@@ -1085,7 +1086,7 @@ BL: \
 	MOVQ 16(SP), SI; LX; \
 	ZI; MOVQ $16, CX; \
 SL: \
-	VMOVDQU64_ZLD0(0, R_R8); DP(0); ADDQ $64, R8; DECQ CX; JNZ SL; \
+	PREFETCHNTA_R32(R_R8, 1024); VMOVDQU64_ZLD0(0, R_R8); DP(0); ADDQ $64, R8; DECQ CX; JNZ SL; \
 	MOVQ 56(SP), AX; MOVQ 48(SP), DX; ANDQ $1, DX; SHLQ $2, DX; ADDQ DX, AX; \
 	MOVQ 16(SP), SI; E64(64, 4); \
 	ADDQ $1056, BX; INCQ 48(SP); JMP BL; \
@@ -1139,6 +1140,7 @@ DD: \
 	LEAQ v3a5_log5hi(SB), AX; VMOVUPS_ZLD0(3, R_AX); VPSRLD_Z(2, 0, 0x4); \
 	VPERMPS_Z(2, 2, 3); VMULPS_Z(2, 9, 2); VMULPS_ZKZ(8, 1, 2, 1)
 
+/* PREFETCHNTA mirrors gemvbf16 (avx.s:122): contiguous weight stream, 1024B lookahead covers the next row block, NTA avoids L3 pollution. */
 #define V3A5_Q4_INNER(TL, PL, LX, ZI, DP2, E128) \
 	VPMOVZXBD_ZM8(7, R_BX, 16); LEAQ 32(BX), R8; \
 	MOVQ 88(SP), AX; IMULQ $272, AX; MOVQ AX, 104(SP); ADDQ $16, AX; MOVQ 24(SP), SI; LX; \
@@ -1147,6 +1149,7 @@ TL: \
 	VPANDD_Z(0, 7, 12); VPSLLD_Z(0, 0, 0x4); VPERMB_Z(6, 14, 0); VPSRLD_Z(7, 7, 0x2); \
 	MOVQ $4, CX; \
 PL: \
+	PREFETCHNTA_R32(R_R8, 1024); \
 	VMOVDQU64_ZLD0(0, R_R8); \
 	VPANDD_Z(1, 0, 13); VPORD_Z(1, 1, 6); VPERMB_Z(1, 1, 15); \
 	VPSRLW_Z(2, 0, 0x4); VPANDD_Z(2, 2, 13); VPORD_Z(2, 2, 6); VPERMB_Z(2, 2, 15); \
@@ -1155,11 +1158,13 @@ PL: \
 	INCQ 96(SP); CMPQ 96(SP), $4; JL TL; \
 	MOVQ 104(SP), AX; MOVQ 24(SP), SI; E128
 
+/* Per-row prefetch: 24B/iter stride is sub-cache-line; inner-loop prefetch would be redundant. */
 #define V3A5_Z7_INNER(TL, SL, LX, ZI, DP, E128) \
 	VMOVDQU_YLD8(0, R_BX, 16); \
 	LEAQ v3a5_shufsub(SB), AX; VMOVDQU64_ZLD0(1, R_AX); VPERMB_Z(0, 1, 0); \
 	LEAQ v3a5_shrsub(SB), AX; VMOVDQU64_ZLD0(1, R_AX); VPSRLVD_Z(7, 0, 1); \
 	LEAQ 40(BX), R8; \
+	PREFETCHNTA_M32(R_BX, 848); \
 	MOVQ 88(SP), AX; IMULQ $272, AX; MOVQ AX, 104(SP); ADDQ $16, AX; MOVQ 24(SP), SI; LX; \
 	ZI; MOVQ $0, 96(SP); \
 TL: \
@@ -1173,8 +1178,10 @@ SL: \
 	INCQ 96(SP); CMPQ 96(SP), $4; JL TL; \
 	MOVQ 104(SP), AX; MOVQ 24(SP), SI; E128
 
+/* Per-row prefetch: 20B/iter stride is sub-cache-line; inner-loop prefetch would be redundant. */
 #define V3A5_D25H_INNER(SL, LX, ZI, DP, E64) \
 	LEAQ 16(BX), R8; \
+	PREFETCHNTA_M32(R_BX, 352); \
 	MOVQ 88(SP), AX; SHRQ $1, AX; IMULQ $272, AX; MOVQ AX, 104(SP); \
 	MOVQ 88(SP), DX; ANDQ $1, DX; SHLQ $6, DX; ADDQ DX, AX; ADDQ $16, AX; \
 	MOVQ 24(SP), SI; LX; \
