@@ -845,3 +845,62 @@ metricsformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, 
 		session->mtp_k, session->mtp_accepted, session->mtp_drafted, mtppct);
 	return (int)(p - buf);
 }
+
+static char *
+csvemitbatch(char *p, char *e, int batchn, int *batchsids)
+{
+	int i;
+
+	p = seprint(p, e, "%d,", batchn);
+	for(i = 0; i < batchn; i++)
+		p = seprint(p, e, (i > 0) ? ";%d" : "%d", batchsids[i]);
+	return p;
+}
+
+int
+metricscsvheader(char *buf, int cap)
+{
+	char *p;
+
+	assert(buf != nil && cap > 0);
+	p = seprint(buf, buf + cap,
+		"ts_ns,sid,turn,ntok,wall_ns,prefill_ns,decode_ns,"
+		"gpu_wait_ns,cpu_ffn_ns,batch_n,batch_sids,cache_hit,"
+		"mtp_drafted,mtp_accepted,pos\n");
+	return (int)(p - buf);
+}
+
+int
+metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns,
+	AI *model, AISession *session, vlong nprefill, vlong ngen,
+	vlong starttime, vlong prefilltime, vlong endtime, int cachehit,
+	int batchn, int *batchsids)
+{
+	double gpuwaitns, cpuffnns;
+	char *p;
+
+	assert(buf != nil && cap > 0 && model != nil && session != nil);
+	assert(batchn == 0 || batchsids != nil);
+	(void)model;
+
+	gpuwaitns = (double)(pool.wall.gpuattn + pool.wall.gpugdn +
+		pool.wall.gpucls + pool.wall.gpumtpfc + pool.wall.gpuhotmoe);
+	cpuffnns = (double)(pool.wall.w13 + pool.wall.w2);
+
+	p = seprint(buf, buf + cap,
+		"%lld,%d,%d,%lld,%lld,%lld,%lld,"
+		"%.0f,%.0f,",
+		tsns, sid, turn,
+		nprefill + ngen,
+		endtime - starttime,
+		prefilltime - starttime,
+		endtime - prefilltime,
+		gpuwaitns, cpuffnns);
+	p = csvemitbatch(p, buf + cap, batchn, batchsids);
+	p = seprint(p, buf + cap,
+		",%d,%lld,%lld,%ud\n",
+		cachehit ? 1 : 0,
+		session->mtp_drafted, session->mtp_accepted,
+		session->pos);
+	return (int)(p - buf);
+}
