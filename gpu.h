@@ -122,6 +122,7 @@ void gpugdncommit(int sessid, int slot, int rollbackaux);
 void gpugdncommitslot(int sessid, int bslot, int slot, int rollbackaux);
 void gpumtpidxsync(int sessid, int restore);
 void gpuxupload(float *x, int width, int ntok, int expand);
+void gpushutdown(void);
 int gpuhaserr(void);
 void gpuerrclear(void);
 int gpusessionrestore(int sessid);

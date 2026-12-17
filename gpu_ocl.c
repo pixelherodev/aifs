@@ -177,6 +177,12 @@ static cl_mem pinned_obuf;
 static float *pinned_optr;
 static size_t pinned_ocap;
 
+/* Host staging for the async gpuxupload write; xwrev guards its reuse by the
+ * next forward. File scope so gpushutdown can release them. */
+static float *xstg;
+static size_t xstgcap;
+static cl_event xwrev;
+
 typedef struct DevBuf {
 	cl_mem mem;
 	size_t cap;
@@ -3994,6 +4000,26 @@ gpureadffnin(float *xbout, void *xbq8out, int xbq8stride, int ntok)
 	}
 }
 
+/* Release the async-upload staging resources: wait for any in-flight staging
+ * write, release its event, and free the staging buffer. Safe to call with no
+ * uploads in flight. The engine normally runs until process exit and the OS
+ * reclaims these, but an explicit teardown keeps the pending event reference
+ * from leaking if the GPU context is ever recreated. */
+void
+gpushutdown(void)
+{
+	pthread_mutex_lock(&gpulock);
+	if(xwrev != NULL){
+		clWaitForEvents(1, &xwrev);
+		clReleaseEvent(xwrev);
+		xwrev = NULL;
+	}
+	free(xstg);
+	xstg = NULL;
+	xstgcap = 0;
+	pthread_mutex_unlock(&gpulock);
+}
+
 void
 gpuxupload(float *x, int width, int ntok, int expand)
 {
@@ -4008,6 +4034,26 @@ gpuxupload(float *x, int width, int ntok, int expand)
 		if(gpuprof.sampleon)
 			gpuprof.nprofsteps++;
 	}
+	/* Async upload through a host staging buffer (mtpstg/plestage shape). The
+	 * blocking CL_TRUE write stalled the issuing thread for the whole PCIe
+	 * transfer on every forward; the in-order queue already guarantees the
+	 * write lands before any kernel that consumes devx/devxb, so the event
+	 * here only guards the staging buffer against reuse by the next forward.
+	 * A full layer of queued work sits between two uploads, so the wait is
+	 * normally free. Staging alloc failure falls back to the blocking write
+	 * straight from the caller's buffer. */
+	if(xwrev != NULL){
+		clWaitForEvents(1, &xwrev);
+		clReleaseEvent(xwrev);
+		xwrev = NULL;
+	}
+	if(bytes > xstgcap){
+		float *p = realloc(xstg, bytes);
+		if(p != NULL){
+			xstg = p;
+			xstgcap = bytes;
+		}
+	}
 	if(m->hccount > 0 && expand){
 		size_t gsz[2] = { ((size_t)width + 255) & ~255UL, (size_t)ntok };
 		size_t lsz[2] = { 256, 1 };
@@ -4015,7 +4061,12 @@ gpuxupload(float *x, int width, int ntok, int expand)
 
 		devbufensure(&devxb, bytes, CL_MEM_READ_WRITE);
 		devbufensure(&devx, bytes * (size_t)m->hccount, CL_MEM_READ_WRITE);
-		err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
+		if(xstg != NULL && xstgcap >= bytes){
+			memcpy(xstg, x, bytes);
+			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_FALSE, 0, bytes, xstg, 0, NULL, &xwrev);
+		} else {
+			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
+		}
 		if(err != CL_SUCCESS){
 			pthread_mutex_unlock(&gpulock);
 			gpuwarn("gpuxupload", err);
@@ -4026,7 +4077,12 @@ gpuxupload(float *x, int width, int ntok, int expand)
 		return;
 	}
 	devbufensure(&devx, bytes, CL_MEM_READ_WRITE);
-	err = clEnqueueWriteBuffer(gpuq, devx.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
+	if(xstg != NULL && xstgcap >= bytes){
+		memcpy(xstg, x, bytes);
+		err = clEnqueueWriteBuffer(gpuq, devx.mem, CL_FALSE, 0, bytes, xstg, 0, NULL, &xwrev);
+	} else {
+		err = clEnqueueWriteBuffer(gpuq, devx.mem, CL_TRUE, 0, bytes, x, 0, NULL, NULL);
+	}
 	pthread_mutex_unlock(&gpulock);
 	if(err != CL_SUCCESS) gpuwarn("gpuxupload", err);
 }
