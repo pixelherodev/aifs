@@ -2260,6 +2260,13 @@ demote_kv_locked(long long need, int exclude_sid)
 	}
 }
 
+/* Set on every session free; the demotion is deferred to the next
+ * between-steps sync: gpusessionfree's callers in the server hold
+ * srvstate.lk across it, and the victim KV readback is multi-GB and
+ * blocking. The consumer self-gates — the demote loop is a no-op when
+ * VRAM is already under target. */
+static volatile int gpushavepredemote;
+
 static void
 evict_lru_locked(long long need, int exclude_sid)
 {
@@ -2436,6 +2443,7 @@ gpusessionfree(int sessid)
 	if(gpuactivesid == sessid)
 		gpuactivesid = 0;
 	memset(gs, 0, sizeof(*gs));
+	gpushavepredemote = 1;
 	pthread_mutex_unlock(&gpulock);
 }
 
@@ -5622,6 +5630,17 @@ gpumoepromesync(int isprefill, int interleave)
 	MoePromItem *plan;
 	struct timespec ts0, ts1;
 
+	if(gpushavepredemote){
+		gpushavepredemote = 0;
+		/* Between steps nothing is decoding and gpulock is the only lock
+		 * held, so the victim KV readback stalls no scheduler state. The
+		 * need is 10% of total VRAM so demote_kv_locked stops once usage
+		 * is back under MAXUSAGE-10%, leaving headroom for the next step's
+		 * capacity doubling instead of a reactive mid-forward demote. */
+		pthread_mutex_lock(&gpulock);
+		demote_kv_locked((gpuvramtotal * 10) / 100, 0);
+		pthread_mutex_unlock(&gpulock);
+	}
 	if(!gpumoecacheactive())
 		return;
 	if(isprefill){
