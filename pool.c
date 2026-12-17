@@ -131,10 +131,19 @@ boundsinitai(AI *ai, int nactive)
 	}
 }
 
+/* Countdown barrier: one atomic increment per thread; the last arriver
+ * (ainc == nactive) resets, runs the reduction, and releases. tid 0's wait
+ * is O(1) rather than a scan of nactive arrival slots, and release fires the
+ * moment the straggler lands. barcount is long because ainc() takes long*.
+ * The reset precedes the releasesense store (TSO order), so no thread can
+ * re-enter before the reset is visible. The releaser has already published
+ * the release, so it skips the redundant wait. struct Barrier's arrive[]
+ * slots are left unused; the struct is unchanged so no dat.h edit is needed. */
+static long barcount;
+
 void
 barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlong *metric)
 {
-	int i;
 	u32int s;
 	uvlong t;
 
@@ -148,18 +157,14 @@ barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlo
 	*localsense = !*localsense;
 	s = (u32int)*localsense;
 
-	if(tid == 0){
-		for(i = 1; i < nactive; i++)
-			mwait(&pool.bar.arrive[i].val, s);
-
+	coherence();
+	if(ainc(&barcount) == nactive){
+		barcount = 0;
 		if(reduction != nil)
 			reduction();
-
 		coherence();
 		pool.bar.releasesense = s;
 	} else {
-		coherence();
-		pool.bar.arrive[tid].val = s;
 		mwait(&pool.bar.releasesense, s);
 	}
 	if(metric != nil)
