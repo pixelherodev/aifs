@@ -554,9 +554,15 @@ static struct {
 	unsigned long long nsteps, nprofsteps;
 	cl_event ev[GPROFCAP];
 	unsigned char bkt[GPROFCAP];
+	unsigned char sid[GPROFCAP];
 	unsigned long long hwns[GPROFNBUCKETS];
 	unsigned long long waitns[GPROFNBUCKETS];
 	unsigned long long calls[GPROFNBUCKETS];
+	unsigned long long gapns;
+	unsigned long long gapcount;
+	unsigned long long prevend;
+	unsigned char prevsid;
+	int haveprev;
 } gpuprof;
 
 static void
@@ -578,10 +584,22 @@ gpuprofdrain(int waitall)
 			   clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, NULL) == CL_SUCCESS &&
 			   t1 >= t0){
 				int b = gpuprof.bkt[idx];
+				int s = gpuprof.sid[idx];
 				gpuprof.hwns[b] += (unsigned long long)(t1 - t0);
 				gpuprof.calls[b]++;
 				if(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_SUBMIT, sizeof(ts), &ts, NULL) == CL_SUCCESS && t0 >= ts)
 					gpuprof.waitns[b] += (unsigned long long)(t0 - ts);
+				/* Each ring slot carries its step tag (set at push). A gap is
+				 * counted only when the previous event came from the same step, so
+				 * idle between forwards is never mistaken for a launch gap even
+				 * when one drain call spans several sampled steps. */
+				if(gpuprof.haveprev && s == (int)gpuprof.prevsid && t0 > gpuprof.prevend){
+					gpuprof.gapns += (unsigned long long)(t0 - gpuprof.prevend);
+					gpuprof.gapcount++;
+				}
+				gpuprof.prevend = (unsigned long long)t1;
+				gpuprof.prevsid = (unsigned char)s;
+				gpuprof.haveprev = 1;
 			}
 			clReleaseEvent(ev);
 			gpuprof.ev[idx] = NULL;
@@ -606,6 +624,7 @@ gpuprofpush(cl_event ev, int bucket)
 	clRetainEvent(ev);
 	gpuprof.ev[gpuprof.head] = ev;
 	gpuprof.bkt[gpuprof.head] = (unsigned char)bucket;
+	gpuprof.sid[gpuprof.head] = (unsigned char)(gpuprof.nsteps & 0xFF);
 	gpuprof.head = next;
 }
 
@@ -4895,6 +4914,11 @@ gpuprofreset(int full)
 		memset(gpuprof.hwns, 0, sizeof(gpuprof.hwns));
 		memset(gpuprof.waitns, 0, sizeof(gpuprof.waitns));
 		memset(gpuprof.calls, 0, sizeof(gpuprof.calls));
+		gpuprof.gapns = 0;
+		gpuprof.gapcount = 0;
+		gpuprof.haveprev = 0;
+		gpuprof.prevend = 0;
+		gpuprof.prevsid = 0;
 		gpuprof.bucket = GPROFOTHER;
 		gpuprof.fullprof = 1;
 		gpuprof.nsteps = 0;
@@ -4917,7 +4941,7 @@ void
 gpuprofformat(char *buf, int sz, long long ngen, double genms)
 {
 	unsigned long long hw[GPROFNBUCKETS], wt[GPROFNBUCKETS], cnt[GPROFNBUCKETS];
-	unsigned long long tothw = 0, totcalls = 0, ns, nps;
+	unsigned long long tothw = 0, totcalls = 0, ns, nps, gns, gcnt;
 	double scale = 1.0;
 	int i, n = 0;
 
@@ -4933,6 +4957,8 @@ gpuprofformat(char *buf, int sz, long long ngen, double genms)
 	memcpy(cnt, gpuprof.calls, sizeof(cnt));
 	ns = gpuprof.nsteps;
 	nps = gpuprof.nprofsteps;
+	gns = gpuprof.gapns;
+	gcnt = gpuprof.gapcount;
 	gpuprof.active = 0;
 	gpuprof.sampleon = 0;
 	pthread_mutex_unlock(&gpulock);
@@ -4978,6 +5004,14 @@ gpuprofformat(char *buf, int sz, long long ngen, double genms)
 			"%-22s : %8.2f %9.3f   %6.2f%%  %7llu\n",
 			"Total GPU HW Active", totms, totms / (double)ngen, 100.0 * totms / genms,
 			(unsigned long long)((double)totcalls * scale + 0.5));
+	}
+	if(gcnt > 0 && n < sz - 128){
+		double gapms = (double)gns * 1e-6 * scale;
+		double avggap = (double)gns / (double)gcnt;
+		n += snprintf(buf + n, (size_t)(sz - n),
+			"%-22s : %8.2f ms  mean gap %6.1f us  (%llu gaps)\n",
+			"Inter-kernel Gap", gapms, avggap * 1e-3,
+			(unsigned long long)((double)gcnt * scale + 0.5));
 	}
 }
 
