@@ -230,6 +230,13 @@ static GpuTensor gputensors[MAXGPUTENSORS];
 static int ngputensors;
 static long long gpuvrambytes;
 static long long gpuvramtotal;
+/* VRAM frees >= MOEREGROWTRIGGER latch moeregrow; gpumoepromesync consumes
+ * it between steps and pre-allocates MoE slabs back toward the headroom,
+ * then spends regrowleft steps on an elevated promote budget so a shrunk hot
+ * cache refills instead of trickling at 1 expert per 32 steps. */
+#define MOEREGROWTRIGGER (256LL * 1024 * 1024)
+static int moeregrow;
+static int regrowleft;
 static GpuSession gpusessions[MAXGPUSESSIONS];
 static GpuModelCfg gpumodel;
 static GpuLayerCfg *gpulayers;
@@ -1918,6 +1925,8 @@ sess_evict_locked(int sid)
 		gs->bufsz[i] = tmpsz[i];
 	}
 	gs->evicted = 1;
+	if(gs->vrambytes >= MOEREGROWTRIGGER)
+		moeregrow = 1;
 	gpuvrambytes -= gs->vrambytes;
 	fprintf(stderr, "gpu_ocl: evicted session %d (%.2f GiB) to host RAM\n",
 		sid, (double)gs->vrambytes / (1024.0 * 1024.0 * 1024.0));
@@ -2214,6 +2223,8 @@ demotekv_locked(int sid)
 	gs->kvresident = 0;
 	gs->vrambytes -= (long long)((ksz + vsz) - (cksz + cvsz));
 	gpuvrambytes -= (long long)((ksz + vsz) - (cksz + cvsz));
+	if((long long)((ksz + vsz) - (cksz + cvsz)) >= MOEREGROWTRIGGER)
+		moeregrow = 1;
 	fprintf(stderr, "gpu_ocl: demoted session %d KV to host DRAM (freed %.2f GiB, %.1f MiB VRAM cache)\n",
 		sid, (double)((ksz + vsz) - (cksz + cvsz)) / (1024.0 * 1024.0 * 1024.0),
 		(double)(cksz + cvsz) / (1024.0 * 1024.0));
@@ -2417,8 +2428,11 @@ gpusessionfree(int sessid)
 	/* An evicted session already had its VRAM subtracted at eviction
 	 * time; subtracting it again here would drive gpuvrambytes negative
 	 * and make future allocations overcommit. */
-	if(!gs->evicted)
+	if(!gs->evicted){
+		if(gs->vrambytes >= MOEREGROWTRIGGER)
+			moeregrow = 1;
 		gpuvrambytes -= gs->vrambytes;
+	}
 	if(gpuactivesid == sessid)
 		gpuactivesid = 0;
 	memset(gs, 0, sizeof(*gs));
@@ -5121,6 +5135,56 @@ moecacheshrink(long long need)
 	}
 }
 
+/* VRAM freed (session finish/evict/demote) - pre-allocate slabs back toward
+ * the headroom so the promote machinery can refill the hot cache without
+ * waiting for the 1-expert-per-32-steps trickle. Runs from gpumoepromesync
+ * under gpulock: the between-steps hook where slab allocation is allowed to
+ * run. Each slab is created directly rather than through moeslaballoc, which
+ * is the promote-time carve allocator and marks the whole requested run used;
+ * a regrow slab holds nothing yet, so routing it through moeslaballoc would
+ * leave it dead VRAM and a rewind would make the next iteration re-carve the
+ * same slab instead of creating the next one. A used=0 slab is exactly what
+ * the first promote carves into. Only runs while a full slab fits the
+ * headroom, so it never triggers moeslaballoc's evict/demote side effects. */
+static void
+moecacheregrow(void)
+{
+	int nslab = 0, k;
+
+	if(!moecache.enabled || moecache.nslots <= 0)
+		return;
+	for(k = 0; k < MOEMAXSLABS; k++){
+		long long cap;
+		cl_int err = CL_SUCCESS;
+		cl_mem m;
+
+		if(moeslabs[k] != NULL)
+			continue;
+		if(gpuvramtotal <= 0)
+			break;
+		cap = (gpuvramtotal * MAXUSAGE) / 100 - gpuvrambytes - MOEKVHEADROOM;
+		if(cap < (long long)MOESLABSZ)
+			break;
+		m = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, (size_t)MOESLABSZ, NULL, &err);
+		if(m == NULL || err != CL_SUCCESS){
+			if(m != NULL)
+				clReleaseMemObject(m);
+			break;
+		}
+		moeslabs[k] = m;
+		moeslabcap[k] = MOESLABSZ;
+		moeslabused[k] = 0;
+		gpuvrambytes += (long long)MOESLABSZ;
+		nslab++;
+	}
+	if(nslab > 0){
+		pthread_mutex_lock(&moecache.lock);
+		moecache.vramfull = 0;
+		pthread_mutex_unlock(&moecache.lock);
+		regrowleft = 256;
+	}
+}
+
 static struct {
 	cl_event ev0[MOEPROFCAP];
 	cl_event ev1[MOEPROFCAP];
@@ -5568,7 +5632,12 @@ gpumoepromesync(int isprefill, int interleave)
 			budget = 32;
 	} else {
 		decstep++;
-		if(!moecache.vramfull && moecache.statpromotes < (unsigned long long)moecache.nslots){
+		if(regrowleft > 0 && !moecache.vramfull){
+			regrowleft--;
+			if((decstep & 7U) != 0)
+				return;
+			budget = 8;
+		} else if(!moecache.vramfull && moecache.statpromotes < (unsigned long long)moecache.nslots){
 			/* While the cache is still filling, every promote converts into a
 			 * future hit, so the refill rate should follow lookup demand instead
 			 * of the old fixed 4-per-16-step trickle that kept warmup open for
@@ -5607,6 +5676,10 @@ gpumoepromesync(int isprefill, int interleave)
 		return;
 	/* Hold gpulock across eviction clFinish(gpuq) and DMA upload so another session cannot read a slab mid-overwrite. */
 	pthread_mutex_lock(&gpulock);
+	if(moeregrow){
+		moeregrow = 0;
+		moecacheregrow();
+	}
 	nplan = moecacheplan(plan, budget);
 	if(nplan > 0){
 		clock_gettime(CLOCK_MONOTONIC, &ts0);
