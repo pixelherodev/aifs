@@ -20,6 +20,7 @@ enum {
 	Qhistory,
 	Qresp,
 	Qmetrics,
+	Qmetricscsv,
 };
 
 enum {
@@ -151,6 +152,10 @@ struct ServerState {
 	int metricshead;
 	int metricscount;
 	char *lastmetrics;
+
+	char *metricscsvlog[METRICSLOG];
+	int metricscsvhead;
+	int metricscsvcount;
 };
 
 static AISessionConfig config;
@@ -166,6 +171,10 @@ static char *srvname = "ai";
 static char *mtpt = "/mnt/ai";
 static char *listenaddr;
 static ServerState srvstate;
+
+/* CSV time-series header row, filled once at startup (metricscsvheader from
+ * metrics.c); prepended to every /metricscsv readout. */
+static char metricshdr[256];
 
 int mainstacksize = 1024 * 1024;
 
@@ -886,6 +895,7 @@ fsopen(Req *r)
 	case Qrootctl:
 	case Qrootmetrics:
 	case Qrootlastmetrics:
+	case Qmetricscsv:
 	case Qresp:
 	case Qmetrics:
 		respond(r, (mode == OREAD) ? nil : "permission denied");
@@ -939,6 +949,43 @@ fsreadrootmetrics(Req *r)
 }
 
 static void
+fsreadrootmetricscsv(Req *r)
+{
+	char *mbuf, *p;
+	long tot, len;
+	int i, idx, start, hdrlen;
+
+	hdrlen = strlen(metricshdr);
+	qlock(&srvstate.lk);
+	tot = hdrlen;
+	start = (srvstate.metricscsvhead - srvstate.metricscsvcount + METRICSLOG) % METRICSLOG;
+	for(i = 0; i < srvstate.metricscsvcount; i++){
+		idx = (start + i) % METRICSLOG;
+		if(srvstate.metricscsvlog[idx] != nil)
+			tot += strlen(srvstate.metricscsvlog[idx]);
+	}
+	mbuf = emalloc9p(tot + 1);
+	p = mbuf;
+	if(hdrlen > 0){
+		memmove(p, metricshdr, hdrlen);
+		p += hdrlen;
+	}
+	for(i = 0; i < srvstate.metricscsvcount; i++){
+		idx = (start + i) % METRICSLOG;
+		if(srvstate.metricscsvlog[idx] != nil){
+			len = strlen(srvstate.metricscsvlog[idx]);
+			memmove(p, srvstate.metricscsvlog[idx], len);
+			p += len;
+		}
+	}
+	*p = '\0';
+	qunlock(&srvstate.lk);
+	readstr(r, mbuf);
+	free(mbuf);
+	respond(r, nil);
+}
+
+static void
 fsread(Req *r)
 {
 	FileTag *ft = r->fid->file->aux;
@@ -961,6 +1008,9 @@ fsread(Req *r)
 		break;
 	case Qrootmetrics:
 		fsreadrootmetrics(r);
+		break;
+	case Qmetricscsv:
+		fsreadrootmetricscsv(r);
 		break;
 	case Qrootlastmetrics:
 		qlock(&srvstate.lk);
@@ -1585,6 +1635,23 @@ metricslogappend(char *line)
 		srvstate.metricscount++;
 }
 
+/* Caller holds srvstate.lk. Takes ownership of line. Overwrites the head
+ * slot: a free slot before the ring fills, the oldest line after. */
+static void
+metricscsvappend(char *line)
+{
+	int idx;
+
+	if(line == nil)
+		return;
+	idx = srvstate.metricscsvhead;
+	free(srvstate.metricscsvlog[idx]);
+	srvstate.metricscsvlog[idx] = line;
+	srvstate.metricscsvhead = (idx + 1) % METRICSLOG;
+	if(srvstate.metricscsvcount < METRICSLOG)
+		srvstate.metricscsvcount++;
+}
+
 typedef struct ActiveTurn ActiveTurn;
 struct ActiveTurn {
 	Session *s;
@@ -1605,6 +1672,11 @@ struct ActiveTurn {
 	int thinkphase;
 	int thinktokens;
 	int outputtokens;
+	/* Batch membership stamped by scheddecodetick at the tick that produced
+	 * this turn's tokens; pool.batchn is reset to 0 by aiforwardbatch before
+	 * turnfinish runs, so it cannot be read there. */
+	int batchn;
+	int batchsids[MAXBATCH];
 	char *pmbuf;
 	int plen;
 	int inprefill;
@@ -1950,7 +2022,7 @@ turnfinish(ActiveTurn *at)
 {
 	Session *s = at->s;
 	vlong tend = nsec();
-	char *mbuf, *mline;
+	char *mbuf, *mline, *cbuf;
 	int stopnow;
 
 	mbuf = malloc(METRICSCAP);
@@ -1970,6 +2042,13 @@ turnfinish(ActiveTurn *at)
 	if(mline != nil)
 		metricsformatline(mline, 512, s->id, s->turn, tend, &srvstate.model, &s->session,
 			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit);
+	/* Before metricsresetmtp: the row carries this turn's mtp_drafted /
+	 * mtp_accepted, which the reset zeroes. */
+	cbuf = malloc(1024);
+	if(cbuf != nil)
+		metricscsvformatline(cbuf, 1024, s->id, s->turn, tend, &srvstate.model, &s->session,
+			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit,
+			at->batchn, at->batchsids);
 	metricsresetmtp(&s->session);
 
 	qlock(&srvstate.lk);
@@ -1983,6 +2062,7 @@ turnfinish(ActiveTurn *at)
 	}
 	if(mline != nil)
 		metricslogappend(mline);
+	metricscsvappend(cbuf);
 	respappend(s, "\n", 1);
 	stopnow = s->closing || s->stop;
 	qunlock(&srvstate.lk);
@@ -2137,7 +2217,7 @@ scheddecodetick(ActiveTurn *slots, int *nactive)
 	ActiveTurn *dec[MAXBATCH], *bat[MAXBATCH];
 	AISession *bsess[MAXBATCH];
 	vlong btoks[MAXBATCH];
-	int i, ndec = 0, nbat = 0, stopnow;
+	int i, j, ndec = 0, nbat = 0, stopnow;
 
 	for(i = 0; i < *nactive; i++){
 		if(slots[i].s == nil || slots[i].inprefill)
@@ -2157,6 +2237,8 @@ scheddecodetick(ActiveTurn *slots, int *nactive)
 	}
 	if(ndec == 1){
 		vlong tok = aistep(&dec[0]->s->session);
+		dec[0]->batchn = 1;
+		dec[0]->batchsids[0] = dec[0]->s->id;
 		if(tok < 0)
 			turnfailbatch(dec[0]);
 		else if(turnemittok(dec[0], tok))
@@ -2188,11 +2270,18 @@ scheddecodetick(ActiveTurn *slots, int *nactive)
 
 	if(nbat == 1){
 		vlong tok = aistep(bsess[0]);
+		bat[0]->batchn = 1;
+		bat[0]->batchsids[0] = bat[0]->s->id;
 		if(tok < 0)
 			turnfailbatch(bat[0]);
 		else if(turnemittok(bat[0], tok))
 			turnfinish(bat[0]);
 	} else if(nbat >= 2){
+		for(i = 0; i < nbat; i++){
+			bat[i]->batchn = nbat;
+			for(j = 0; j < nbat; j++)
+				bat[i]->batchsids[j] = bat[j]->s->id;
+		}
 		if(aistepbatch(bsess, nbat, btoks) < 0){
 			for(i = 0; i < nbat; i++)
 				turnfailbatch(bat[i]);
@@ -2235,6 +2324,7 @@ threadmain(int argc, char **argv)
 
 	memset(&srvstate, 0, sizeof(srvstate));
 	memset(slots, 0, sizeof(slots));
+	metricscsvheader(metricshdr, sizeof(metricshdr));
 	srvstate.workrendez.l = &srvstate.lk;
 	srvstate.saverendez.l = &srvstate.lk;
 	srvstate.saveqrendez.l = &srvstate.lk;
@@ -2269,6 +2359,7 @@ threadmain(int argc, char **argv)
 	aisrv.tree = alloctree(nil, nil, DMDIR|0555, destroyfile);
 	closefile(createfile(aisrv.tree->root, "ctl", nil, 0444, newtag(Qrootctl, nil)));
 	closefile(createfile(aisrv.tree->root, "metrics", nil, 0444, newtag(Qrootmetrics, nil)));
+	closefile(createfile(aisrv.tree->root, "metricscsv", nil, 0444, newtag(Qmetricscsv, nil)));
 	closefile(createfile(aisrv.tree->root, "lastmetrics", nil, 0444, newtag(Qrootlastmetrics, nil)));
 	closefile(createfile(aisrv.tree->root, "clone", nil, 0666, newtag(Qclone, nil)));
 
