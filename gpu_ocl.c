@@ -44,7 +44,6 @@ struct GpuSession {
 	cl_mem df_kcache, df_vcache;
 	cl_mem devcblk, devcage, devcslot;
 	int devcslotblks;
-	int kvcdevactive;
 	long long vrambytes;
 	int evicted;
 	int pinned;
@@ -163,7 +162,6 @@ static cl_kernel kqsascore;
 static cl_kernel kqsatopk;
 static cl_kernel kattncoresparse;
 static cl_kernel kqsaunion;
-static cl_kernel kqsalruresolve;
 static cl_kernel kattnflashsparse;
 static cl_kernel kattnflashsparsexmx;
 static cl_kernel kattndecsparsexmx;
@@ -207,7 +205,6 @@ static DevBuf scratchhb1, scratchhb3, scratchhbq8, scratchshout;
 static DevBuf devx, devxb, devmoe, devmoetmp, devhotmoe, devhotxq8, devtokidx, devtokoff, devtokrows, devtokw, devmoejobs, devmoelogits, devshgate, devq, devga, devgb, devgy, devyq8;
 static DevBuf devattnml, devattnacc;
 static DevBuf devidxqk, devqsascores, devqsatopblk, devqsaublk, devqsaumask, devqsaucnt;
-static DevBuf devlructr, devlrumiss, devlrudst;
 static DevBuf devgdnw, devgdnu, devgdnqdec, devgdnkdec, devgdnqk, devgdnglast;
 static DevBuf devhcnorm, devhcq8, devhcmid, devhcgate, devhcinj, devhcinjpart;
 static DevBuf devknew, devvnew, devkstage, devvstage, devkvmissdst;
@@ -863,7 +860,6 @@ initkernels(void)
 		{ &kqsatopk,                 "qsatopk", 0 },
 		{ &kattncoresparse,          "attncoresparse", 0 },
 		{ &kqsaunion,                "qsaunion", 0 },
-		{ &kqsalruresolve,           "qsalruresolve", 0 },
 		{ &kattnflashsparse,         "attnflashsparse", 0 },
 		{ &kattnflashsparsexmx,      "attnflashsparsexmx", 0 },
 		{ &kattndecsparsexmx,        "attndecsparsexmx", 0 },
@@ -3713,261 +3709,6 @@ kvcachefill_sparse(GpuSession *gs, int fidx, int comp, int maxnblk, int cursp, i
 	}
 }
 
-/* Release the device LRU mirror and its VRAM accounting. Safe to call
- * with any subset of the three buffers NULL. */
-static void
-kvcachemirrordrop(GpuSession *gs)
-{
-	size_t bbytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(int);
-	size_t abytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(unsigned int);
-	size_t sbytes = (size_t)gs->nfull * (size_t)gs->devcslotblks * sizeof(int);
-
-	/* Subtract each buffer only when it is actually released, so the accounting
-	 * honors the any-subset-NULL contract above and a partial-NULL or repeated
-	 * call cannot subtract VRAM that was never added (or twice). */
-	if(gs->devcblk != NULL){
-		clReleaseMemObject(gs->devcblk);
-		gpuvrambytes -= (long long)bbytes;
-		gs->vrambytes -= (long long)bbytes;
-	}
-	if(gs->devcage != NULL){
-		clReleaseMemObject(gs->devcage);
-		gpuvrambytes -= (long long)abytes;
-		gs->vrambytes -= (long long)abytes;
-	}
-	if(gs->devcslot != NULL){
-		clReleaseMemObject(gs->devcslot);
-		gpuvrambytes -= (long long)sbytes;
-		gs->vrambytes -= (long long)sbytes;
-	}
-	gs->devcblk = NULL;
-	gs->devcage = NULL;
-	gs->devcslot = NULL;
-}
-
-/* Pull the authoritative device mirror back into the host LRU arrays so the
- * host path can take over consistently, then drop the mirror. Only sound
- * when the device path has been running (kvcdevactive): the host arrays have
- * been stale since then, and an empty mirror would clobber live host state. */
-static void
-kvcachedevresync(GpuSession *gs)
-{
-	size_t bbytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(int);
-	size_t abytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(unsigned int);
-	size_t sbytes = (size_t)gs->nfull * (size_t)gs->devcslotblks * sizeof(int);
-	cl_int err;
-
-	if(gs->kvcblk != NULL && gs->kvcage != NULL && gs->kvcslot != NULL){
-		err  = clEnqueueReadBuffer(gpuq, gs->devcblk, CL_TRUE, 0, bbytes, gs->kvcblk, 0, NULL, NULL);
-		err |= clEnqueueReadBuffer(gpuq, gs->devcage, CL_TRUE, 0, abytes, gs->kvcage, 0, NULL, NULL);
-		err |= clEnqueueReadBuffer(gpuq, gs->devcslot, CL_TRUE, 0, sbytes, gs->kvcslot, 0, NULL, NULL);
-		if(err != CL_SUCCESS)
-			gpuwarn("kvcachedevresync", err);
-	}
-	kvcachemirrordrop(gs);
-}
-
-/* Device-resolved KV block-cache fill. One qsalruresolve launch
- * replaces the blocking ublk/topblk readback + host LRU fast path of
- * kvcachefill_sparse: the kernel dedups, runs the LRU, and remaps the block indices
- * in place on the device. The host synchronizes once on three pipelined small
- * readbacks (counters + miss lists), gathers only genuinely-missed blocks from
- * DRAM into the pinned ring, and uploads them asynchronously; cache hits never
- * cross PCIe.
- *
- * Returns 1 when the device path completed (outputs set); 0 for a clean
- * fallback to the host path (gate or kernel overflow - mirror state untouched
- * or resynced); <0 is a hard error, already latched - the mirror may have been
- * mutated, so the caller must abort the slice instead of running the host path
- * against inconsistent state.
- *
- * ucnt is the device-side per-group count buffer. hostcnts == NULL means ucnt
- * is already correct (flash path: qsaunion wrote devqsaucnt); otherwise the
- * counts are uploaded from hostcnts first (decode path: nu = (cursp+g+1)/comp,
- * the same formula the host path derives). fidx selects this layer's mirror
- * slice; the kernel derives the per-layer bases internally (fidx, cslotcap). */
-static int
-kvcachedevfill(GpuSession *gs, int fidx, int comp, int maxnblk, int cursp, int cur,
-	int ngrp, int stride, cl_mem ublk, cl_mem ucnt, const int *hostcnts,
-	cl_mem *outkc, cl_mem *outvc, int *outfidx, int *outmaxseq, int *outtaildelta)
-{
-	GpuModelCfg *m = &gpumodel;
-	int tail0, tailend, ntail, nmiss, nuniq, i, h;
-	int ctrs[3];
-	int missblk[KVCSLOTS], missdst[KVCSLOTS];
-	size_t cagebytes, kstr, vstr, kblkbytes, vblkbytes;
-	size_t sstride, ktot, vtot, dstoff, dstbytes;
-	unsigned char *pin, *kp, *vp;
-	int *dp;
-	cl_mem dstbuf = buf_dummy;
-	int krowu, vrowu, ccap = KVCCAP;
-	int tailbase = KVCSLOTS * comp;
-	cl_uint zero = 0;
-	unsigned int step;
-	cl_int err;
-
-	tail0 = ((cursp + 1) / comp) * comp;
-	tailend = cursp + cur;
-	ntail = (tailend > tail0) ? (tailend - tail0) : 0;
-	if(gs->devcblk == NULL || gs->devcage == NULL || gs->devcslot == NULL)
-		return 0;
-	if(maxnblk > gs->devcslotblks || maxnblk > 131072 || ntail > KVCTAIL){
-		/* capseq can only outgrow the init-time mirror via gpusessionensurecap.
-		 * Resync the (stale) host arrays from the authoritative mirror when the
-		 * device path has been running, otherwise just drop the empty mirror;
-		 * either way the session stays on the host LRU from here on. */
-		if(gs->kvcdevactive)
-			kvcachedevresync(gs);
-		else
-			kvcachemirrordrop(gs);
-		gs->kvcdevactive = 0;
-		return 0;
-	}
-	if(hostcnts != NULL){
-		devbufensure(&devqsaucnt, (size_t)ngrp * sizeof(int), CL_MEM_READ_WRITE);
-		err = clEnqueueWriteBuffer(gpuq, devqsaucnt.mem, CL_FALSE, 0, (size_t)ngrp * sizeof(int), hostcnts, 0, NULL, NULL);
-		if(err != CL_SUCCESS){
-			gpuwarn("kvcachedevfill ucnt", err);
-			return -1;
-		}
-	}
-	step = ++gs->kvcstep;
-	if(step == 0){
-		cagebytes = (size_t)gs->nfull * (size_t)KVCSLOTS * sizeof(unsigned int);
-		err = clEnqueueFillBuffer(gpuq, gs->devcage, &zero, sizeof(zero), 0, cagebytes, 0, NULL, NULL);
-		if(err != CL_SUCCESS){
-			gpuwarn("kvcachedevfill cage reset", err);
-			return -1;
-		}
-		step = gs->kvcstep = 1;
-	}
-	devbufensure(&devlructr, sizeof(ctrs), CL_MEM_READ_WRITE);
-	devbufensure(&devlrumiss, (size_t)KVCSLOTS * sizeof(int), CL_MEM_READ_WRITE);
-	devbufensure(&devlrudst, (size_t)KVCSLOTS * sizeof(int), CL_MEM_READ_WRITE);
-	gpuprof.bucket = GPROFXFER;
-	{
-		size_t gsz[1] = { 256UL };
-		size_t lsz[1] = { 256UL };
-		int stepi = (int)step;
-		ClArg a[] = {
-			AMEM(ublk), AMEM(ucnt), AMEM(gs->devcblk), AMEM(gs->devcage), AMEM(gs->devcslot),
-			AMEM(devlrumiss.mem), AMEM(devlrudst.mem), AMEM(devlructr.mem),
-			AINT(maxnblk), AINT(stride), AINT(ngrp), AINT(stepi), AINT(fidx), AINT(gs->devcslotblks)
-		};
-		cllaunch(kqsalruresolve, "qsalruresolve", 1, gsz, lsz, a, 14, NULL);
-	}
-	/* Two pipelined miss reads plus one blocking read of the counters: the
-	 * in-order queue completes all three back-to-back, so the CPU pays a
-	 * round-trip. The fixed 4KB miss reads cover any nmiss <= KVCSLOTS. */
-	gpuwdarm("kvcachedevfill readback", fidx);
-	err  = clEnqueueReadBuffer(gpuq, devlrumiss.mem, CL_FALSE, 0, (size_t)KVCSLOTS * sizeof(int), missblk, 0, NULL, NULL);
-	err |= clEnqueueReadBuffer(gpuq, devlrudst.mem, CL_FALSE, 0, (size_t)KVCSLOTS * sizeof(int), missdst, 0, NULL, NULL);
-	err |= clEnqueueReadBuffer(gpuq, devlructr.mem, CL_TRUE, 0, sizeof(ctrs), ctrs, 0, NULL, NULL);
-	gpuwddisarm();
-	if(err != CL_SUCCESS){
-		/* Drain before returning: the failed batch may have enqueued reads
-		 * whose stack destinations must not outlive this frame. */
-		gpufinish("kvcachedevfill readback");
-		gpuwarn("kvcachedevfill readback", err);
-		return -1;
-	}
-	nuniq = ctrs[0];
-	nmiss = ctrs[1];
-	if(ctrs[2] != 0){
-		/* Kernel bailed during dedup before touching any LRU state; the host
-		 * path recomputes everything from the indices it reads back itself.
-		 * Cross-file invariant: the kernel dedup bail threshold is 1024 ==
-		 * KVCSLOTS == the host fast-path gate (nuniq <= KVCSLOTS), so an
-		 * overflow here forces the host fresh-staging packing branch, which
-		 * never trusts cslot. Changing either 1024 independently (the kernel
-		 * nuniq>=1024 bail, or KVCSLOTS) can make this fallback read stale
-		 * slots - keep them equal. */
-		return 0;
-	}
-	gs->kvchits += (unsigned long long)(nuniq - nmiss);
-	gs->kvcmisses += (unsigned long long)nmiss;
-	if(nmiss == 0 && ntail == 0){
-		*outkc = gs->kcache;
-		*outvc = gs->vcache;
-		*outfidx = fidx;
-		*outmaxseq = KVCCAP;
-		*outtaildelta = tailbase - tail0;
-		gs->kvcdevactive = 1;
-		return 1;
-	}
-	sstride = (size_t)nmiss * (size_t)comp + (size_t)ntail;
-	ktot = (size_t)m->nkvheads * sstride * gs->krowb;
-	vtot = (size_t)m->nkvheads * sstride * gs->vrowb;
-	dstoff = (ktot + vtot + 63UL) & ~63UL;
-	dstbytes = (size_t)nmiss * sizeof(int);
-	pin = kvstageensure(dstoff + dstbytes);
-	if(pin == NULL){
-		gpuwarn("kvcachedevfill stage oom", CL_OUT_OF_HOST_MEMORY);
-		return -1;
-	}
-	kstr = (size_t)gs->capseq * gs->krowb;
-	vstr = (size_t)gs->capseq * gs->vrowb;
-	kblkbytes = (size_t)comp * gs->krowb;
-	vblkbytes = (size_t)comp * gs->vrowb;
-	krowu = (int)(gs->krowb >> 2);
-	vrowu = (int)(gs->vrowb >> 2);
-	kp = pin;
-	vp = pin + ktot;
-	dp = (int *)(pin + dstoff);
-	devbufensure(&devkstage, ktot, CL_MEM_READ_ONLY);
-	devbufensure(&devvstage, vtot, CL_MEM_READ_ONLY);
-	if(nmiss > 0){
-		/* Stage missdst in the pinned ring: the CL_FALSE write outlives this frame. */
-		memcpy(dp, missdst, dstbytes);
-		dstbuf = devbufensure(&devkvmissdst, dstbytes, CL_MEM_READ_ONLY);
-		err = clEnqueueWriteBuffer(gpuq, dstbuf, CL_FALSE, 0, dstbytes, dp, 0, NULL, NULL);
-		if(err != CL_SUCCESS){
-			gpuwarn("kvcachedevfill dst write", err);
-			return -1;
-		}
-	}
-	for(h = 0; h < m->nkvheads; h++){
-		size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
-		unsigned char *sk = gs->hostkcache + sl * kstr;
-		unsigned char *sv = gs->hostvcache + sl * vstr;
-		unsigned char *dk = kp + (size_t)h * sstride * gs->krowb;
-		unsigned char *dv = vp + (size_t)h * sstride * gs->vrowb;
-		for(i = 0; i < nmiss; i++){
-			size_t boff = (size_t)missblk[i] * (size_t)comp;
-			memcpy(dk + (size_t)i * kblkbytes, sk + boff * gs->krowb, kblkbytes);
-			memcpy(dv + (size_t)i * vblkbytes, sv + boff * gs->vrowb, vblkbytes);
-		}
-		if(ntail > 0){
-			memcpy(dk + (size_t)(nmiss * comp) * gs->krowb, sk + (size_t)tail0 * gs->krowb, (size_t)ntail * gs->krowb);
-			memcpy(dv + (size_t)(nmiss * comp) * gs->vrowb, sv + (size_t)tail0 * gs->vrowb, (size_t)ntail * gs->vrowb);
-		}
-	}
-	err  = clEnqueueWriteBuffer(gpuq, devkstage.mem, CL_FALSE, 0, ktot, kp, 0, NULL, NULL);
-	err |= clEnqueueWriteBuffer(gpuq, devvstage.mem, CL_FALSE, 0, vtot, vp, 0, NULL, NULL);
-	if(err != CL_SUCCESS){
-		gpuwarn("kvcachedevfill upload", err);
-		return -1;
-	}
-	{
-		size_t nwg = (size_t)nmiss + (ntail > 0 ? 1 : 0);
-		size_t sgsz[2] = { nwg * 64UL, (size_t)m->nkvheads };
-		size_t slsz[2] = { 64UL, 1UL };
-		ClArg sa[] = {
-			AMEM(gs->kcache), AMEM(gs->vcache), AMEM(devkstage.mem), AMEM(devvstage.mem),
-			AMEM(dstbuf), AINT(fidx), AINT(m->nkvheads), AINT(ccap),
-			AINT(krowu), AINT(vrowu), AINT(comp), AINT(nmiss), AINT(ntail), AINT(tailbase),
-		};
-		cllaunch(kkvcachescatter, "kvcachescatter", 2, sgsz, slsz, sa, 14, NULL);
-	}
-	*outkc = gs->kcache;
-	*outvc = gs->vcache;
-	*outfidx = fidx;
-	*outmaxseq = KVCCAP;
-	*outtaildelta = tailbase - tail0;
-	gs->kvcdevactive = 1;
-	return 1;
-}
-
 static void
 attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, int startpos, int ntok, int basetok, int kvprec, GpuSession *dramgs, cl_event *evout)
 {
@@ -4060,28 +3801,21 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 			cl_mem usekc = kc, usevc = vc;
 			int usefidx = fidx, usemaxseq = maxseq, taildelta = 0;
 			if(dramgs != NULL){
-				int r = kvcachedevfill(dramgs, fidx, comp, maxnblk, cursp, cur, ngrp, maxu,
-					devqsaublk.mem, devqsaucnt.mem, NULL,
-					&usekc, &usevc, &usefidx, &usemaxseq, &taildelta);
-				if(r < 0)
-					return;
-				if(r == 0){
-					int ucnts[QSASLICE / 4 + 4];
-					cl_int err;
+				int ucnts[QSASLICE / 4 + 4];
+				cl_int err;
 
-					kvublkensure(ngrp * maxu);
-					gpuprof.bucket = GPROFXFER;
-					gpuwdarm("dramkv read ublk", -1);
-					err = clEnqueueReadBuffer(gpuq, devqsaucnt.mem, CL_FALSE, 0, (size_t)ngrp * sizeof(int), ucnts, 0, NULL, NULL);
-					err |= clEnqueueReadBuffer(gpuq, devqsaublk.mem, CL_TRUE, 0, (size_t)ngrp * (size_t)maxu * sizeof(int), kvublkbuf, 0, NULL, NULL);
-					gpuwddisarm();
-					if(err != CL_SUCCESS){
-						gpuwarn("dramkv read ublk", err);
-						return;
-					}
-					kvcachefill_sparse(dramgs, fidx, comp, maxnblk, cursp, cur, ngrp, maxu, ucnts, devqsaublk.mem,
-						&usekc, &usevc, &usefidx, &usemaxseq, &taildelta);
+				kvublkensure(ngrp * maxu);
+				gpuprof.bucket = GPROFXFER;
+				gpuwdarm("dramkv read ublk", -1);
+				err = clEnqueueReadBuffer(gpuq, devqsaucnt.mem, CL_FALSE, 0, (size_t)ngrp * sizeof(int), ucnts, 0, NULL, NULL);
+				err |= clEnqueueReadBuffer(gpuq, devqsaublk.mem, CL_TRUE, 0, (size_t)ngrp * (size_t)maxu * sizeof(int), kvublkbuf, 0, NULL, NULL);
+				gpuwddisarm();
+				if(err != CL_SUCCESS){
+					gpuwarn("dramkv read ublk", err);
+					return;
 				}
+				kvcachefill_sparse(dramgs, fidx, comp, maxnblk, cursp, cur, ngrp, maxu, ucnts, devqsaublk.mem,
+					&usekc, &usevc, &usefidx, &usemaxseq, &taildelta);
 				if(gpuhaserr())
 					return;
 			}
@@ -4111,31 +3845,19 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 			cl_mem usekc = kc, usevc = vc;
 			int usefidx = fidx, usemaxseq = maxseq, taildelta = 0;
 			if(dramgs != NULL){
-				int ucnts[QSASLICE / 4 + 4];
-				int g, r;
+				cl_int err;
 
-				for(g = 0; g < cur; g++)
-					ucnts[g] = (cursp + g + 1) / comp;
-				r = kvcachedevfill(dramgs, fidx, comp, maxnblk, cursp, cur, cur, kblk,
-					devqsatopblk.mem, devqsaucnt.mem, ucnts,
-					&usekc, &usevc, &usefidx, &usemaxseq, &taildelta);
-				if(r < 0)
+				kvublkensure(cur * kblk);
+				gpuprof.bucket = GPROFXFER;
+				gpuwdarm("dramkv read topblk", -1);
+				err = clEnqueueReadBuffer(gpuq, devqsatopblk.mem, CL_TRUE, 0, (size_t)cur * (size_t)kblk * sizeof(int), kvublkbuf, 0, NULL, NULL);
+				gpuwddisarm();
+				if(err != CL_SUCCESS){
+					gpuwarn("dramkv read topblk", err);
 					return;
-				if(r == 0){
-					cl_int err;
-
-					kvublkensure(cur * kblk);
-					gpuprof.bucket = GPROFXFER;
-					gpuwdarm("dramkv read topblk", -1);
-					err = clEnqueueReadBuffer(gpuq, devqsatopblk.mem, CL_TRUE, 0, (size_t)cur * (size_t)kblk * sizeof(int), kvublkbuf, 0, NULL, NULL);
-					gpuwddisarm();
-					if(err != CL_SUCCESS){
-						gpuwarn("dramkv read topblk", err);
-						return;
-					}
-					kvcachefill_sparse(dramgs, fidx, comp, maxnblk, cursp, cur, cur, kblk, NULL, devqsatopblk.mem,
-						&usekc, &usevc, &usefidx, &usemaxseq, &taildelta);
 				}
+				kvcachefill_sparse(dramgs, fidx, comp, maxnblk, cursp, cur, cur, kblk, NULL, devqsatopblk.mem,
+					&usekc, &usevc, &usefidx, &usemaxseq, &taildelta);
 				if(gpuhaserr())
 					return;
 			}
