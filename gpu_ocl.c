@@ -4550,10 +4550,20 @@ gpuplelayerrun(int *sessids, int *ntoks, int nbatch, int layer, float *pleemb, i
 
 	{
 		/* Staging buffer per layer so clEnqueueWriteBuffer can be non-blocking without
-		 * draining the previous layer's async Shared FFN + Hot MoE + MoE Commit. */
+		 * draining the previous layer's async Shared FFN + Hot MoE + MoE Commit. The write
+		 * is async: it reads plestage[slot] after this call returns, so the next forward for
+		 * the same slot waits on plestgewev[slot] before memcpy/realloc can mutate the
+		 * buffer (else the DMA reads torn data, or realloc frees it mid-write). Same
+		 * per-buffer event pattern as mtpwrev in gpumtpfcq4. */
 		static unsigned char *plestage[128];
 		static size_t plestagecap[128];
+		static cl_event plestgewev[128];
 		int slot = layer & 127;
+		if(plestgewev[slot] != NULL){
+			gpuwaitevent(&plestgewev[slot], "plestgewev wait", layer);
+			clReleaseEvent(plestgewev[slot]);
+			plestgewev[slot] = NULL;
+		}
 		if(plestagecap[slot] < embbytes){
 			unsigned char *nb = realloc(plestage[slot], embbytes);
 			if(nb != NULL){
@@ -4563,7 +4573,7 @@ gpuplelayerrun(int *sessids, int *ntoks, int nbatch, int layer, float *pleemb, i
 		}
 		if(plestagecap[slot] >= embbytes){
 			memcpy(plestage[slot], pleemb, embbytes);
-			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_FALSE, 0, embbytes, plestage[slot], 0, NULL, NULL);
+			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_FALSE, 0, embbytes, plestage[slot], 0, NULL, &plestgewev[slot]);
 		} else {
 			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_TRUE, 0, embbytes, pleemb, 0, NULL, NULL);
 		}
