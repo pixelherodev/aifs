@@ -869,12 +869,24 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 	ai->nvocab    = r32(&ptr);
 	ai->maxseq    = r32(&ptr);
 
-	/* attn.c's attntile stacks qs/os[MAXATTNQ(144)]; a GQA ratio
-	 * (nheads/nkvheads) above that overflows them mid-inference. Gate at
-	 * load time so CPU-only builds - which never run gpumodelreg's
-	 * registration assert - are covered too. Keep in sync with MAXATTNQ
-	 * (attn.c) and ATTNMAXQ (gpu.h). */
-	if(ai->nkvheads > 0 && (int)ai->nheads / (int)ai->nkvheads > 144){
+	/* Load-bearing geometry, gated at the boundary: attn.c derives
+	 * c->gqa = nheads/nkvheads (SIGFPE when nkvheads is 0, silent kv-row
+	 * misindexing when not divisible) and stacks qs/os[MAXATTNQ(144)] by
+	 * that ratio; the per-layer header arrays (layer_types, layer_moe,
+	 * layerple, full_idx, gdn_idx) are sized 128 while the layer loop
+	 * reads layer_types[l] up to nlayers-1. Gate at load time so
+	 * CPU-only builds - which never run gpumodelreg's registration
+	 * assert - are covered too. Keep in sync with MAXATTNQ (attn.c) and
+	 * ATTNMAXQ (gpu.h). */
+	if(ai->nlayers == 0 || ai->nlayers > 128){
+		werrstr("unsupported layer count in %s: nlayers %ud (max 128)", aifile, ai->nlayers);
+		return -1;
+	}
+	if(ai->nheads == 0 || ai->nkvheads == 0 || ai->nheads % ai->nkvheads != 0){
+		werrstr("invalid head geometry in %s: nheads %ud nkvheads %ud (both nonzero, evenly divisible)", aifile, ai->nheads, ai->nkvheads);
+		return -1;
+	}
+	if(ai->nheads / ai->nkvheads > 144){
 		werrstr("unsupported gqa geometry in %s: nheads %ud nkvheads %ud (max ratio 144)", aifile, ai->nheads, ai->nkvheads);
 		return -1;
 	}
@@ -1232,6 +1244,21 @@ loadmtpsidecar(AI *ai, char *sidecar){
 		|| df->block_size < 2 || df->block_size > DFLASH_MAX_BLK
 		|| df->selector_top_k == 0 || df->selector_top_k > DFLASH_MAX_TOPK){
 			werrstr("invalid DFlash2 sidecar parameters in %s", path);
+			close(sfd);
+			return -1;
+		}
+		/* Shape fields the draft kernels divide by or size fixed arrays
+		 * with: dfswattn derives gqa = nheads/nkvheads (SIGFPE on zero,
+		 * silent kv OOB when not divisible), j % swin and
+		 * dmodel/conv_group_size divide again at runtime, the selector
+		 * gemv sizes selh[512] from selector_rank, and the attention
+		 * accumulator asserts dhead <= 256 mid-inference - a live-server
+		 * abort. Reject all of it at load instead. */
+		if(df->nheads == 0 || df->nkvheads == 0 || df->nheads % df->nkvheads != 0
+		|| df->dhead == 0 || df->dhead > 256
+		|| df->sliding_window == 0 || df->conv_group_size == 0
+		|| df->selector_rank == 0 || df->selector_rank > 512){
+			werrstr("invalid DFlash2 sidecar geometry in %s", path);
 			close(sfd);
 			return -1;
 		}
