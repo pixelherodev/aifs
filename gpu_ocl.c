@@ -6948,6 +6948,26 @@ gpudflashdraftrun(int *sessids, float *xembed, int *ctxpos, int *blks, int nbatc
 		totpred += blks[b] - 1;
 	}
 	pthread_mutex_lock(&gpulock);
+	/* sess_evict releases and NULLs every sessbufs slot (df_kcache/df_vcache
+	 * included), so an evicted session's AMEM(gs->df_kcache) below would bind a
+	 * NULL cl_mem into df_sw_attn/df_sw_attn_split. ctxrun guards per session;
+	 * the draft token packing is all-or-nothing, so gate the whole call under
+	 * the lock (the caller's gpudflashsessready/gpuspineready check model
+	 * readiness, not GPU eviction state, and never reach this session's cache). */
+	for(b = 0; b < nbatch; b++){
+		gs = &gpusessions[sessids[b] - 1];
+		if(!gs->used || gs->evicted || gs->df_kcache == NULL){
+			/* Zero the host outputs dflashselect consumes unconditionally:
+			 * a bail must not leave malloc'd garbage for topkfromcands to cast
+			 * into unvalidated ids (OOB sel_succ read). id=0 / score=0 is a
+			 * valid, verification-rejected draft - safe degradation, no UB. */
+			memset(predhout, 0, (size_t)totpred * (size_t)df->dmodel * sizeof(float));
+			memset(topkv, 0, (size_t)totpred * 256 * sizeof(float));
+			memset(topki, 0, (size_t)totpred * 256 * sizeof(int));
+			pthread_mutex_unlock(&gpulock);
+			return;
+		}
+	}
 	gpuprof.bucket = GPROFDFLASH;
 	dim = df->dmodel;
 	dff = df->dff;
