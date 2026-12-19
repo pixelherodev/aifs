@@ -481,6 +481,12 @@ attndotgqa(float *scores, float **qs, uchar *kbase, int nq, int npos, int dhead,
 static void
 attnaccgqa(float **outs, uchar *vbase, float *probs, int nq, int npos, int dhead)
 {
+	/* The accumulator kernels size a fixed frame for npos<=256 (KVCHUNK caps
+	 * chunk and attntile clamps npos to it), so npos>256 is a caller bug that
+	 * would overflow it. sysfatal, not a scalar fallback: a slow path would
+	 * mask the violation. nq&3 is real geometry variation; scalar handles it. */
+	if(npos > 256)
+		sysfatal("attnaccgqa: npos %d exceeds kv4 frame capacity 256", npos);
 	if((nq & 3) != 0)
 		cattnacckv4gqa(outs, vbase, probs, nq, npos, dhead);
 	else
