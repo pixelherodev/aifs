@@ -45,6 +45,91 @@ metricnorm(int tid, Tensor *w, int ntokens, vlong *w0)
 	*w0 = w1;
 }
 
+/* Per-turn metric baselines (M1): pool.wall/pool.metrics are monotonic for
+ * the life of the process: the old zeroing resets are gone, so a formatter
+ * that read them raw would report every turn as the sum of all turns. Each
+ * turn holds a baseline slot; formatters emit current-minus-baseline.
+ * Slots are taken/dropped by the scheduler thread only (turn lifecycle), so
+ * no locking. A missing/invalid slot falls back to raw counters, which is
+ * the legacy readout shape. */
+enum { MAXBASELINE = MAXBATCH };
+
+typedef struct MetricBaseline MetricBaseline;
+struct MetricBaseline {
+	WallMetric wall;
+	ThreadMetric metrics[MAXTHREADS];
+};
+
+static int baselineused[MAXBASELINE];
+static MetricBaseline baselineb[MAXBASELINE];
+static WallMetric dwall;
+static ThreadMetric dmetrics[MAXTHREADS];
+
+int
+metricsbaselineacquire(void)
+{
+	int i;
+
+	for(i = 0; i < MAXBASELINE; i++)
+		if(!baselineused[i]){
+			baselineused[i] = 1;
+			return i;
+		}
+	return -1;
+}
+
+void
+metricsbaselinetake(int slot)
+{
+	if(slot < 0 || slot >= MAXBASELINE || !baselineused[slot])
+		return;
+	baselineb[slot].wall = pool.wall;
+	memcpy(baselineb[slot].metrics, pool.metrics, sizeof(baselineb[slot].metrics));
+}
+
+void
+metricsbaselinedrop(int slot)
+{
+	if(slot >= 0 && slot < MAXBASELINE)
+		baselineused[slot] = 0;
+}
+
+/* WallMetric is all-vlong; ThreadMetric is 34 uvlong fields plus a trailing
+ * uchar pad[48] that nothing ever writes (cache-line spacing, dat.h), so a
+ * wordwise subtract over the whole struct is exact; the pad words subtract
+ * as zero. The build runs -fno-strict-aliasing and metrics.c already puns
+ * pointers this way (metricfield). The >= clamp is belt-and-suspenders:
+ * counters only ever grow and a baseline is a past snapshot, so it cannot
+ * fire in practice. */
+static void
+metricsdeltas(int slot)
+{
+	vlong *cw, *bw, *dw;
+	uvlong *cm, *bm, *dm;
+	int i, f, nw, nm;
+
+	cw = (vlong*)&pool.wall;
+	dw = (vlong*)&dwall;
+	nw = sizeof(WallMetric) / sizeof(vlong);
+	bw = nil;
+	if(slot >= 0 && slot < MAXBASELINE && baselineused[slot])
+		bw = (vlong*)&baselineb[slot].wall;
+	for(f = 0; f < nw; f++)
+		dw[f] = (bw != nil && cw[f] < bw[f]) ? 0 : (bw != nil ? cw[f] - bw[f] : cw[f]);
+
+	for(i = 0; i < MAXTHREADS; i++){
+		cm = (uvlong*)&pool.metrics[i];
+		dm = (uvlong*)&dmetrics[i];
+		nm = sizeof(ThreadMetric) / sizeof(uvlong);
+		bm = nil;
+		if(bw != nil)
+			bm = (uvlong*)&baselineb[slot].metrics[i];
+		for(f = 0; f < nm; f++)
+			dm[f] = (bm != nil && cm[f] < bm[f]) ? 0 : (bm != nil ? cm[f] - bm[f] : cm[f]);
+	}
+}
+
+
 static vlong
 ropenormbytes(AI *ai, LayerWeights *lw)
 {
@@ -215,14 +300,13 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 	}
 }
 
+/* GPU-side prof/moehwns resets only. The pool.memsets that used to live
+ * here are gone: pool counters are monotonic now and per-turn windows come
+ * from baseline slots (metricsdeltas). Zeroing them would break a live
+ * turn's baseline (current < baseline). */
 static void
 metricsresetmode(int fullprof)
 {
-	int i;
-
-	for(i = 0; i < MAXTHREADS; i++)
-		memset(&pool.metrics[i], 0, sizeof(ThreadMetric));
-	memset(&pool.wall, 0, sizeof(WallMetric));
 	if(gpu.moehwns != nil)
 		gpu.moehwns(1);
 	if(gpu.profreset != nil)
@@ -367,16 +451,16 @@ metricsweightbytes(AI *model, vlong ngen, vlong *matmulout, vlong *otherout, vlo
 		otherest += tensorbytes(model->tokenembeddingtable.kind, 1, model->dmodel);
 	mmest += tbytes(&model->wcls);
 
-	matmulweightbytes = pool.wall.bytes_qkv + pool.wall.bytes_wo + pool.wall.bytes_gdn_proj +
-		pool.wall.bytes_gdn_out + pool.wall.bytes_router + pool.wall.bytes_w13 +
-		pool.wall.bytes_w2 + pool.wall.bytes_cls + pool.wall.bytes_mtp_fc +
-		pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpushared +
-		pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc + pool.wall.bytesgpuhotmoe;
+	matmulweightbytes = dwall.bytes_qkv + dwall.bytes_wo + dwall.bytes_gdn_proj +
+		dwall.bytes_gdn_out + dwall.bytes_router + dwall.bytes_w13 +
+		dwall.bytes_w2 + dwall.bytes_cls + dwall.bytes_mtp_fc +
+		dwall.bytesgpuattn + dwall.bytesgpugdn + dwall.bytesgpushared +
+		dwall.bytesgpucls + dwall.bytesgpumtpfc + dwall.bytesgpuhotmoe;
 	if(matmulweightbytes == 0)
 		matmulweightbytes = mmest * ngen;
-	otherweightbytes = pool.wall.bytes_embed + pool.wall.bytes_norm +
-		pool.wall.bytes_ropenorm + pool.wall.bytes_gdn_conv + pool.wall.bytes_gdn_rec;
-	if(otherweightbytes == 0 && (pool.wall.gpuattn + pool.wall.gpugdn + pool.wall.gpucls) == 0)
+	otherweightbytes = dwall.bytes_embed + dwall.bytes_norm +
+		dwall.bytes_ropenorm + dwall.bytes_gdn_conv + dwall.bytes_gdn_rec;
+	if(otherweightbytes == 0 && (dwall.gpuattn + dwall.gpugdn + dwall.gpucls) == 0)
 		otherweightbytes = otherest * ngen;
 
 	*matmulout = matmulweightbytes;
@@ -406,7 +490,7 @@ metricscollect(CycleSummary *cs, int nactive, int nbars)
 		cs->barmin[b] = ~0ULL;
 
 	for(i = 0; i < nactive; i++){
-		ThreadMetric *m = &pool.metrics[i];
+		ThreadMetric *m = &dmetrics[i];
 		cs->totattndot += m->cyclesattndot;
 		cs->totattnsm  += m->cyclesattnsm;
 		cs->totattnacc += m->cyclesattnacc;
@@ -441,28 +525,28 @@ static char*
 fmtcpuphases(char *p, char *e, AI *model, CycleSummary *cs, vlong ngen, double genms,
 	vlong matmulbytes, vlong routerbytes, double phasewallms, double bwoverall)
 {
-	double attnms = (double)(pool.wall.attn - pool.wall.attnsync) / 1e6;
-	double matmulms = (double)(pool.wall.qkv + pool.wall.wo + pool.wall.gdn_proj + pool.wall.gdn_out +
-		pool.wall.router + pool.wall.w13 + pool.wall.w2 + pool.wall.mtp_fc + pool.wall.cls) / 1e6;
+	double attnms = (double)(dwall.attn - dwall.attnsync) / 1e6;
+	double matmulms = (double)(dwall.qkv + dwall.wo + dwall.gdn_proj + dwall.gdn_out +
+		dwall.router + dwall.w13 + dwall.w2 + dwall.mtp_fc + dwall.cls) / 1e6;
 	double dotms = 0.0, smms = 0.0, accms = 0.0;
 	int hasgdn = (model->linear_conv_dim > 0);
 	PhaseRow rows[] = {
-		{ "RMSNorm",               (double)pool.wall.norm / 1e6,     pool.wall.bytes_norm,                                        1, 1 },
-		{ "QKV Proj (Wq/Wk/Wv)",   (double)pool.wall.qkv / 1e6,      pool.wall.bytes_qkv,                                         1, 1 },
-		{ "RoPE & Head Norm/Bias", (double)pool.wall.ropenorm / 1e6, pool.wall.bytes_ropenorm,                                    1, 1 },
-		{ "AttnCore",              attnms,                           pool.wall.bytes_attn,                                        1, 1 },
-		{ "AttnSync",              (double)pool.wall.attnsync / 1e6, 0,                                                           1, 0 },
-		{ "Wo+Res",                (double)pool.wall.wo / 1e6,       pool.wall.bytes_wo,                                          1, 1 },
-		{ "GDN Proj (QKVZBA)",     (double)pool.wall.gdn_proj / 1e6, pool.wall.bytes_gdn_proj,                                    hasgdn, 1 },
-		{ "GDN Conv1d+SiLU",       (double)pool.wall.gdn_conv / 1e6, pool.wall.bytes_gdn_conv + pool.wall.bytes_gdn_conv_state,   hasgdn, 1 },
-		{ "GDN Recurrence+Norm",   (double)pool.wall.gdn_rec / 1e6,  pool.wall.bytes_gdn_rec + pool.wall.bytes_gdn_rec_state,     hasgdn, 1 },
-		{ "GDN Out+Res",           (double)pool.wall.gdn_out / 1e6,  pool.wall.bytes_gdn_out,                                     hasgdn, 1 },
-		{ "MoE Router",            (double)pool.wall.router / 1e6,   pool.wall.bytes_router,                                      routerbytes > 0, 1 },
-		{ "W13+SwiGLU",            (double)pool.wall.w13 / 1e6,      pool.wall.bytes_w13,                                         1, 1 },
-		{ "W2+Res",                (double)pool.wall.w2 / 1e6,       pool.wall.bytes_w2,                                          1, 1 },
-		{ "MTP FC Proj",           (double)pool.wall.mtp_fc / 1e6,   pool.wall.bytes_mtp_fc,                                      pool.wall.mtp_fc > 0, 1 },
-		{ "DFlash2 (CPU)",         (double)pool.wall.dflash / 1e6,   0,                                                           pool.wall.dflash > 0, 0 },
-		{ "Wcls (Logits)",         (double)pool.wall.cls / 1e6,      pool.wall.bytes_cls,                                         1, 1 },
+		{ "RMSNorm",               (double)dwall.norm / 1e6,     dwall.bytes_norm,                                        1, 1 },
+		{ "QKV Proj (Wq/Wk/Wv)",   (double)dwall.qkv / 1e6,      dwall.bytes_qkv,                                         1, 1 },
+		{ "RoPE & Head Norm/Bias", (double)dwall.ropenorm / 1e6, dwall.bytes_ropenorm,                                    1, 1 },
+		{ "AttnCore",              attnms,                           dwall.bytes_attn,                                        1, 1 },
+		{ "AttnSync",              (double)dwall.attnsync / 1e6, 0,                                                           1, 0 },
+		{ "Wo+Res",                (double)dwall.wo / 1e6,       dwall.bytes_wo,                                          1, 1 },
+		{ "GDN Proj (QKVZBA)",     (double)dwall.gdn_proj / 1e6, dwall.bytes_gdn_proj,                                    hasgdn, 1 },
+		{ "GDN Conv1d+SiLU",       (double)dwall.gdn_conv / 1e6, dwall.bytes_gdn_conv + dwall.bytes_gdn_conv_state,   hasgdn, 1 },
+		{ "GDN Recurrence+Norm",   (double)dwall.gdn_rec / 1e6,  dwall.bytes_gdn_rec + dwall.bytes_gdn_rec_state,     hasgdn, 1 },
+		{ "GDN Out+Res",           (double)dwall.gdn_out / 1e6,  dwall.bytes_gdn_out,                                     hasgdn, 1 },
+		{ "MoE Router",            (double)dwall.router / 1e6,   dwall.bytes_router,                                      routerbytes > 0, 1 },
+		{ "W13+SwiGLU",            (double)dwall.w13 / 1e6,      dwall.bytes_w13,                                         1, 1 },
+		{ "W2+Res",                (double)dwall.w2 / 1e6,       dwall.bytes_w2,                                          1, 1 },
+		{ "MTP FC Proj",           (double)dwall.mtp_fc / 1e6,   dwall.bytes_mtp_fc,                                      dwall.mtp_fc > 0, 1 },
+		{ "DFlash2 (CPU)",         (double)dwall.dflash / 1e6,   0,                                                           dwall.dflash > 0, 0 },
+		{ "Wcls (Logits)",         (double)dwall.cls / 1e6,      dwall.bytes_cls,                                         1, 1 },
 	};
 
 	if(cs->totattndot + cs->totattnsm + cs->totattnacc > 0){
@@ -494,21 +578,21 @@ fmtgpuphases(char *p, char *e, vlong ngen, double genms, vlong routerbytes,
 {
 	double gpuhwmoems = (gpu.moehwns != nil) ? ((double)gpu.moehwns(1) / 1e6) : 0.0;
 	PhaseRow rows[] = {
-		{ "RMSNorm (CPU)",     (double)pool.wall.norm / 1e6,     pool.wall.bytes_norm,                                 pool.wall.norm > 0, 1 },
-		{ "GPU Attn Spine",    (double)pool.wall.gpuattn / 1e6,  pool.wall.bytesgpuattn + pool.wall.bytesgpukv,        pool.wall.gpuattn > 0, 1 },
-		{ "GPU GDN Spine",     (double)pool.wall.gpugdn / 1e6,   pool.wall.bytesgpugdn + pool.wall.bytesgpugdnstate,   pool.wall.gpugdn > 0, 1 },
-		{ "MoE Router (CPU)",  (double)pool.wall.router / 1e6,   pool.wall.bytes_router,                               routerbytes > 0, 1 },
-		{ "MoE Hook (CPU)",    (double)pool.wall.moehook / 1e6,  0,                                                    pool.wall.moehook > 0, 0 },
-		{ "W13+SwiGLU (CPU)",  (double)pool.wall.w13 / 1e6,       pool.wall.bytes_w13,                                  1, 1 },
-		{ "W2+Res (CPU)",      (double)pool.wall.w2 / 1e6,        pool.wall.bytes_w2,                                   1, 1 },
-		{ "MoE Commit (CPU)",  (double)pool.wall.moecommit / 1e6, 0,                                                   pool.wall.moecommit > 0, 0 },
-		{ "MoE Promo (Sync)",  (double)pool.wall.moepromo / 1e6,  0,                                                   pool.wall.moepromo > 0, 0 },
-		{ "PLE (CPU+GPU)",     (double)pool.wall.ple / 1e6,       0,                                                   pool.wall.ple > 0, 0 },
-		{ "GPU Hot MoE (HW)",  gpuhwmoems > 0.0 ? gpuhwmoems : ((double)pool.wall.gpuhotmoe / 1e6), pool.wall.bytesgpuhotmoe, pool.wall.bytesgpuhotmoe > 0, gpuhwmoems > 0.0 },
-		{ "GPU MTP FC",        (double)pool.wall.gpumtpfc / 1e6,  pool.wall.bytesgpumtpfc,                              pool.wall.gpumtpfc > 0, 1 },
-		{ "MTP FC Proj (CPU)", (double)pool.wall.mtp_fc / 1e6,   pool.wall.bytes_mtp_fc,                               pool.wall.gpumtpfc <= 0 && pool.wall.mtp_fc > 0, 1 },
-		{ "GPU Final+Wcls",    (double)pool.wall.gpucls / 1e6,   pool.wall.bytesgpucls,                                pool.wall.gpucls > 0, 1 },
-		{ "Wcls (CPU)",        (double)pool.wall.cls / 1e6,      pool.wall.bytes_cls,                                  pool.wall.gpucls <= 0 && pool.wall.cls > 0, 1 },
+		{ "RMSNorm (CPU)",     (double)dwall.norm / 1e6,     dwall.bytes_norm,                                 dwall.norm > 0, 1 },
+		{ "GPU Attn Spine",    (double)dwall.gpuattn / 1e6,  dwall.bytesgpuattn + dwall.bytesgpukv,        dwall.gpuattn > 0, 1 },
+		{ "GPU GDN Spine",     (double)dwall.gpugdn / 1e6,   dwall.bytesgpugdn + dwall.bytesgpugdnstate,   dwall.gpugdn > 0, 1 },
+		{ "MoE Router (CPU)",  (double)dwall.router / 1e6,   dwall.bytes_router,                               routerbytes > 0, 1 },
+		{ "MoE Hook (CPU)",    (double)dwall.moehook / 1e6,  0,                                                    dwall.moehook > 0, 0 },
+		{ "W13+SwiGLU (CPU)",  (double)dwall.w13 / 1e6,       dwall.bytes_w13,                                  1, 1 },
+		{ "W2+Res (CPU)",      (double)dwall.w2 / 1e6,        dwall.bytes_w2,                                   1, 1 },
+		{ "MoE Commit (CPU)",  (double)dwall.moecommit / 1e6, 0,                                                   dwall.moecommit > 0, 0 },
+		{ "MoE Promo (Sync)",  (double)dwall.moepromo / 1e6,  0,                                                   dwall.moepromo > 0, 0 },
+		{ "PLE (CPU+GPU)",     (double)dwall.ple / 1e6,       0,                                                   dwall.ple > 0, 0 },
+		{ "GPU Hot MoE (HW)",  gpuhwmoems > 0.0 ? gpuhwmoems : ((double)dwall.gpuhotmoe / 1e6), dwall.bytesgpuhotmoe, dwall.bytesgpuhotmoe > 0, gpuhwmoems > 0.0 },
+		{ "GPU MTP FC",        (double)dwall.gpumtpfc / 1e6,  dwall.bytesgpumtpfc,                              dwall.gpumtpfc > 0, 1 },
+		{ "MTP FC Proj (CPU)", (double)dwall.mtp_fc / 1e6,   dwall.bytes_mtp_fc,                               dwall.gpumtpfc <= 0 && dwall.mtp_fc > 0, 1 },
+		{ "GPU Final+Wcls",    (double)dwall.gpucls / 1e6,   dwall.bytesgpucls,                                dwall.gpucls > 0, 1 },
+		{ "Wcls (CPU)",        (double)dwall.cls / 1e6,      dwall.bytes_cls,                                  dwall.gpucls <= 0 && dwall.cls > 0, 1 },
 	};
 	double unphasedms = genms - phasewallms;
 
@@ -546,7 +630,7 @@ fmtbarriers(char *p, char *e, CycleSummary *cs, int nactive, int nbars, int hasg
 		uvlong gmin = ~0ULL, gmax = 0, v;
 		double gms, gminms, gmaxms;
 		for(i = 1; i < nactive; i++){
-			v = pool.metrics[i].syncgpu;
+			v = dmetrics[i].syncgpu;
 			if(v < gmin) gmin = v;
 			if(v > gmax) gmax = v;
 		}
@@ -580,7 +664,7 @@ fmtperthread(char *p, char *e, char *hdr, int nactive, double genms, double pert
 
 	p = seprint(p, e, "  %s\n   ", hdr);
 	for(i = 0; i < nactive; i++){
-		p = seprint(p, e, " T%02d:%6.1f", i, genms * ((double)fn(&pool.metrics[i]) / perthread));
+		p = seprint(p, e, " T%02d:%6.1f", i, genms * ((double)fn(&dmetrics[i]) / perthread));
 		if((i % 8) == 7)
 			p = seprint(p, e, "\n   ");
 	}
@@ -646,14 +730,14 @@ metricstotals(MetricTotals *mt, AI *model, vlong nprefill, vlong ngen,
 		return;
 	metricsweightbytes(model, ngen, &mt->matmulbytes, &otherbytes, &mt->routerbytes);
 	mt->totalbytes = mt->matmulbytes + otherbytes;
-	mt->gpustatebytes = pool.wall.bytesgpukv + pool.wall.bytesgpugdnstate;
-	mt->statebytes = (double)(pool.wall.bytes_attn + pool.wall.bytes_gdn_conv_state +
-		pool.wall.bytes_gdn_rec_state + mt->gpustatebytes);
+	mt->gpustatebytes = dwall.bytesgpukv + dwall.bytesgpugdnstate;
+	mt->statebytes = (double)(dwall.bytes_attn + dwall.bytes_gdn_conv_state +
+		dwall.bytes_gdn_rec_state + mt->gpustatebytes);
 	mt->bwoverall = (mt->gensec > 0.0) ? ((((double)mt->totalbytes + mt->statebytes) / 1e9) / mt->gensec) : 0.0;
 }
 
 int
-metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong starttime, vlong prefilltime, int cachehit)
+metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong starttime, vlong prefilltime, int cachehit, int baseslot)
 {
 	CycleSummary cs;
 	double prefillsec, prefillms, prefilltps, mspertok, statebytes, bwoverall;
@@ -664,6 +748,7 @@ metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong startt
 	char *p, *e;
 
 	assert(buf != nil && cap > 0 && model != nil);
+	metricsdeltas(baseslot);
 	p = buf;
 	e = buf + cap;
 	if(nprefill <= 0){
@@ -678,27 +763,27 @@ metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong startt
 
 	metricsweightbytes(model, nprefill, &matmulbytes, &otherbytes, &routerbytes);
 	totalbytes = matmulbytes + otherbytes;
-	gpustatebytes = pool.wall.bytesgpukv + pool.wall.bytesgpugdnstate;
-	statebytes = (double)(pool.wall.bytes_attn + pool.wall.bytes_gdn_conv_state +
-		pool.wall.bytes_gdn_rec_state + gpustatebytes);
+	gpustatebytes = dwall.bytesgpukv + dwall.bytesgpugdnstate;
+	statebytes = (double)(dwall.bytes_attn + dwall.bytes_gdn_conv_state +
+		dwall.bytes_gdn_rec_state + gpustatebytes);
 	bwoverall = (prefillsec > 0.0) ? ((((double)totalbytes + statebytes) / 1e9) / prefillsec) : 0.0;
 
 	nbars = (model->linear_conv_dim > 0) ? 12 : 9;
 	nactive = pool.nactive > 0 ? pool.nactive : 1;
 	metricscollect(&cs, nactive, nbars);
 
-	embedms = (double)pool.wall.embed / 1e6;
-	gpuwallms = (double)(pool.wall.gpuattn + pool.wall.gpugdn + pool.wall.gpucls + pool.wall.gpumtpfc + pool.wall.gpuhotmoe) / 1e6;
-	cpuwallms = (double)(pool.wall.embed + pool.wall.norm + pool.wall.qkv + pool.wall.ropenorm +
-		pool.wall.attn + pool.wall.wo + pool.wall.gdn_proj + pool.wall.gdn_conv +
-		pool.wall.gdn_rec + pool.wall.gdn_out + pool.wall.router + pool.wall.moehook +
-		pool.wall.w13 + pool.wall.w2 + pool.wall.moecommit + pool.wall.moepromo + pool.wall.ple +
-		pool.wall.mtp_fc + pool.wall.dflash + pool.wall.cls) / 1e6;
+	embedms = (double)dwall.embed / 1e6;
+	gpuwallms = (double)(dwall.gpuattn + dwall.gpugdn + dwall.gpucls + dwall.gpumtpfc + dwall.gpuhotmoe) / 1e6;
+	cpuwallms = (double)(dwall.embed + dwall.norm + dwall.qkv + dwall.ropenorm +
+		dwall.attn + dwall.wo + dwall.gdn_proj + dwall.gdn_conv +
+		dwall.gdn_rec + dwall.gdn_out + dwall.router + dwall.moehook +
+		dwall.w13 + dwall.w2 + dwall.moecommit + dwall.moepromo + dwall.ple +
+		dwall.mtp_fc + dwall.dflash + dwall.cls) / 1e6;
 	hasgpu = (gpuwallms > 0.0);
 	phasewallms = cpuwallms + gpuwallms;
 
-	gpusharedbytes = pool.wall.bytesgpushared;
-	gpuvrambytes = pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc + pool.wall.bytesgpuhotmoe;
+	gpusharedbytes = dwall.bytesgpushared;
+	gpuvrambytes = dwall.bytesgpuattn + dwall.bytesgpugdn + dwall.bytesgpucls + dwall.bytesgpumtpfc + dwall.bytesgpuhotmoe;
 	cpuweightbytes = totalbytes - gpuvrambytes - gpusharedbytes;
 	if(cpuweightbytes < 0)
 		cpuweightbytes = 0;
@@ -719,7 +804,7 @@ metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong startt
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
 	p = seprint(p, e, "Phase (Thread-0 Wall)    Total (ms)   ms/token     %% Wall     BW (GB/s)\n");
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
-	p = fmtphaserow(p, e, "Embed", embedms, nprefill, prefillms, phasebw(pool.wall.bytes_embed, embedms), 1);
+	p = fmtphaserow(p, e, "Embed", embedms, nprefill, prefillms, phasebw(dwall.bytes_embed, embedms), 1);
 	if(!hasgpu)
 		p = fmtcpuphases(p, e, model, &cs, nprefill, prefillms, matmulbytes, routerbytes, phasewallms, bwoverall);
 	else
@@ -740,7 +825,7 @@ metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong startt
 }
 
 int
-metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit)
+metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit, int baseslot)
 {
 	CycleSummary cs;
 	MetricTotals mt;
@@ -750,6 +835,7 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 	char *p, *e;
 
 	assert(buf != nil && cap > 0 && model != nil && session != nil);
+	metricsdeltas(baseslot);
 	p = buf;
 	e = buf + cap;
 	metricstotals(&mt, model, nprefill, ngen, starttime, prefilltime, endtime);
@@ -765,18 +851,18 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 	nactive = pool.nactive > 0 ? pool.nactive : 1;
 	metricscollect(&cs, nactive, nbars);
 
-	embedms = (double)pool.wall.embed / 1e6;
-	gpuwallms = (double)(pool.wall.gpuattn + pool.wall.gpugdn + pool.wall.gpucls + pool.wall.gpumtpfc + pool.wall.gpuhotmoe) / 1e6;
-	cpuwallms = (double)(pool.wall.embed + pool.wall.norm + pool.wall.qkv + pool.wall.ropenorm +
-		pool.wall.attn + pool.wall.wo + pool.wall.gdn_proj + pool.wall.gdn_conv +
-		pool.wall.gdn_rec + pool.wall.gdn_out + pool.wall.router + pool.wall.moehook +
-		pool.wall.w13 + pool.wall.w2 + pool.wall.moecommit + pool.wall.moepromo + pool.wall.ple +
-		pool.wall.mtp_fc + pool.wall.dflash + pool.wall.cls) / 1e6;
+	embedms = (double)dwall.embed / 1e6;
+	gpuwallms = (double)(dwall.gpuattn + dwall.gpugdn + dwall.gpucls + dwall.gpumtpfc + dwall.gpuhotmoe) / 1e6;
+	cpuwallms = (double)(dwall.embed + dwall.norm + dwall.qkv + dwall.ropenorm +
+		dwall.attn + dwall.wo + dwall.gdn_proj + dwall.gdn_conv +
+		dwall.gdn_rec + dwall.gdn_out + dwall.router + dwall.moehook +
+		dwall.w13 + dwall.w2 + dwall.moecommit + dwall.moepromo + dwall.ple +
+		dwall.mtp_fc + dwall.dflash + dwall.cls) / 1e6;
 	hasgpu = (gpuwallms > 0.0);
 	phasewallms = cpuwallms + gpuwallms;
 
-	gpusharedbytes = pool.wall.bytesgpushared;
-	gpuvrambytes = pool.wall.bytesgpuattn + pool.wall.bytesgpugdn + pool.wall.bytesgpucls + pool.wall.bytesgpumtpfc + pool.wall.bytesgpuhotmoe;
+	gpusharedbytes = dwall.bytesgpushared;
+	gpuvrambytes = dwall.bytesgpuattn + dwall.bytesgpugdn + dwall.bytesgpucls + dwall.bytesgpumtpfc + dwall.bytesgpuhotmoe;
 	cpuweightbytes = mt.totalbytes - gpuvrambytes - gpusharedbytes;
 	if(cpuweightbytes < 0)
 		cpuweightbytes = 0;
@@ -799,7 +885,7 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
 	p = seprint(p, e, "Phase (Thread-0 Wall)    Total (ms)   ms/token     %% Wall     BW (GB/s)\n");
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
-	p = fmtphaserow(p, e, "Embed", embedms, ngen, mt.genms, phasebw(pool.wall.bytes_embed, embedms), 1);
+	p = fmtphaserow(p, e, "Embed", embedms, ngen, mt.genms, phasebw(dwall.bytes_embed, embedms), 1);
 	if(!hasgpu)
 		p = fmtcpuphases(p, e, model, &cs, ngen, mt.genms, mt.matmulbytes, mt.routerbytes, phasewallms, mt.bwoverall);
 	else
@@ -807,9 +893,9 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 	p = fmtbarriers(p, e, &cs, nactive, nbars, hasgpu, mt.genms);
 	p = fmtskew(p, e, &cs, nactive, mt.genms);
 	p = fmtmtp(p, e, session);
-	if(pool.wall.stepverify > 0 || pool.wall.stepdecode > 0 || pool.wall.stepmtp > 0)
+	if(dwall.stepverify > 0 || dwall.stepdecode > 0 || dwall.stepmtp > 0)
 		p = seprint(p, e, "Forward Steps                 : verify=%lld, decode1=%lld, mtp=%lld\n",
-			pool.wall.stepverify, pool.wall.stepdecode, pool.wall.stepmtp);
+			dwall.stepverify, dwall.stepdecode, dwall.stepmtp);
 	if(gpu.moecachestats != nil){
 		char mbuf[512];
 		gpu.moecachestats(mbuf, sizeof(mbuf));
@@ -826,13 +912,14 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 }
 
 int
-metricsformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit)
+metricsformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit, int baseslot)
 {
 	MetricTotals mt;
 	double mtppct;
 	char *p;
 
 	assert(buf != nil && cap > 0 && model != nil && session != nil);
+	metricsdeltas(baseslot);
 	metricstotals(&mt, model, nprefill, ngen, starttime, prefilltime, endtime);
 	mtppct = (session->mtp_drafted > 0) ? (100.0 * (double)session->mtp_accepted / (double)session->mtp_drafted) : 0.0;
 
@@ -874,7 +961,7 @@ int
 metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns,
 	AI *model, AISession *session, vlong nprefill, vlong ngen,
 	vlong starttime, vlong prefilltime, vlong endtime, int cachehit,
-	int batchn, int *batchsids)
+	int batchn, int *batchsids, int baseslot)
 {
 	double gpuwaitns, cpuffnns;
 	char *p;
@@ -882,10 +969,11 @@ metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns,
 	assert(buf != nil && cap > 0 && model != nil && session != nil);
 	assert(batchn == 0 || batchsids != nil);
 	(void)model;
+	metricsdeltas(baseslot);
 
-	gpuwaitns = (double)(pool.wall.gpuattn + pool.wall.gpugdn +
-		pool.wall.gpucls + pool.wall.gpumtpfc + pool.wall.gpuhotmoe);
-	cpuffnns = (double)(pool.wall.w13 + pool.wall.w2);
+	gpuwaitns = (double)(dwall.gpuattn + dwall.gpugdn +
+		dwall.gpucls + dwall.gpumtpfc + dwall.gpuhotmoe);
+	cpuffnns = (double)(dwall.w13 + dwall.w2);
 
 	p = seprint(buf, buf + cap,
 		"%lld,%d,%d,%lld,%lld,%lld,%lld,"

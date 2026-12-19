@@ -1680,6 +1680,10 @@ struct ActiveTurn {
 	char *pmbuf;
 	int plen;
 	int inprefill;
+	/* Per-turn metrics baseline slot; -1 until turnbegin acquires
+	 * it. memset would leave 0, a valid slot, so an unheld turn must never
+	 * release one. */
+	int baseslot;
 };
 
 /* Turn-end snapshots run in a dedicated background proc so disk I/O and
@@ -1798,6 +1802,9 @@ turnabortprefill(ActiveTurn *at, int ret)
 	decrefsess(s);
 	qunlock(&srvstate.lk);
 
+	/* A mid-prefill abort of a started turn (turnprefillstep) holds a
+	 * slot; drop(-1) on a failed turnbegin is a no-op. */
+	metricsbaselinedrop(at->baseslot);
 	free(at->pftoks);
 	free(at->gentokens);
 	free(at->pmbuf);
@@ -1814,6 +1821,7 @@ turnbegin(ActiveTurn *at, Session *s, char *pbuf)
 	int hit = 0, nhist = 0, ntok, i, stopnow;
 
 	memset(at, 0, sizeof(*at));
+	at->baseslot = -1;
 	at->s = s;
 	at->pbuf = pbuf;
 	at->tstart = nsec();
@@ -1886,6 +1894,12 @@ turnbegin(ActiveTurn *at, Session *s, char *pbuf)
 	at->pfntok = ntok;
 	at->pfoff = 0;
 	at->inprefill = 1;
+	/* Acquire only on the success path: the failure returns
+	 * above route through turnabortprefill and must never touch the pool.
+	 * An exhausted pool degrades to -1 and the formatters fall back to
+	 * raw counters, the legacy readout shape. */
+	at->baseslot = metricsbaselineacquire();
+	metricsbaselinetake(at->baseslot);
 	return 0;
 }
 
@@ -1948,10 +1962,14 @@ turnprefillstep(ActiveTurn *at, int hasdecoders, int interleave)
 		at->pmbuf = malloc(METRICSCAP / 2);
 		if(at->pmbuf != nil)
 			at->plen = metricsformatprefill(at->pmbuf, METRICSCAP / 2, &srvstate.model,
-				at->nprefill, at->tstart, at->tprefill, at->pfcachehit);
+				at->nprefill, at->tstart, at->tprefill, at->pfcachehit, at->baseslot);
 	}
-	if(!hasdecoders)
+	if(!hasdecoders){
 		metricsreset();
+		/* Rebaseline: the single-session text dump stays
+		 * decode-window-only, byte-identical to the old zero point. */
+		metricsbaselinetake(at->baseslot);
+	}
 	metricsresetmtp(&s->session);
 
 	s->first = 0;
@@ -2030,10 +2048,10 @@ turnfinish(ActiveTurn *at)
 		if(at->pmbuf != nil && at->plen > 0){
 			memmove(mbuf, at->pmbuf, at->plen);
 			metricsformat(mbuf + at->plen, METRICSCAP - at->plen, &srvstate.model, &s->session,
-				at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit);
+				at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit, at->baseslot);
 		} else {
 			metricsformat(mbuf, METRICSCAP, &srvstate.model, &s->session,
-				at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit);
+				at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit, at->baseslot);
 		}
 	}
 	free(at->pmbuf);
@@ -2041,14 +2059,15 @@ turnfinish(ActiveTurn *at)
 	mline = malloc(512);
 	if(mline != nil)
 		metricsformatline(mline, 512, s->id, s->turn, tend, &srvstate.model, &s->session,
-			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit);
+			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit, at->baseslot);
 	/* Before metricsresetmtp: the row carries this turn's mtp_drafted /
 	 * mtp_accepted, which the reset zeroes. */
 	cbuf = malloc(1024);
 	if(cbuf != nil)
 		metricscsvformatline(cbuf, 1024, s->id, s->turn, tend, &srvstate.model, &s->session,
 			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit,
-			at->batchn, at->batchsids);
+			at->batchn, at->batchsids, at->baseslot);
+	metricsbaselinedrop(at->baseslot);
 	metricsresetmtp(&s->session);
 
 	qlock(&srvstate.lk);
@@ -2137,6 +2156,7 @@ turnfailbatch(ActiveTurn *at)
 	qunlock(&srvstate.lk);
 	fprint(2, "aifs: decode failed; session %d reset\n", sid);
 
+	metricsbaselinedrop(at->baseslot);
 	free(at->pftoks);
 	free(at->gentokens);
 	free(at->pmbuf);

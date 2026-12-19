@@ -145,7 +145,7 @@ readline(int fd, char *buf, long max)
 }
 
 static void
-metricsprint(AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime)
+metricsprint(AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int baseslot)
 {
 	char *buf;
 	int n;
@@ -153,7 +153,7 @@ metricsprint(AI *model, AISession *session, vlong nprefill, vlong ngen, vlong st
 	buf = malloc(16384);
 	if(buf == nil)
 		return;
-	n = metricsformat(buf, 16384, model, session, nprefill, ngen, starttime, prefilltime, endtime, 0);
+	n = metricsformat(buf, 16384, model, session, nprefill, ngen, starttime, prefilltime, endtime, 0, baseslot);
 	if(n > 0)
 		write(2, buf, n);
 	free(buf);
@@ -163,7 +163,7 @@ static void
 runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 {
 	vlong tok, starttime, prefilltime, endtime, ngen, pos0, nprefill;
-	int i, maxs;
+	int i, maxs, baseslot;
 	char *str;
 
 	if(pbuf == nil || pbuf[0] == '\0')
@@ -172,18 +172,22 @@ runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 	pos0 = (vlong)session->pos;
 	starttime = nsec();
 	metricsresetprefill();
+	baseslot = metricsbaselineacquire();
+	metricsbaselinetake(baseslot);
 	poolsetgenerating(1);
 
 	/* Only pass sysprompt on the first session turn */
 	if(aichatprompt(session, is_first_turn ? config.sysprompt : nil, pbuf) < 0){
 		poolsetgenerating(0);
 		fprint(2, "aichatprompt prefill failed for '%s'\n", pbuf);
+		metricsbaselinedrop(baseslot);
 		return;
 	}
 
 	if(aichatthink(session) < 0){
 		poolsetgenerating(0);
 		fprint(2, "aichatthink prefill failed\n");
+		metricsbaselinedrop(baseslot);
 		return;
 	}
 
@@ -192,13 +196,14 @@ runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 	if(nprefill > 0){
 		char *pmbuf = malloc(16384);
 		if(pmbuf != nil){
-			int pn = metricsformatprefill(pmbuf, 16384, model, nprefill, starttime, prefilltime, 0);
+			int pn = metricsformatprefill(pmbuf, 16384, model, nprefill, starttime, prefilltime, 0, baseslot);
 			if(pn > 0)
 				write(2, pmbuf, pn);
 			free(pmbuf);
 		}
 	}
 	metricsreset();
+	metricsbaselinetake(baseslot);
 	metricsresetmtp(session);
 
 	maxs = session->config.maxsteps;
@@ -224,7 +229,8 @@ runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 	print("\n");
 
 	endtime = nsec();
-	metricsprint(model, session, nprefill, ngen, starttime, prefilltime, endtime);
+	metricsprint(model, session, nprefill, ngen, starttime, prefilltime, endtime, baseslot);
+	metricsbaselinedrop(baseslot);
 	metricsresetmtp(session);
 	poolsetgenerating(0);
 }
