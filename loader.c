@@ -668,6 +668,30 @@ layerread(AI *ai, int layer, int ismtp, int type, int is_moe, int hasbias, int h
 			if(readspecs(sh, nelem(sh)) < 0)
 				return -1;
 		}
+		/* Host-dim contract for the MoE hot cache: the grouped expert kernels
+		 * launch with MODEL dims (cols=dmodel, output rows moedff) while each
+		 * expert's slab layout is built from the expert tensor's own header
+		 * dims. An expert whose dims differ from the model mis-strides the slab
+		 * blocks -> wrong-expert reads or an OOB slab read (xe fault). The router
+		 * gate is indexed the same way: the kernel strides wgate by dmodel and
+		 * reads nexperts rows (the shared gate is a separate tensor, so there is
+		 * no +1 here). Per-model geometry, so a malformed file is rejected at
+		 * load rather than faulting mid-decode. */
+		if(lw->gate.rows < (int)ai->nexperts || lw->gate.cols != (int)ai->dmodel){
+			werrstr("MoE gate in layer %d does not match the model: rows %d cols %d, want rows >= %ud cols %ud",
+				layer, lw->gate.rows, lw->gate.cols, ai->nexperts, ai->dmodel);
+			return -1;
+		}
+		for(e = 0; e < (int)ai->nexperts; e++){
+			if(lw->ew1[e].cols != (int)ai->dmodel || lw->ew1[e].rows < (int)ai->moe_dff ||
+			   lw->ew3[e].cols != (int)ai->dmodel || lw->ew3[e].rows < (int)ai->moe_dff ||
+			   lw->ew2[e].cols != (int)ai->moe_dff || lw->ew2[e].rows < (int)ai->dmodel){
+				werrstr("MoE expert %d in layer %d does not match the model: w1 %dx%d w2 %dx%d, want w1/w3 cols %ud rows >= %ud and w2 cols %ud rows >= %ud",
+					e, layer, lw->ew1[e].rows, lw->ew1[e].cols, lw->ew2[e].rows, lw->ew2[e].cols,
+					ai->dmodel, ai->moe_dff, ai->moe_dff, ai->dmodel);
+				return -1;
+			}
+		}
 	}else{
 		TensorSpec mlp[] = {
 			{ &lw->w1, SHARD_FFN },
@@ -1353,6 +1377,15 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 	if(!ai->tiedembed && streamreadtensor(&ai->wclslo, SHARD_CLSA | SHARD_GPU) < 0)
 		return -1;
 	ai->wcls = ai->wclslo;
+	/* The GPU cls gemm indexes nvocab rows into the wcls tensor (enqgemm
+	 * r1=nvocab). A wcls tensor with fewer rows than nvocab reads weights OOB
+	 * -> xe fault. Only the GPU-resident wcls is indexed this way: the
+	 * tiedembed/CPU path splits wcls across wclslo/wclshi (SHARD_CLSA), so the
+	 * check gates on the GPU tensor existing. */
+	if(ai->wcls.gpuid > 0 && ai->wcls.rows < (int)ai->nvocab){
+		werrstr("wcls tensor too small for the GPU cls gemm: rows %d < nvocab %ud", ai->wcls.rows, ai->nvocab);
+		return -1;
+	}
 
 	if(mtpsidecarfd >= 0){
 		/* Repoint the stream onto the sidecar for the MTP window. mtprepointbegin
@@ -1413,6 +1446,14 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 				return -1;
 			if(hcread(&ai->mtphcmix, 0) < 0)
 				return -1;
+			/* The MTP fc gemm projects both fc tensors with r1=dmodel
+			 * (gpumtpfcq4 enqgemm ge/gh). Fewer rows than dmodel reads weights
+			 * OOB -> xe fault. Per-model geometry, rejected at load. */
+			if(ai->mtpfcembed.rows < (int)ai->dmodel || ai->mtpfchidden.rows < (int)ai->dmodel){
+				werrstr("mtp fc tensor too small for the GPU gemm: mtpfcembed rows %d, mtpfchidden rows %d, want both >= dmodel %ud",
+					ai->mtpfcembed.rows, ai->mtpfchidden.rows, ai->dmodel);
+				return -1;
+			}
 		} else {
 			TensorSpec mtphdr[] = {
 				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
