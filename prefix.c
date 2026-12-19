@@ -422,13 +422,21 @@ prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong
 			&& ioif(fd, pstore.tmpl->gdnstate, hdr->statesize, 0) == 0
 			&& ioif(fd, pstore.tmpl->pleconv, hdr->pleconvsize, 0) == 0
 			&& ioif(fd, pstore.tmpl->idxkraw, hdr->idxkrawsize, 0) == 0
-			&& ioif(fd, pstore.tmpl->mtpidxkraw, hdr->mtpidxkrawsize, 0) == 0
-			&& ioif(fd, s->mtp_h, hdr->mtphsize, 0) == 0);
+			&& ioif(fd, pstore.tmpl->mtpidxkraw, hdr->mtpidxkrawsize, 0) == 0);
+		/* GPU restore before the s->mtp_h read - patch 27's all-or-nothing
+		 * shape on the disk path: gpu.snaprestore writes only the GPU-side
+		 * buffers, never s->mtp_h, so a failed restore leaves mtp_h
+		 * untouched instead of snapshot-GPU with stale host pos. Accepted
+		 * residual: an I/O fault on this mtp_h read itself, after the GPU
+		 * restore succeeded, still desyncs; a scratch-buffer read would
+		 * close it but is over-engineering for a fault-conditional LOW. */
 		if(ok){
 			if(gpu.snapkvrestore(s, kvbuf, mtpkvbuf, (int)hdr->pos, (int)hdr->mtppos) < 0
 			|| gpu.snaprestore(s, pstore.tmpl) < 0)
 				ok = 0;
 		}
+		if(ok)
+			ok = (ioif(fd, s->mtp_h, hdr->mtphsize, 0) == 0);
 		free(kvbuf);
 		free(mtpkvbuf);
 		return ok ? 0 : -1;
