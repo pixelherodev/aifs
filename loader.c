@@ -973,6 +973,18 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 			werrstr("invalid qwen4_exp hyper-connection config (hccount=%ud hclowrank=%ud)", ai->hccount, ai->hclowrank);
 			return -1;
 		}
+		/* attnprojidx splits the QSA indexer's idxqkdim =
+		 * (idxnheads + idxkvheads) * idxheaddim into 16-row groups and
+		 * silently drops a ragged remainder: those rows are never
+		 * projected and the sparse scorer reads them uninitialized.
+		 * Shipped indexer head dims are 16-multiples, so this only
+		 * rejects a malformed file. */
+		if(ai->idxnheads > 0 &&
+		   (((vlong)(ai->idxnheads + ai->idxkvheads) * ai->idxheaddim) & 15) != 0){
+			werrstr("unsupported qwen4_exp indexer geometry in %s: (idxnheads %ud + idxkvheads %ud) * idxheaddim %ud not a multiple of 16",
+				aifile, ai->idxnheads, ai->idxkvheads, ai->idxheaddim);
+			return -1;
+		}
 	}
 	return 0;
 }
