@@ -2283,8 +2283,18 @@ scheddecodetick(ActiveTurn *slots, int *nactive)
 				bat[i]->batchsids[j] = bat[j]->s->id;
 		}
 		if(aistepbatch(bsess, nbat, btoks) < 0){
-			for(i = 0; i < nbat; i++)
-				turnfailbatch(bat[i]);
+			/* aistepbatch fills tokout for every member before the forward and
+			 * skips eos/imend members out of it, so on failure those entries are
+			 * clean and their turn is already done: finish them. Only the members
+			 * that rode the failed forward need a reset. Without this split a
+			 * co-batched EOS session gets torn down and reported as a decode
+			 * failure it never experienced. */
+			for(i = 0; i < nbat; i++){
+				if((u32int)btoks[i] == srvstate.model.eos || (u32int)btoks[i] == srvstate.model.imend)
+					turnfinish(bat[i]);
+				else
+					turnfailbatch(bat[i]);
+			}
 		} else {
 			for(i = 0; i < nbat; i++){
 				AISession *as = bsess[i];
