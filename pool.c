@@ -171,6 +171,152 @@ barriersync(int tid, int nactive, int *localsense, void (*reduction)(void), uvlo
 		cycleadd(metric, t);
 }
 
+#ifdef PLAN9PORT
+/*
+ * ccxcore maps a worker tid onto a logical CPU. The native-plan9 formula
+ * (compiled when PLAN9PORT is undefined) hardcodes the Threadripper 1950X's
+ * 32-logical-CPU layout with SMT siblings at +16; on a host with fewer CPUs it
+ * returns numbers past the end (a 24-CPU host maps tid 20..23 to CPU 24..27),
+ * sched_setaffinity fails EINVAL, and those workers run unpinned. This path
+ * reads the real topology from sysfs and builds a CCX-aware order: online CPUs
+ * grouped by shared L3, one physical core per group first (so the first ncores
+ * tids land on distinct cores, contiguous per CCD for the GQA KV-head
+ * partition), then SMT siblings. Every returned number is a real online CPU.
+ * A physical core is identified by (L3 id, core id), valid for the
+ * single-package hosts this targets. Built once on first use; a sysfs read or
+ * parse failure degrades to the identity, which corewire's range check already
+ * makes safe.
+ */
+#define CCXMAXCPU 256
+
+static int ccxorder[CCXMAXCPU];
+static int ccxn;
+static int ccxbuilt;
+
+static int
+ccxreadint(char *path)
+{
+	int fd, n;
+	char buf[48];
+
+	fd = open(path, OREAD);
+	if(fd < 0)
+		return -1;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if(n <= 0)
+		return -1;
+	buf[n] = 0;
+	return atoi(buf);
+}
+
+/* Expand a sysfs cpu list ("0-23", "0-5,12-17") into cpus[], ascending. */
+static int
+ccxparsetlist(char *s, int *cpus, int max)
+{
+	int n = 0;
+	char *p;
+
+	for(p = s; *p != 0 && n < max; ){
+		int a, b;
+
+		a = atoi(p);
+		while(*p != 0 && *p != ',' && *p != '-')
+			p++;
+		if(*p == '-'){
+			p++;
+			b = atoi(p);
+			while(*p != 0 && *p != ',')
+				p++;
+		} else {
+			b = a;
+		}
+		for(; a <= b && n < max; a++)
+			cpus[n++] = a;
+		if(*p == ',')
+			p++;
+	}
+	return n;
+}
+
+static int
+ccxbuild(void)
+{
+	char path[80], list[256];
+	int fd, n, i, j, ncpu;
+	int cpus[CCXMAXCPU], l3[CCXMAXCPU], cor[CCXMAXCPU];
+	int sib[CCXMAXCPU], idx[CCXMAXCPU], t;
+
+	fd = open("/sys/devices/system/cpu/online", OREAD);
+	if(fd < 0)
+		return -1;
+	n = read(fd, list, sizeof(list) - 1);
+	close(fd);
+	if(n <= 0)
+		return -1;
+	list[n] = 0;
+	ncpu = ccxparsetlist(list, cpus, CCXMAXCPU);
+	if(ncpu <= 0)
+		return -1;
+	for(i = 0; i < ncpu; i++){
+		snprint(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/id", cpus[i]);
+		if((l3[i] = ccxreadint(path)) < 0)
+			return -1;
+		snprint(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", cpus[i]);
+		if((cor[i] = ccxreadint(path)) < 0)
+			return -1;
+	}
+	/* a cpu is an SMT sibling once a lower-numbered cpu claims its (l3, core) */
+	for(i = 0; i < ncpu; i++){
+		sib[i] = 0;
+		for(j = 0; j < i; j++)
+			if(l3[j] == l3[i] && cor[j] == cor[i]){
+				sib[i] = 1;
+				break;
+			}
+	}
+	/* insertion sort by (sibling, l3, core, cpu); cpus[] is already cpu-ordered */
+	for(i = 0; i < ncpu; i++)
+		idx[i] = i;
+	for(i = 1; i < ncpu; i++){
+		j = i;
+		while(j > 0){
+			int a = idx[j], b = idx[j - 1];
+			int less;
+
+			if(sib[a] != sib[b])
+				less = sib[a] < sib[b];
+			else if(l3[a] != l3[b])
+				less = l3[a] < l3[b];
+			else if(cor[a] != cor[b])
+				less = cor[a] < cor[b];
+			else
+				less = cpus[a] < cpus[b];
+			if(!less)
+				break;
+			t = idx[j]; idx[j] = idx[j - 1]; idx[j - 1] = t;
+			j--;
+		}
+	}
+	for(i = 0; i < ncpu; i++)
+		ccxorder[i] = cpus[idx[i]];
+	ccxn = ncpu;
+	return 0;
+}
+
+static int
+ccxcore(int tid, int nthreads)
+{
+	USED(nthreads);
+	if(!ccxbuilt){
+		ccxbuilt = 1;
+		ccxbuild();
+	}
+	if(ccxn > 0 && tid < ccxn)
+		return ccxorder[tid];
+	return tid;
+}
+#else
 static int
 ccxcore(int tid, int nthreads)
 {
@@ -182,6 +328,7 @@ ccxcore(int tid, int nthreads)
 	w = tid % 8;
 	return (w < 4) ? (ccx * 4 + w) : (16 + ccx * 4 + (w - 4));
 }
+#endif
 
 static void
 workerproc(void *arg)
@@ -225,6 +372,16 @@ poolinit(int nthreads)
 
 	pool.nthreads = nthreads;
 
+#ifdef PLAN9PORT
+	/* Build the CCX cpu order single-threaded, before any worker exists, so
+	 * ccxcore reads a fully-populated order and never races on the lazy
+	 * build. A sysfs failure leaves ccxn=0 and ccxcore falls back to the
+	 * identity mapping. */
+	if(!ccxbuilt){
+		ccxbuilt = 1;
+		ccxbuild();
+	}
+#endif
 	for(i = 1; i < nthreads; i++)
 		proccreate(workerproc, (void*)(uintptr)i, 1024 * 1024);
 }
