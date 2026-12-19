@@ -676,13 +676,25 @@ aisnapinitmodel(AI *ai, AIRunState *st, AISessionSnapshot *snap)
 static int
 snapxferbufs(AISession *s, AISessionSnapshot *snap, int save)
 {
+	if(s->gpusessid > 0){
+		if(save){
+			if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
+				memmove(snap->mtp_h, s->mtp_h, (ulong)snap->mtp_hsize);
+			return gpu.snapsave(s, snap);
+		}
+		/* Restore is all-or-nothing. gpu.snaprestore is the only fallible
+		 * step, and it reads the snapshot's own buffers (gpusesssnaprestore
+		 * forwards snap->gdnstate/gdnconv/... and s->gpusessid, never s->mtp_h),
+		 * so it runs before any host-buffer mutation: a failed restore leaves
+		 * the session untouched instead of mtp_h=snapshot with pos stale. */
+		if(gpu.snaprestore(s, snap) < 0)
+			return -1;
+		if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
+			memmove(s->mtp_h, snap->mtp_h, (ulong)snap->mtp_hsize);
+		return 0;
+	}
 	if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
 		memmove(save ? snap->mtp_h : s->mtp_h, save ? s->mtp_h : snap->mtp_h, (ulong)snap->mtp_hsize);
-	if(s->gpusessid > 0){
-		if(save)
-			return gpu.snapsave(s, snap);
-		return gpu.snaprestore(s, snap);
-	}
 	if(snap->gdnconv != nil && s->state.gdn_conv.data != nil && snap->convsize > 0)
 		memmove(save ? snap->gdnconv : s->state.gdn_conv.data, save ? s->state.gdn_conv.data : snap->gdnconv, (ulong)snap->convsize);
 	if(snap->gdnstate != nil && s->state.gdn_state.data != nil && snap->statesize > 0)
