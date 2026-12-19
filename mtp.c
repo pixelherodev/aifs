@@ -664,7 +664,18 @@ mtpdraft(AISession *s, u32int *tok, SampleDist *qdist, int k)
 	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
 	int mtpgpu = (gpu.mtpready != nil && gpu.mtpready(s));
 	int usegpuarg = (!stochastic && mtpgpu);
-	int usegputopk = (stochastic && mtpgpu && s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64);
+	/* The topk<=64 cap is stale: the GPU topk path returns 256 candidates
+	 * (clstopkreduce via gpuargmax=2) and the consumption below calls
+	 * distfromgpu with ncand=256. For any topk the 256-candidate path is
+	 * exactly equivalent to full readback: distfromgpu caps the heap at
+	 * min(topk,256), the distfromlogits fallback at min(topk,TOPKMAX=256,
+	 * nvocab), and nvocab>=256 always, so both yield identical top-K
+	 * candidates and distribution (top-256 is a superset of top-K for K<=256).
+	 * Dropping it lets stochastic topk>64 sessions draft from the 2KB top-256
+	 * readback instead of a full-vocab one per draft step. reppen>1 still
+	 * needs full readback (penalty must apply before top-K selection). Keep in
+	 * sync with the verify gate's usegputopk: grep topk<=64 finds exactly two. */
+	int usegputopk = (stochastic && mtpgpu && s->config.reppen <= 1.0f && s->config.topk > 1);
 	u32int pend, sstart, dtok;
 	int d, ndraft = 0, saved = 0;
 
@@ -959,7 +970,19 @@ mtpverifycommit(AISession *s, u32int *tok, const SampleDist *qdist, int ndraft, 
 	int nextbypass = indraftgap(ai, s->draftvocab, tok[0]);
 	int stochastic = (s->config.° > 0.0f && s->config.topk != 1 && qdist != nil);
 	int usegpuarg = (!stochastic && (s->config.° <= 0.0f || s->config.topk == 1) && s->config.reppen <= 1.0f && gpu.spineready != nil && gpu.spineready(s));
-	int usegputopk = (!usegpuarg && s->config.reppen <= 1.0f && s->config.topk > 1 && s->config.topk <= 64 && gpu.spineready != nil && gpu.spineready(s));
+	/* The topk<=64 cap is stale: the GPU topk path returns 256 candidates
+	 * (clstopkreduce) and the consumption sites below pass ncand=256. For any
+	 * topk the 256-candidate path is exactly equivalent to full readback:
+	 * distfromgpu caps the heap at min(topk,256), distfromlogits at
+	 * min(topk,TOPKMAX=256,nvocab), and nvocab>=256 always, so both yield the
+	 * identical top-K candidates and distribution (top-256 is a superset of
+	 * top-K for K<=256). Same argument as the draft gate's usegputopk and the
+	 * batch verify path (aistepbatch); keep the two usegputopk gates in sync
+	 * (grep topk<=64 finds exactly these two). Dropping it lets solo sessions
+	 * with topk>64 take the 2KB top-256 readback instead of a full-vocab one
+	 * per draft position. reppen>1 still needs full readback (penalty must
+	 * apply before top-K selection); greedy is unaffected (usegpuarg). */
+	int usegputopk = (!usegpuarg && s->config.reppen <= 1.0f && s->config.topk > 1 && gpu.spineready != nil && gpu.spineready(s));
 	u32int target;
 	float *href, *hsrc;
 
