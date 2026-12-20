@@ -533,7 +533,7 @@ aiprefillchunk(AISession *s, u32int *tokens, int ntokens)
 	float *prevh = nil, *hbuf = nil, *hsrc;
 	int off, chunk, mtpchunk;
 
-	assert(s != nil && tokens != nil && ntokens > 0 && ntokens <= PREFILL_CHUNK);
+	assert(s != nil && tokens != nil && ntokens > 0 && (ntokens <= PREFILL_CHUNK || (s->ai->arch == ACHONK && s->gpusessid >= 0)));
 	s->mtp_qhead = 0;
 	s->mtp_qtail = 0;
 	s->mtp_has_pending = 0;
@@ -602,7 +602,14 @@ aiprefill(AISession *s, u32int *tokens, int ntokens)
 			return PREFILLABORT;
 		maxchunk = PREFILL_CHUNK;
 #ifdef USE_GPU
-		if(off == 0 && ntokens > PREFILLCOLDCHUNK && gpumoecachecold())
+		if(s->ai->arch == ACHONK && s->gpusessid >= 0){
+			char *pe = getenv("AIGPU_PFB");
+			maxchunk = 4096;
+			if(pe != nil && atoi(pe) >= 256)
+				maxchunk = atoi(pe);
+			if(maxchunk > 8192)
+				maxchunk = 8192;
+		} else if(off == 0 && ntokens > PREFILLCOLDCHUNK && gpumoecachecold())
 			maxchunk = PREFILLCOLDCHUNK;
 #endif
 		chunk = ntokens - off;

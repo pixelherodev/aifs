@@ -7215,10 +7215,12 @@ static ChonkSess chsess[MAXCHONKSESS];
 static cl_program chprog;
 static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32, chk_rht32_q8, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
 static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum;
+static cl_kernel chk_moe_pf_w1_relu2, chk_moe_pf_w2, chk_moe_pf_reduce, chk_quant32_i8;
 static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn;
 static cl_kernel chk_rht32_q8_b, chk_gemm_q8k64, chk_gemm_bf16, chk_gemm_f32;
 static cl_kernel chk_wr_init_b, chk_wr_read_rms_b, chk_wr_write_b, chk_rmsnorm_b;
 static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_chunk_prep, chk_gdp_chunk_state, chk_gdp_onorm_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
+static cl_kernel chk_dsa_score_pf, chk_dsa_topk_pf, chk_attn_sparse_pf;
 static int chready;
 
 static int chpf_maxb;
@@ -7226,7 +7228,16 @@ static cl_mem chp_wr, chp_u, chp_xnorm, chp_scnorm;
 static cl_mem chp_gq, chp_gk, chp_gv, chp_ggate, chp_gdecay, chp_gbeta, chp_gy;
 static cl_mem chp_gw, chp_gu, chp_gqdec, chp_gkdec, chp_gqk, chp_gglast;
 static int chp_gdp_mt;
+static cl_command_queue gpudmaq;
+static cl_event chpf_evdma[2], chpf_evcomp[2], chpf_rev[2];
+static cl_mem chpf_ring_mem[2];
+static unsigned char *chpf_ring[2];
+static cl_mem chp_act, chp_eoff, chp_ecnt, chp_etok, chp_ewt, chp_tslot, chp_meh_csr, chp_meout_csr;
+static cl_mem chp_mxq1, chp_mxd1, chp_mxq2, chp_mxd2;
+static int chp_moe_maxb, chp_moe_maxp;
 static cl_mem chp_aq, chp_aattno, chp_aqin, chp_aiq, chp_aiw, chp_dfh;
+static cl_mem chp_dsa_sc, chp_dsa_sel;
+static int chp_dsa_sc_cap, chp_dsa_sel_cap;
 static cl_mem chp_mglog, chp_mlatx, chp_mlatsum, chp_msh, chp_mtmp;
 static cl_mem chp_xqs, chp_xds, chp_xxsums, chp_xsrc;
 static int chp_xcols;
@@ -7249,11 +7260,13 @@ static int ch_asccap;
 enum {
 	CHP_RHT = 0, CHP_GEMM_Q8, CHP_GEMM_BF16, CHP_GEMM_F32,
 	CHP_CONV1D, CHP_GDP, CHP_LN, CHP_DSA, CHP_ATTN, CHP_WR_R, CHP_WR_W,
+	CHP_MOE_W1, CHP_MOE_W2, CHP_MOE_RED,
 	CHP_NK
 };
 static const char *chpfprofnames[CHP_NK] = {
 	"rht32_q8_b", "gemm_q8k64", "gemm_bf16", "gemm_f32",
-	"conv1d_pf", "gdp_pf", "layernorm_b", "dsa_score", "attn_off", "wr_read", "wr_write"
+	"conv1d_pf", "gdp_pf", "layernorm_b", "dsa_score", "attn_off", "wr_read", "wr_write",
+	"moe_pf_w1", "moe_pf_w2", "moe_pf_red"
 };
 static unsigned long long chpfprofns[CHP_NK];
 static int chpfprofcnt[CHP_NK];
@@ -7320,6 +7333,10 @@ chbuildprog(void)
 	CHK(chk_vec_add, "ch_vec_add");
 	CHK(chk_moe_w1_relu2, "ch_moe_w1_relu2");
 	CHK(chk_moe_w2_sum, "ch_moe_w2_sum");
+	CHK(chk_moe_pf_w1_relu2, "ch_moe_pf_w1_relu2");
+	CHK(chk_moe_pf_w2, "ch_moe_pf_w2");
+	CHK(chk_moe_pf_reduce, "ch_moe_pf_reduce");
+	CHK(chk_quant32_i8, "ch_quant32_i8");
 	CHK(chk_conv1d, "ch_conv1d_silu");
 	CHK(chk_conv1d_qkv, "ch_conv1d_qkv");
 	CHK(chk_gdp, "ch_gdp_step");
@@ -7342,6 +7359,9 @@ chbuildprog(void)
 	CHK(chk_dsa_score_off, "ch_dsa_score_off");
 	CHK(chk_attn_off, "ch_attn_step_off");
 	CHK(chk_attn_pf, "ch_attn_pf");
+	CHK(chk_dsa_score_pf, "ch_dsa_score_pf");
+	CHK(chk_dsa_topk_pf, "ch_dsa_topk_pf");
+	CHK(chk_attn_sparse_pf, "ch_attn_sparse_pf");
 #undef CHK
 }
 
@@ -8364,6 +8384,49 @@ gpuchonkpfinit(int maxb)
 		chp_gglast = clbufnew(CL_MEM_READ_WRITE, (size_t)chcfg.gdp_nv * (size_t)nc * 4, NULL, "chp_gglast");
 		chp_gdp_mt = mt;
 	}
+	if(gpudmaq == NULL){
+		cl_int derr = CL_SUCCESS;
+		gpudmaq = clCreateCommandQueueWithProperties(gpuctx, gpudev, NULL, &derr);
+		if(derr != CL_SUCCESS)
+			gpudmaq = NULL;
+	}
+	/* Free idle decode MoE slabs [2..] during large prefill to keep >1.5 GiB VRAM headroom. */
+	if(maxb > 1024 && chmoenslabs > 2){
+		int si;
+		for(si = 0; si < chmoecap; si++){
+			int key = chmoeslotkey[si];
+			if(si >= 2 * chmoeperslab && key >= 0){
+				chmoeslot[key] = -1;
+				chmoeslotkey[si] = -1;
+				chmoeused--;
+			}
+		}
+		for(si = 2; si < chmoenslabs; si++){
+			clReleaseMemObject(chmoeslabs[si]);
+			chmoeslabs[si] = NULL;
+		}
+		chmoenslabs = 2;
+		chmoecap = 2 * chmoeperslab;
+		fprintf(stderr, "gpu_ocl: reclaimed extra MoE slabs for maxb=%d (keeping %d slots = %.2f GiB ring)\n",
+			maxb, chmoecap, (double)chmoecap * (double)chmoestride / (1024.0 * 1024.0 * 1024.0));
+	}
+	if(chmoenslabs >= 2 && chmoeperslab >= chmoene && chmoene > 0 && chmoelat > 0 && chmoedff > 0 && gpudmaq != NULL){
+		int maxp = maxb * 10;
+		chp_act = clbufnew(CL_MEM_READ_WRITE, (size_t)chmoene * 4, NULL, "chp_act");
+		chp_eoff = clbufnew(CL_MEM_READ_WRITE, (size_t)chmoene * 4, NULL, "chp_eoff");
+		chp_ecnt = clbufnew(CL_MEM_READ_WRITE, (size_t)chmoene * 4, NULL, "chp_ecnt");
+		chp_etok = clbufnew(CL_MEM_READ_WRITE, (size_t)maxp * 4, NULL, "chp_etok");
+		chp_ewt = clbufnew(CL_MEM_READ_WRITE, (size_t)maxp * 4, NULL, "chp_ewt");
+		chp_tslot = clbufnew(CL_MEM_READ_WRITE, (size_t)maxp * 4, NULL, "chp_tslot");
+		chp_meh_csr = clbufnew(CL_MEM_READ_WRITE, (size_t)maxp * (size_t)chmoedff * 4, NULL, "chp_meh_csr");
+		chp_meout_csr = clbufnew(CL_MEM_READ_WRITE, (size_t)maxp * (size_t)chmoelat * 4, NULL, "chp_meout_csr");
+		chp_mxq1 = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chmoelat, NULL, "chp_mxq1");
+		chp_mxd1 = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)(chmoelat >> 5) * 4, NULL, "chp_mxd1");
+		chp_mxq2 = clbufnew(CL_MEM_READ_WRITE, (size_t)maxp * (size_t)chmoedff, NULL, "chp_mxq2");
+		chp_mxd2 = clbufnew(CL_MEM_READ_WRITE, (size_t)maxp * (size_t)(chmoedff >> 5) * 4, NULL, "chp_mxd2");
+		chp_moe_maxb = maxb;
+		chp_moe_maxp = maxp;
+	}
 	chp_aq = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chcfg.nheads * (size_t)chcfg.dhead * 4, NULL, "chp_aq");
 	chp_aattno = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chcfg.nheads * (size_t)chcfg.dhead * 4, NULL, "chp_aattno");
 	chp_aqin = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)d * 4, NULL, "chp_aqin");
@@ -8429,7 +8492,6 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 	ChonkSess *cs;
 	GpuChonkLayerCfg *lc;
 	cl_int err;
-	int t;
 
 	if(!chready || sessid < 0 || sessid >= MAXCHONKSESS || layer < 0 || layer >= chcfg.nlayers)
 		return;
@@ -8641,55 +8703,73 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 			if(err == CL_SUCCESS)
 				err = chenqprof(CHP_ATTN, chk_attn_pf, 2, ag, al);
 			if(err != CL_SUCCESS) gpuwarn("chpf attn_pf", err);
-		} else for(t = 0; t < nt; t++){
-			int npos = pos0 + t + 1;
-			int usesel = (npos > topk);
-			int nsel = usesel ? topk : npos;
-			cl_ulong qoff = (cl_ulong)t * (cl_ulong)nh * (cl_ulong)hd;
-			if(usesel){
-				cl_ulong iqoff = (cl_ulong)t * (cl_ulong)idxh * (cl_ulong)idxd;
-				cl_ulong iwoff = (cl_ulong)t * (cl_ulong)idxh;
-				size_t sgsz = (size_t)npos;
-				float *h_sc = malloc((size_t)npos * 4);
-				int *h_sel = malloc((size_t)topk * 4);
-				err = clSetKernelArg(chk_dsa_score_off, 0, sizeof(cl_mem), &ch_asc);
-				err |= clSetKernelArg(chk_dsa_score_off, 1, sizeof(cl_mem), &chp_aiq);
-				err |= clSetKernelArg(chk_dsa_score_off, 2, sizeof(cl_ulong), &iqoff);
-				err |= clSetKernelArg(chk_dsa_score_off, 3, sizeof(cl_mem), &chp_aiw);
-				err |= clSetKernelArg(chk_dsa_score_off, 4, sizeof(cl_ulong), &iwoff);
-				err |= clSetKernelArg(chk_dsa_score_off, 5, sizeof(cl_mem), &ic);
-				err |= clSetKernelArg(chk_dsa_score_off, 6, sizeof(int), &npos);
-				err |= clSetKernelArg(chk_dsa_score_off, 7, sizeof(int), &idxh);
-				err |= clSetKernelArg(chk_dsa_score_off, 8, sizeof(int), &idxd);
-				err |= clSetKernelArg(chk_dsa_score_off, 9, sizeof(float), &wscale);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_DSA, chk_dsa_score_off, 1, &sgsz, NULL);
-				if(err != CL_SUCCESS) gpuwarn("chpf dsa", err);
-				clread(ch_asc, CL_TRUE, 0, (size_t)npos * 4, h_sc, "chpf dsa sc");
-				for(int ih = 0; ih < topk; ih++){
-					int bi = 0; float bv = -1e30f;
-					for(int j = 0; j < npos; j++)
-						if(h_sc[j] > bv){ bv = h_sc[j]; bi = j; }
-					h_sel[ih] = bi; h_sc[bi] = -1e30f;
-				}
-				clwrite(ch_asel, CL_TRUE, 0, (size_t)topk * 4, h_sel, "chpf dsa sel");
-				free(h_sc); free(h_sel);
+		} else {
+			enum { DSA_BT = 64 };
+			int maxnpos = pos0 + nt;
+			int need_sc = DSA_BT * maxnpos;
+			int need_sel = DSA_BT * topk;
+			int tbase;
+			if(need_sc > chp_dsa_sc_cap){
+				if(chp_dsa_sc != NULL) clReleaseMemObject(chp_dsa_sc);
+				chp_dsa_sc = clbufnew(CL_MEM_READ_WRITE, (size_t)need_sc * 4, NULL, "chp_dsa_sc");
+				chp_dsa_sc_cap = need_sc;
 			}
-			err = clSetKernelArg(chk_attn_off, 0, sizeof(cl_mem), &chp_aattno);
-			err |= clSetKernelArg(chk_attn_off, 1, sizeof(cl_ulong), &qoff);
-			err |= clSetKernelArg(chk_attn_off, 2, sizeof(cl_mem), &chp_aq);
-			err |= clSetKernelArg(chk_attn_off, 3, sizeof(cl_ulong), &qoff);
-			err |= clSetKernelArg(chk_attn_off, 4, sizeof(cl_mem), &kc);
-			err |= clSetKernelArg(chk_attn_off, 5, sizeof(cl_mem), &vc);
-			err |= clSetKernelArg(chk_attn_off, 6, sizeof(cl_mem), &ch_asel);
-			err |= clSetKernelArg(chk_attn_off, 7, sizeof(int), &nsel);
-			err |= clSetKernelArg(chk_attn_off, 8, sizeof(int), &nh);
-			err |= clSetKernelArg(chk_attn_off, 9, sizeof(int), &hd);
-			err |= clSetKernelArg(chk_attn_off, 10, sizeof(int), &usesel);
-			err |= clSetKernelArg(chk_attn_off, 11, sizeof(float), &attnscale);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_ATTN, chk_attn_off, 1, &gsz, &lsz);
-			if(err != CL_SUCCESS) gpuwarn("chpf attn", err);
+			if(need_sel > chp_dsa_sel_cap){
+				if(chp_dsa_sel != NULL) clReleaseMemObject(chp_dsa_sel);
+				chp_dsa_sel = clbufnew(CL_MEM_READ_WRITE, (size_t)need_sel * 4, NULL, "chp_dsa_sel");
+				chp_dsa_sel_cap = need_sel;
+			}
+			(void)lsz; (void)gsz;
+			for(tbase = 0; tbase < nt; tbase += DSA_BT){
+				int bt = (nt - tbase < DSA_BT) ? (nt - tbase) : DSA_BT;
+				int bmaxnpos = pos0 + tbase + bt;
+				size_t sl[2] = { 128, 1 };
+				size_t sg[2] = { (size_t)((bmaxnpos + 7) >> 3) * 128, (size_t)bt };
+				size_t tl[2] = { 256, 1 };
+				size_t tg[2] = { 256, (size_t)bt };
+				size_t al[2] = { 16, 1 };
+				size_t ag[2] = { (size_t)nh * 16, (size_t)bt };
+				if(bmaxnpos > topk){
+					err = clSetKernelArg(chk_dsa_score_pf, 0, sizeof(cl_mem), &chp_dsa_sc);
+					err |= clSetKernelArg(chk_dsa_score_pf, 1, sizeof(cl_mem), &chp_aiq);
+					err |= clSetKernelArg(chk_dsa_score_pf, 2, sizeof(cl_mem), &chp_aiw);
+					err |= clSetKernelArg(chk_dsa_score_pf, 3, sizeof(cl_mem), &ic);
+					err |= clSetKernelArg(chk_dsa_score_pf, 4, sizeof(int), &tbase);
+					err |= clSetKernelArg(chk_dsa_score_pf, 5, sizeof(int), &pos0);
+					err |= clSetKernelArg(chk_dsa_score_pf, 6, sizeof(int), &bmaxnpos);
+					err |= clSetKernelArg(chk_dsa_score_pf, 7, sizeof(int), &maxnpos);
+					err |= clSetKernelArg(chk_dsa_score_pf, 8, sizeof(int), &idxh);
+					err |= clSetKernelArg(chk_dsa_score_pf, 9, sizeof(int), &idxd);
+					err |= clSetKernelArg(chk_dsa_score_pf, 10, sizeof(float), &wscale);
+					if(err == CL_SUCCESS)
+						err = chenqprof(CHP_DSA, chk_dsa_score_pf, 2, sg, sl);
+					if(err != CL_SUCCESS) gpuwarn("chpf dsa_score_pf", err);
+
+					err = clSetKernelArg(chk_dsa_topk_pf, 0, sizeof(cl_mem), &chp_dsa_sel);
+					err |= clSetKernelArg(chk_dsa_topk_pf, 1, sizeof(cl_mem), &chp_dsa_sc);
+					err |= clSetKernelArg(chk_dsa_topk_pf, 2, sizeof(int), &tbase);
+					err |= clSetKernelArg(chk_dsa_topk_pf, 3, sizeof(int), &pos0);
+					err |= clSetKernelArg(chk_dsa_topk_pf, 4, sizeof(int), &maxnpos);
+					err |= clSetKernelArg(chk_dsa_topk_pf, 5, sizeof(int), &topk);
+					if(err == CL_SUCCESS)
+						err = chenqprof(CHP_DSA, chk_dsa_topk_pf, 2, tg, tl);
+					if(err != CL_SUCCESS) gpuwarn("chpf dsa_topk_pf", err);
+				}
+				err = clSetKernelArg(chk_attn_sparse_pf, 0, sizeof(cl_mem), &chp_aattno);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 1, sizeof(cl_mem), &chp_aq);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 2, sizeof(cl_mem), &kc);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 3, sizeof(cl_mem), &vc);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 4, sizeof(cl_mem), &chp_dsa_sel);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 5, sizeof(int), &tbase);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 6, sizeof(int), &pos0);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 7, sizeof(int), &nh);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 8, sizeof(int), &hd);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 9, sizeof(int), &topk);
+				err |= clSetKernelArg(chk_attn_sparse_pf, 10, sizeof(float), &attnscale);
+				if(err == CL_SUCCESS)
+					err = chenqprof(CHP_ATTN, chk_attn_sparse_pf, 2, ag, al);
+				if(err != CL_SUCCESS) gpuwarn("chpf attn_sparse_pf", err);
+			}
 		}
 		chgemm(chp_u, lc->wo, chp_aattno, chcfg.dmodel, nh * hd, nt);
 		clReleaseMemObject(kc); clReleaseMemObject(vc); clReleaseMemObject(ic);
@@ -8745,6 +8825,310 @@ gpuchonkpfmoepre(int sessid, int layer, int nt, float *mglog, float *latx)
 		clWaitForEvents(1, &ev);
 		clReleaseEvent(ev);
 	}
+}
+
+int
+gpuchonkpfmoeready(void)
+{
+	const char *e = getenv("AIGPU_NOPFMOE");
+	if(e != NULL && e[0] != '\0' && e[0] != '0')
+		return 0;
+	return chready && gpudmaq != NULL && chmoenslabs >= 2 && chmoeperslab >= chmoene && chp_moe_maxb > 0;
+}
+
+static double
+chnowms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static int
+chmoedbg(void)
+{
+	static int cached = -1;
+	if(cached < 0){
+		const char *e = getenv("AIGPU_MOE_DBG");
+		cached = (e != NULL && e[0] >= '1' && e[0] <= '9') ? (e[0] - '0') : 0;
+	}
+	return cached;
+}
+
+void
+gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
+	void (*parcopy)(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long str, long long w1b))
+{
+	int eid, i, per, ri = 0, dbg = chmoedbg();
+	double t0 = 0.0, tcopy = 0.0, twait = 0.0, tenq = 0.0;
+	cl_ulong w1b = (cl_ulong)chmoew1b, w2b = (cl_ulong)chmoew2b, str = (cl_ulong)chmoestride;
+	size_t ringsz = 64ULL << 20;
+	cl_int err = CL_SUCCESS;
+
+	if(!chready || gpudmaq == NULL || slotbuf < 0 || slotbuf >= 2)
+		return;
+	if(nexp <= 0)
+		return;
+	if(nexp > chmoeperslab)
+		nexp = chmoeperslab;
+	if(dbg) t0 = chnowms();
+	if(chpf_ring[0] == NULL || chpf_ring[1] == NULL){
+		int ri0;
+		pthread_mutex_lock(&gpulock);
+		for(ri0 = 0; ri0 < 2; ri0++){
+			if(chpf_ring[ri0] != NULL) continue;
+			cl_int merr = CL_SUCCESS;
+			chpf_ring_mem[ri0] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, ringsz, NULL, &merr);
+			if(merr == CL_SUCCESS && chpf_ring_mem[ri0] != NULL){
+				chpf_ring[ri0] = (unsigned char*)clEnqueueMapBuffer(gpudmaq, chpf_ring_mem[ri0], CL_TRUE,
+					CL_MAP_WRITE, 0, ringsz, 0, NULL, NULL, &merr);
+				if(merr != CL_SUCCESS || chpf_ring[ri0] == NULL){
+					clReleaseMemObject(chpf_ring_mem[ri0]);
+					chpf_ring_mem[ri0] = NULL;
+					chpf_ring[ri0] = malloc(ringsz);
+				}
+			} else {
+				chpf_ring_mem[ri0] = NULL;
+				chpf_ring[ri0] = malloc(ringsz);
+			}
+		}
+		pthread_mutex_unlock(&gpulock);
+	}
+	per = (int)(ringsz / (size_t)str);
+	if(per < 1) per = 1;
+
+	pthread_mutex_lock(&gpulock);
+	for(i = 0; i < chmoeperslab; i++){
+		int slot = slotbuf * chmoeperslab + i;
+		int key = chmoeslotkey[slot];
+		if(key >= 0){
+			chmoeslot[key] = -1;
+			chmoeslotkey[slot] = -1;
+			chmoeused--;
+		}
+	}
+	if(chpf_evcomp[slotbuf] != NULL){
+		clEnqueueBarrierWithWaitList(gpudmaq, 1, &chpf_evcomp[slotbuf], NULL);
+		clReleaseEvent(chpf_evcomp[slotbuf]);
+		chpf_evcomp[slotbuf] = NULL;
+	}
+	pthread_mutex_unlock(&gpulock);
+
+	if(chpf_ring[0] != NULL && chpf_ring[1] != NULL){
+		for(eid = 0; eid < nexp; eid += per){
+			int e1 = (eid + per < nexp) ? (eid + per) : nexp;
+			size_t sz = (size_t)(e1 - eid) * (size_t)str;
+			size_t off = (size_t)eid * (size_t)str;
+			cl_event wev = NULL;
+			double ta = 0.0, tb = 0.0;
+			pthread_mutex_lock(&gpulock);
+			wev = chpf_rev[ri];
+			chpf_rev[ri] = NULL;
+			pthread_mutex_unlock(&gpulock);
+			if(wev != NULL){
+				if(dbg) ta = chnowms();
+				clWaitForEvents(1, &wev);
+				clReleaseEvent(wev);
+				if(dbg) twait += chnowms() - ta;
+			}
+			if(dbg) ta = chnowms();
+			if(parcopy != NULL){
+				parcopy(chpf_ring[ri], eid, e1, w1ptrs, w2ptrs, chmoestride, chmoew1b);
+			} else {
+				for(i = eid; i < e1; i++){
+					size_t doff = (size_t)(i - eid) * (size_t)str;
+					memcpy(chpf_ring[ri] + doff, w1ptrs[i], (size_t)w1b);
+					memcpy(chpf_ring[ri] + doff + (size_t)w1b, w2ptrs[i], (size_t)w2b);
+				}
+			}
+			if(dbg){ tb = chnowms(); tcopy += tb - ta; }
+			pthread_mutex_lock(&gpulock);
+			err |= clEnqueueWriteBuffer(gpudmaq, chmoeslabs[slotbuf], CL_FALSE, off, sz,
+				chpf_ring[ri], 0, NULL, &chpf_rev[ri]);
+			clFlush(gpudmaq);
+			pthread_mutex_unlock(&gpulock);
+			if(dbg) tenq += chnowms() - tb;
+			ri ^= 1;
+		}
+	} else {
+		pthread_mutex_lock(&gpulock);
+		for(eid = 0; eid < nexp; eid++){
+			size_t off = (size_t)eid * (size_t)str;
+			err |= clEnqueueWriteBuffer(gpudmaq, chmoeslabs[slotbuf], CL_FALSE, off, (size_t)w1b, w1ptrs[eid], 0, NULL, NULL);
+			err |= clEnqueueWriteBuffer(gpudmaq, chmoeslabs[slotbuf], CL_FALSE, off + (size_t)w1b, (size_t)w2b, w2ptrs[eid], 0, NULL, NULL);
+		}
+		pthread_mutex_unlock(&gpulock);
+	}
+	pthread_mutex_lock(&gpulock);
+	if(err != CL_SUCCESS) gpuwarn("chpf moe dma", err);
+	if(chpf_evdma[slotbuf] != NULL)
+		clReleaseEvent(chpf_evdma[slotbuf]);
+	chpf_evdma[slotbuf] = NULL;
+	clEnqueueMarkerWithWaitList(gpudmaq, 0, NULL, &chpf_evdma[slotbuf]);
+	clFlush(gpudmaq);
+	pthread_mutex_unlock(&gpulock);
+	if(dbg)
+		fprintf(stderr, "moedma sb=%d n=%d tot=%.1fms wait=%.1fms copy=%.1fms enq=%.1fms\n",
+			slotbuf, nexp, chnowms() - t0, twait, tcopy, tenq);
+}
+
+void
+gpuchonkpfmoerun(int sessid, int layer, int slotbuf, int nt, int nact, int topk,
+	int *act, int *eoff, int *ecnt, int *etok, float *ewt, int *tslot)
+{
+	GpuChonkLayerCfg *lc;
+	int npairs = nt * topk;
+	int nb1 = chmoelat >> 5, nb2 = chmoedff >> 5;
+	size_t ql[2] = { 64, 1 };
+	size_t q1g[2] = { (size_t)((nb1 + 3) >> 2) * 64, (size_t)nt };
+	size_t q2g[2] = { (size_t)((nb2 + 3) >> 2) * 64, (size_t)npairs };
+	size_t l1[2] = { 64, 1 }, g1[2] = { (size_t)((chmoedff + 63) >> 6) * 64, (size_t)nact };
+	size_t l2[2] = { 64, 1 }, g2[2] = { (size_t)((chmoelat + 63) >> 6) * 64, (size_t)nact };
+	size_t gr = (size_t)nt * (size_t)chmoelat;
+	cl_ulong str = (cl_ulong)chmoestride, w1b = (cl_ulong)chmoew1b;
+	cl_int err;
+	int dbg = chmoedbg();
+	double t0 = 0.0, tq1 = 0.0, tw1 = 0.0, tq2 = 0.0, tw2 = 0.0, trd = 0.0;
+	(void)sessid;
+
+	if(!chready || layer < 0 || layer >= chcfg.nlayers || slotbuf < 0 || slotbuf >= 2)
+		return;
+	if(dbg) t0 = chnowms();
+	pthread_mutex_lock(&gpulock);
+	lc = &chlayers[layer];
+	if(npairs > chp_moe_maxp){
+		if(chp_etok) clReleaseMemObject(chp_etok);
+		if(chp_ewt) clReleaseMemObject(chp_ewt);
+		if(chp_tslot) clReleaseMemObject(chp_tslot);
+		if(chp_meh_csr) clReleaseMemObject(chp_meh_csr);
+		if(chp_meout_csr) clReleaseMemObject(chp_meout_csr);
+		if(chp_mxq2) clReleaseMemObject(chp_mxq2);
+		if(chp_mxd2) clReleaseMemObject(chp_mxd2);
+		chp_etok = clbufnew(CL_MEM_READ_WRITE, (size_t)npairs * 4, NULL, "chp_etok");
+		chp_ewt = clbufnew(CL_MEM_READ_WRITE, (size_t)npairs * 4, NULL, "chp_ewt");
+		chp_tslot = clbufnew(CL_MEM_READ_WRITE, (size_t)npairs * 4, NULL, "chp_tslot");
+		chp_meh_csr = clbufnew(CL_MEM_READ_WRITE, (size_t)npairs * (size_t)chmoedff * 4, NULL, "chp_meh_csr");
+		chp_meout_csr = clbufnew(CL_MEM_READ_WRITE, (size_t)npairs * (size_t)chmoelat * 4, NULL, "chp_meout_csr");
+		chp_mxq2 = clbufnew(CL_MEM_READ_WRITE, (size_t)npairs * (size_t)chmoedff, NULL, "chp_mxq2");
+		chp_mxd2 = clbufnew(CL_MEM_READ_WRITE, (size_t)npairs * (size_t)(chmoedff >> 5) * 4, NULL, "chp_mxd2");
+		chp_moe_maxp = npairs;
+	}
+	clwrite(chp_act, CL_FALSE, 0, (size_t)nact * 4, act, "chp_act");
+	clwrite(chp_eoff, CL_FALSE, 0, (size_t)chmoene * 4, eoff, "chp_eoff");
+	clwrite(chp_ecnt, CL_FALSE, 0, (size_t)chmoene * 4, ecnt, "chp_ecnt");
+	clwrite(chp_etok, CL_FALSE, 0, (size_t)npairs * 4, etok, "chp_etok");
+	clwrite(chp_ewt, CL_FALSE, 0, (size_t)npairs * 4, ewt, "chp_ewt");
+	clwrite(chp_tslot, CL_FALSE, 0, (size_t)npairs * 4, tslot, "chp_tslot");
+	err = clSetKernelArg(chk_quant32_i8, 0, sizeof(cl_mem), &chp_mxq1);
+	err |= clSetKernelArg(chk_quant32_i8, 1, sizeof(cl_mem), &chp_mxd1);
+	err |= clSetKernelArg(chk_quant32_i8, 2, sizeof(cl_mem), &chp_mlatx);
+	err |= clSetKernelArg(chk_quant32_i8, 3, sizeof(int), &nb1);
+	err |= clSetKernelArg(chk_quant32_i8, 4, sizeof(int), &nt);
+	if(err == CL_SUCCESS)
+		err = clEnqueueNDRangeKernel(gpuq, chk_quant32_i8, 2, NULL, q1g, ql, 0, NULL, NULL);
+	if(err != CL_SUCCESS) gpuwarn("chpf q1", err);
+	if(dbg >= 2){ clFinish(gpuq); tq1 = chnowms() - t0; }
+	if(chpf_evdma[slotbuf] != NULL){
+		clEnqueueBarrierWithWaitList(gpuq, 1, &chpf_evdma[slotbuf], NULL);
+		clReleaseEvent(chpf_evdma[slotbuf]);
+		chpf_evdma[slotbuf] = NULL;
+	}
+	err = clSetKernelArg(chk_moe_pf_w1_relu2, 0, sizeof(cl_mem), &chp_meh_csr);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 1, sizeof(cl_mem), &chmoeslabs[slotbuf]);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 2, sizeof(cl_mem), &chp_act);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 3, sizeof(cl_mem), &chp_eoff);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 4, sizeof(cl_mem), &chp_ecnt);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 5, sizeof(cl_mem), &chp_etok);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 6, sizeof(cl_mem), &chp_mxq1);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 7, sizeof(cl_mem), &chp_mxd1);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 8, sizeof(int), &chmoedff);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 9, sizeof(int), &chmoelat);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 10, sizeof(cl_ulong), &str);
+	err |= clSetKernelArg(chk_moe_pf_w1_relu2, 11, sizeof(float), &chcfg.sqreluclamp);
+	if(err == CL_SUCCESS && nact > 0)
+		err = chenqprof(CHP_MOE_W1, chk_moe_pf_w1_relu2, 2, g1, l1);
+	if(err != CL_SUCCESS) gpuwarn("chpf moe w1", err);
+	if(dbg >= 2){ double t = chnowms(); clFinish(gpuq); tw1 = chnowms() - t; }
+	err = clSetKernelArg(chk_quant32_i8, 0, sizeof(cl_mem), &chp_mxq2);
+	err |= clSetKernelArg(chk_quant32_i8, 1, sizeof(cl_mem), &chp_mxd2);
+	err |= clSetKernelArg(chk_quant32_i8, 2, sizeof(cl_mem), &chp_meh_csr);
+	err |= clSetKernelArg(chk_quant32_i8, 3, sizeof(int), &nb2);
+	err |= clSetKernelArg(chk_quant32_i8, 4, sizeof(int), &npairs);
+	if(err == CL_SUCCESS)
+		err = clEnqueueNDRangeKernel(gpuq, chk_quant32_i8, 2, NULL, q2g, ql, 0, NULL, NULL);
+	if(err != CL_SUCCESS) gpuwarn("chpf q2", err);
+	if(dbg >= 2){ double t = chnowms(); clFinish(gpuq); tq2 = chnowms() - t; }
+
+	err = clSetKernelArg(chk_moe_pf_w2, 0, sizeof(cl_mem), &chp_meout_csr);
+	err |= clSetKernelArg(chk_moe_pf_w2, 1, sizeof(cl_mem), &chmoeslabs[slotbuf]);
+	err |= clSetKernelArg(chk_moe_pf_w2, 2, sizeof(cl_mem), &chp_act);
+	err |= clSetKernelArg(chk_moe_pf_w2, 3, sizeof(cl_mem), &chp_eoff);
+	err |= clSetKernelArg(chk_moe_pf_w2, 4, sizeof(cl_mem), &chp_ecnt);
+	err |= clSetKernelArg(chk_moe_pf_w2, 5, sizeof(cl_mem), &chp_ewt);
+	err |= clSetKernelArg(chk_moe_pf_w2, 6, sizeof(cl_mem), &chp_mxq2);
+	err |= clSetKernelArg(chk_moe_pf_w2, 7, sizeof(cl_mem), &chp_mxd2);
+	err |= clSetKernelArg(chk_moe_pf_w2, 8, sizeof(int), &chmoelat);
+	err |= clSetKernelArg(chk_moe_pf_w2, 9, sizeof(int), &chmoedff);
+	err |= clSetKernelArg(chk_moe_pf_w2, 10, sizeof(cl_ulong), &str);
+	err |= clSetKernelArg(chk_moe_pf_w2, 11, sizeof(cl_ulong), &w1b);
+	if(err == CL_SUCCESS && nact > 0)
+		err = chenqprof(CHP_MOE_W2, chk_moe_pf_w2, 2, g2, l2);
+	if(err != CL_SUCCESS) gpuwarn("chpf moe w2", err);
+	if(dbg >= 2){ double t = chnowms(); clFinish(gpuq); tw2 = chnowms() - t; }
+
+	if(chpf_evcomp[slotbuf] != NULL)
+		clReleaseEvent(chpf_evcomp[slotbuf]);
+	chpf_evcomp[slotbuf] = NULL;
+	clEnqueueMarkerWithWaitList(gpuq, 0, NULL, &chpf_evcomp[slotbuf]);
+
+	err = clSetKernelArg(chk_moe_pf_reduce, 0, sizeof(cl_mem), &chp_mlatsum);
+	err |= clSetKernelArg(chk_moe_pf_reduce, 1, sizeof(cl_mem), &chp_meout_csr);
+	err |= clSetKernelArg(chk_moe_pf_reduce, 2, sizeof(cl_mem), &chp_tslot);
+	err |= clSetKernelArg(chk_moe_pf_reduce, 3, sizeof(int), &nt);
+	err |= clSetKernelArg(chk_moe_pf_reduce, 4, sizeof(int), &chmoelat);
+	err |= clSetKernelArg(chk_moe_pf_reduce, 5, sizeof(int), &topk);
+	if(err == CL_SUCCESS)
+		err = chenqprof(CHP_MOE_RED, chk_moe_pf_reduce, 1, &gr, NULL);
+	if(err != CL_SUCCESS) gpuwarn("chpf moe reduce", err);
+	if(dbg >= 2){ double t = chnowms(); clFinish(gpuq); trd = chnowms() - t; }
+
+	chp_xsrc = NULL;
+	chrmsnorm_b(chp_mlatsum, chp_mlatsum, lc->lat_norm, chcfg.moe_lat, chcfg.rmsnormeps, nt);
+	chgemm(chp_u, lc->lat_up, chp_mlatsum, chcfg.dmodel, chcfg.moe_lat, nt);
+	{
+		size_t vgsz = (size_t)nt * (size_t)chcfg.dmodel;
+		int gn = (int)vgsz;
+		err = clSetKernelArg(chk_vec_add, 0, sizeof(cl_mem), &chp_u);
+		err |= clSetKernelArg(chk_vec_add, 1, sizeof(cl_mem), &chp_mtmp);
+		err |= clSetKernelArg(chk_vec_add, 2, sizeof(int), &gn);
+		if(err == CL_SUCCESS)
+			err = clEnqueueNDRangeKernel(gpuq, chk_vec_add, 1, NULL, &vgsz, NULL, 0, NULL, NULL);
+		if(err != CL_SUCCESS) gpuwarn("chpf vec_add", err);
+	}
+	chwrwrite_b(chp_wr, chp_u, lc->wr_fwrite, lc->wr_fretain, chcfg.nres, chcfg.dmodel, nt);
+	clFlush(gpuq);
+	pthread_mutex_unlock(&gpulock);
+	if(dbg >= 2)
+		fprintf(stderr, "moerun L=%d nt=%d nact=%d np=%d q1=%.1f w1=%.1f q2=%.1f w2=%.1f red=%.1f tot=%.1f\n",
+			layer, nt, nact, npairs, tq1, tw1, tq2, tw2, trd, chnowms() - t0);
+	else if(dbg)
+		fprintf(stderr, "moerun L=%d nt=%d nact=%d enq=%.1fms\n", layer, nt, nact, chnowms() - t0);
+}
+
+void
+gpuchonkpfmoesync(void)
+{
+	int i;
+	pthread_mutex_lock(&gpulock);
+	if(gpudmaq != NULL)
+		clFinish(gpudmaq);
+	clFinish(gpuq);
+	for(i = 0; i < 2; i++){
+		if(chpf_rev[i] != NULL){ clReleaseEvent(chpf_rev[i]); chpf_rev[i] = NULL; }
+		if(chpf_evdma[i] != NULL){ clReleaseEvent(chpf_evdma[i]); chpf_evdma[i] = NULL; }
+		if(chpf_evcomp[i] != NULL){ clReleaseEvent(chpf_evcomp[i]); chpf_evcomp[i] = NULL; }
+	}
+	pthread_mutex_unlock(&gpulock);
 }
 
 void

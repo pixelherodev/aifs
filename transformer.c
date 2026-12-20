@@ -1159,7 +1159,7 @@ float*
 aiforward(AISession *s, u32int *tokens, int ntokens, int startpos)
 {
 	assert(s != nil && tokens != nil);
-	assert(ntokens > 0 && ntokens <= MOE_CHUNK && ntokens <= s->ai->maxseq);
+	assert(ntokens > 0 && (ntokens <= MOE_CHUNK || (s->ai->arch == ACHONK && s->gpusessid >= 0)) && ntokens <= s->ai->maxseq);
 	assert(startpos >= 0 && startpos + ntokens <= s->ai->maxseq);
 
 	if(s->ai->arch == ACHONK){

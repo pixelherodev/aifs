@@ -227,5 +227,11 @@ void gpuchonkpfstart(int sessid, float *embeds, int nt, int needpos);
 void gpuchonkpfattn(int sessid, int layer, int pos0, int nt);
 void gpuchonkpfdense(int sessid, int layer, int nt);
 void gpuchonkpfmoepre(int sessid, int layer, int nt, float *mglog, float *latx);
+int gpuchonkpfmoeready(void);
+void gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
+	void (*parcopy)(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long str, long long w1b));
+void gpuchonkpfmoerun(int sessid, int layer, int slotbuf, int nt, int nact, int topk,
+	int *act, int *eoff, int *ecnt, int *etok, float *ewt, int *tslot);
+void gpuchonkpfmoesync(void);
 void gpuchonkpfmoepost(int sessid, int layer, int nt, float *latsum);
 void gpuchonkpfend(int sessid, int nt);
