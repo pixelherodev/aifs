@@ -8493,7 +8493,7 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 			chp_xcols = cols;
 		}
 		if(nt <= 8){
-			size_t sl = 64, sg = (size_t)((nrg + 3) >> 2) * 64;
+			size_t sl = 64, sg = (size_t)nrg * 64;
 			err = clSetKernelArg(chk_gemm_q8k64_s, 0, sizeof(cl_mem), &out);
 			err |= clSetKernelArg(chk_gemm_q8k64_s, 1, sizeof(cl_mem), &w);
 			err |= clSetKernelArg(chk_gemm_q8k64_s, 2, sizeof(cl_mem), &chp_xqs);
@@ -8524,7 +8524,7 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 	}
 	if(kd == 0){
 		if(nt <= 4){
-			size_t sl = 64, sg = (size_t)((rows + 3) >> 2) * 64;
+			size_t sl = 64, sg = (size_t)rows * 64;
 			err = clSetKernelArg(chk_gemm_bf16_s, 0, sizeof(cl_mem), &out);
 			err |= clSetKernelArg(chk_gemm_bf16_s, 1, sizeof(cl_mem), &w);
 			err |= clSetKernelArg(chk_gemm_bf16_s, 2, sizeof(cl_mem), &x);
@@ -9752,8 +9752,21 @@ gpuchonkverifyend(int sessid, int nt, float *logitsout)
 	pthread_mutex_lock(&gpulock);
 	chwrreadrms_b(chp_xnorm, chp_wr, chcfg.wr_readout, chcfg.rmsfinal, chcfg.nres, chcfg.dmodel, chcfg.rmsnormeps, nt);
 	chp_xsrc = NULL;
-	chgemm(ch_ver_logits, chcfg.wcls, chp_xnorm, chcfg.nvocab, chcfg.dmodel, nt);
-	clread(ch_ver_logits, CL_TRUE, 0, (size_t)nt * (size_t)chcfg.nvocab * 4, logitsout, "ch ver logits");
+	{
+		struct timespec t0, t1;
+		if(gpuprofen) clock_gettime(CLOCK_MONOTONIC, &t0);
+		chgemm(ch_ver_logits, chcfg.wcls, chp_xnorm, chcfg.nvocab, chcfg.dmodel, nt);
+		clread(ch_ver_logits, CL_TRUE, 0, (size_t)nt * (size_t)chcfg.nvocab * 4, logitsout, "ch ver logits");
+		if(gpuprofen){
+			static int vwcnt;
+			static double vwms;
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			vwms += (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+			vwcnt++;
+			if(vwcnt == 16)
+				fprintf(stderr, "  [verify] wcls+read avg: %.2f ms/call (nt=%d)\n", vwms / vwcnt, nt);
+		}
+	}
 	ch_ver_active = 0;
 	ch_ver_nt = 0;
 	ch_xrht_src = NULL;
