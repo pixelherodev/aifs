@@ -65,6 +65,7 @@ void copynt(void *dst, void *src, int nbytes);
 void cgemvmxfp4(Tensor *out, Tensor *w, Tensor *x);
 void chonkfree(AISession *s);
 int chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout);
+void chonksteppar(int tid, int nactive, int *localsense);
 
 /* Thread Pool & Parallel Execution */
 void poolinit(int nthreads);

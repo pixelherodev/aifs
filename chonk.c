@@ -5,9 +5,10 @@
 #include "fns.h"
 
 /*
- * Step 1 CPU reference forward pass for ACHONK (NemoChonk-Nano-95B-A7B-Preview).
- * Formulas match audit/chonk-impl-notes.md (verified against Mistral's vLLM fork).
- * Kept self-contained so existing AQWEN2..4 hot paths are untouched.
+ * CPU forward pass for ACHONK (NemoChonk-Nano-95B-A7B-Preview).
+ * Parallelized across pool.nthreads via TASK_CHONK with persistent scratch buffers.
+ * Formulas match audit/chonk-impl-notes.md (including retention_logit sign and
+ * post-expert routed_expert_norm corrections).
  */
 
 static float
@@ -68,6 +69,47 @@ chgemv(float *out, Tensor *w, float *x)
 }
 
 static void
+chrowslice(int rows, int align, int tid, int nactive, int *r0out, int *r1out)
+{
+	int ng, mask = align - 1, r0, r1;
+
+	if(align <= 1){
+		r0 = (int)(((vlong)rows * tid) / nactive);
+		r1 = (int)(((vlong)rows * (tid + 1)) / nactive);
+	} else if((rows & mask) == 0){
+		ng = rows / align;
+		r0 = ((tid * ng) / nactive) * align;
+		r1 = (((tid + 1) * ng) / nactive) * align;
+	} else {
+		r0 = (tid == 0) ? 0 : ((((rows * tid) / nactive) + mask) & ~mask);
+		r1 = (tid == nactive - 1) ? rows : ((((rows * (tid + 1)) / nactive) + mask) & ~mask);
+	}
+	if(r0 > rows) r0 = rows;
+	if(r1 > rows) r1 = rows;
+	*r0out = r0;
+	*r1out = r1;
+}
+
+static void
+chgemvpar(float *out, Tensor *w, float *x, int tid, int nactive)
+{
+	int align = (w->kind == Q8_K64 || w->kind == Q4_K128 || w->kind == Z7_K128 || w->kind == D2_5H_K64) ? 16 : 1;
+	int r0, r1;
+	Tensor ws;
+
+	if(nactive <= 1 || w->rows < 32){
+		if(tid == 0)
+			chgemv(out, w, x);
+		return;
+	}
+	chrowslice(w->rows, align, tid, nactive, &r0, &r1);
+	if(r0 >= r1)
+		return;
+	ws = tensorslicerows(w, r0, r1);
+	chgemv(out + r0, &ws, x);
+}
+
+static void
 chrmsnorm(float *out, float *in, Tensor *w, int n, float eps)
 {
 	float ss = 0.0f, inv;
@@ -112,7 +154,7 @@ chclampedrelu2(float *x, int n, float clamp)
 
 	for(i = 0; i < n; i++){
 		float c = clamp * tanhf(x[i] / clamp);
-		c = bf16f(f16bf(c));	/* torch reference rounding point */
+		c = bf16f(f16bf(c));
 		x[i] = (c > 0.0f) ? c * c : 0.0f;
 	}
 }
@@ -150,6 +192,92 @@ chwrwrite(float *streams, float *u, Tensor *wlogit, Tensor *retlogit, int nres, 
 	}
 }
 
+typedef struct ChonkWork ChonkWork;
+struct ChonkWork {
+	AISession *s;
+	u32int *tokens;
+	int ntokens;
+	u32int startpos;
+	float *logitsout;
+
+	float *xnorm, *scnorm, *u;
+	float *gq, *gk, *gv, *ggate, *gdecay, *gbeta, *gy;
+	float *aq, *aattno, *aqin, *aiq, *aiw, *asc;
+	int *asel, aselcap, asccap;
+	float *dfh;
+	float *mglog, *msig, *mlatx, *mlatsum, *msh, *mtmp;
+	float *mlat_t[MAXTHREADS], *meh_t[MAXTHREADS], *meout_t[MAXTHREADS];
+	int msel[32];
+	float mw[32];
+	AI *bufai;
+};
+
+static ChonkWork cw;
+
+static void
+chonkbufinit(AI *ai, int nactive)
+{
+	int d = (int)ai->dmodel, qdim, kdim, vdim, odim, nv, nh, i;
+	int anh = (int)ai->nheads, ahd = (int)ai->dhead;
+	int idxh = (int)ai->dsa_nheads, idxd = (int)ai->dsa_dhead;
+	int ne = (int)ai->nexperts, lat = (int)ai->moe_latentdim;
+	int edff = (int)ai->moe_dff, sdff = (int)ai->shared_dff;
+
+	if(cw.bufai == ai)
+		return;
+	free(cw.xnorm); free(cw.gq); free(cw.aq); free(cw.dfh); free(cw.mglog);
+	for(i = 0; i < MAXTHREADS; i++){
+		free(cw.mlat_t[i]); cw.mlat_t[i] = nil;
+		cw.meh_t[i] = nil;
+		cw.meout_t[i] = nil;
+	}
+	cw.xnorm = calloc(d * 3, sizeof(float));
+	nv = (int)ai->gdp_nvheads;
+	nh = (int)ai->gdp_nhouseholder;
+	qdim = (int)(ai->gdp_nqkheads * ai->gdp_dk);
+	kdim = qdim * nh;
+	vdim = nv * (int)ai->gdp_dv * nh;
+	odim = nv * (int)ai->gdp_dv;
+	cw.gq = calloc(qdim + kdim + vdim + odim + nv + nv * nh + odim, sizeof(float));
+	cw.gk = cw.gq + qdim;
+	cw.gv = cw.gk + kdim;
+	cw.ggate = cw.gv + vdim;
+	cw.gdecay = cw.ggate + odim;
+	cw.gbeta = cw.gdecay + nv;
+	cw.gy = cw.gbeta + nv * nh;
+
+	cw.aq = calloc(anh * ahd + anh * ahd + d + idxh * idxd + idxh, sizeof(float));
+	cw.aattno = cw.aq + anh * ahd;
+	cw.aqin = cw.aattno + anh * ahd;
+	cw.aiq = cw.aqin + d;
+	cw.aiw = cw.aiq + idxh * idxd;
+
+	cw.dfh = calloc(ai->dff, sizeof(float));
+
+	cw.mglog = calloc(ne + ne + lat + lat + sdff + d, sizeof(float));
+	cw.msig = cw.mglog + ne;
+	cw.mlatx = cw.msig + ne;
+	cw.mlatsum = cw.mlatx + lat;
+	cw.msh = cw.mlatsum + lat;
+	cw.mtmp = cw.msh + sdff;
+
+	cw.scnorm = cw.xnorm + d;
+	cw.u = cw.scnorm + d;
+
+	if(cw.xnorm == nil || cw.gq == nil || cw.aq == nil || cw.dfh == nil || cw.mglog == nil)
+		sysfatal("chonk: oom allocating scratch buffers");
+
+	for(i = 0; i < MAXTHREADS; i++){
+		cw.mlat_t[i] = calloc(lat + edff + lat, sizeof(float));
+		if(cw.mlat_t[i] == nil)
+			sysfatal("chonk: oom allocating thread MoE scratch");
+		cw.meh_t[i] = cw.mlat_t[i] + lat;
+		cw.meout_t[i] = cw.meh_t[i] + edff;
+	}
+	USED(nactive);
+	cw.bufai = ai;
+}
+
 static void
 chonkstateinit(AISession *s, int needpos)
 {
@@ -179,6 +307,18 @@ chonkstateinit(AISession *s, int needpos)
 			sysfatal("chonk: oom growing kv/idx cache to %d", cap);
 		s->ch_capseq = cap;
 	}
+	if(needpos > cw.asccap){
+		cw.asccap = needpos < 1024 ? 1024 : needpos * 2;
+		cw.asc = realloc(cw.asc, (ulong)cw.asccap * sizeof(float));
+		if(cw.asc == nil)
+			sysfatal("chonk: oom growing attn score buf");
+	}
+	if((int)ai->dsa_topk > cw.aselcap){
+		cw.aselcap = (int)ai->dsa_topk;
+		cw.asel = realloc(cw.asel, (ulong)cw.aselcap * sizeof(int));
+		if(cw.asel == nil)
+			sysfatal("chonk: oom growing dsa sel buf");
+	}
 }
 
 void
@@ -196,21 +336,22 @@ chonkfree(AISession *s)
 }
 
 static void
-chconv1d(float *x, float *cs, Tensor *cw, int dim, int K)
+chconv1dpar(float *x, float *cs, Tensor *cwgt, int dim, int K, int tid, int nactive)
 {
-	int c, j;
+	int c, c0, c1, j;
 	float w[16];
 
 	assert(K <= nelem(w));
-	for(c = 0; c < dim; c++){
+	chrowslice(dim, 1, tid, nactive, &c0, &c1);
+	for(c = c0; c < c1; c++){
 		float *st = cs + (vlong)c * (K - 1);
 		float acc = 0.0f;
-		if(cw->kind == BF16){
-			ushort *wp = (ushort*)cw->data + (vlong)c * K;
+		if(cwgt->kind == BF16){
+			ushort *wp = (ushort*)cwgt->data + (vlong)c * K;
 			for(j = 0; j < K; j++)
 				w[j] = bf16f(wp[j]);
 		} else {
-			float *wp = (float*)cw->data + (vlong)c * K;
+			float *wp = (float*)cwgt->data + (vlong)c * K;
 			for(j = 0; j < K; j++)
 				w[j] = wp[j];
 		}
@@ -225,43 +366,62 @@ chconv1d(float *x, float *cs, Tensor *cw, int dim, int K)
 }
 
 static void
-chgdp(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float *out)
+chgdppar(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float *out, int tid, int nactive, int *sense)
 {
 	int gidx = ai->ch_gdpidx[layer];
 	int nqk = (int)ai->gdp_nqkheads, nv = (int)ai->gdp_nvheads;
 	int dk = (int)ai->gdp_dk, dv = (int)ai->gdp_dv;
 	int K = (int)ai->gdp_convk, nh = (int)ai->gdp_nhouseholder;
 	int qdim = nqk * dk, kdim = qdim * nh, vdim = nv * dv * nh;
-	int odim = nv * dv, cdim = qdim + kdim + vdim;
-	float *q, *k, *v, *gate, *decayl, *betal, *y, *cs, *st;
+	int cdim = qdim + kdim + vdim;
+	float *q = cw.gq, *k = cw.gk, *v = cw.gv;
+	float *gate = cw.ggate, *decayl = cw.gdecay, *betal = cw.gbeta, *y = cw.gy;
+	float *cs, *st;
 	float qscale = 1.0f / sqrtf((float)dk);
 	int h, j, r, c;
+	ThreadMetric *m = &pool.metrics[tid];
+	vlong w0, w1;
+	uvlong tc;
 
 	assert(gidx >= 0);
-	q = calloc(qdim + kdim + vdim + odim + nv + nv * nh + odim, sizeof(float));
-	if(q == nil)
-		sysfatal("chonk: oom in gdp");
-	k = q + qdim;
-	v = k + kdim;
-	gate = v + vdim;
-	decayl = gate + odim;
-	betal = decayl + nv;
-	y = betal + nv * nh;
-
-	chgemv(q, &lw->gdp_wq, xnorm);
-	chgemv(k, &lw->gdp_wk, xnorm);
-	chgemv(v, &lw->gdp_wv, xnorm);
-	chgemv(gate, &lw->gdp_wogate, xnorm);
-	chgemv(decayl, &lw->gdp_wdecay, xnorm);
-	chgemv(betal, &lw->gdp_wbeta, xnorm);
+	w0 = wallstart(tid);
+	cycles(&tc);
+	chgemvpar(q, &lw->gdp_wq, xnorm, tid, nactive);
+	chgemvpar(k, &lw->gdp_wk, xnorm, tid, nactive);
+	chgemvpar(v, &lw->gdp_wv, xnorm, tid, nactive);
+	chgemvpar(gate, &lw->gdp_wogate, xnorm, tid, nactive);
+	if(tid == 0){
+		chgemv(decayl, &lw->gdp_wdecay, xnorm);
+		chgemv(betal, &lw->gdp_wbeta, xnorm);
+	}
+	cycleadd(&m->cyclesgdnproj, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncgdnproj);
+	if(tid == 0){
+		w1 = nsec();
+		pool.wall.gdn_proj += w1 - w0;
+		pool.wall.bytes_gdn_proj += tbytes(&lw->gdp_wq) + tbytes(&lw->gdp_wk) + tbytes(&lw->gdp_wv) +
+			tbytes(&lw->gdp_wogate) + tbytes(&lw->gdp_wdecay) + tbytes(&lw->gdp_wbeta);
+		w0 = w1;
+	}
 
 	cs = s->ch_gdpconv + (vlong)gidx * cdim * (K - 1);
-	chconv1d(q, cs, &lw->gdp_qconv, qdim, K);
-	chconv1d(k, cs + (vlong)qdim * (K - 1), &lw->gdp_kconv, kdim, K);
-	chconv1d(v, cs + (vlong)(qdim + kdim) * (K - 1), &lw->gdp_vconv, vdim, K);
+	cycles(&tc);
+	chconv1dpar(q, cs, &lw->gdp_qconv, qdim, K, tid, nactive);
+	chconv1dpar(k, cs + (vlong)qdim * (K - 1), &lw->gdp_kconv, kdim, K, tid, nactive);
+	chconv1dpar(v, cs + (vlong)(qdim + kdim) * (K - 1), &lw->gdp_vconv, vdim, K, tid, nactive);
+	cycleadd(&m->cyclesgdnconv, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncgdnconv);
+	if(tid == 0){
+		w1 = nsec();
+		pool.wall.gdn_conv += w1 - w0;
+		pool.wall.bytes_gdn_conv += tbytes(&lw->gdp_qconv) + tbytes(&lw->gdp_kconv) + tbytes(&lw->gdp_vconv);
+		pool.wall.bytes_gdn_conv_state += (vlong)cdim * (K - 1) * 2 * sizeof(float);
+		w0 = w1;
+	}
 
 	st = s->ch_gdpstate + (vlong)gidx * nv * dv * dk;
-	for(h = 0; h < nv; h++){
+	cycles(&tc);
+	for(h = tid; h < nv; h += nactive){
 		float *S = st + (vlong)h * dv * dk;
 		float alog = chload1(&lw->gdp_alog, h);
 		float dtb = chload1(&lw->gdp_dtbias, h);
@@ -269,6 +429,8 @@ chgdp(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float *ou
 		float dec0 = expf(logdec);
 		float *qh = q + (vlong)h * dk;
 		float qn = 0.0f;
+		float *yh, *gh, ss = 0.0f, inv;
+
 		for(c = 0; c < dk; c++)
 			qn += qh[c] * qh[c];
 		qn = qscale / sqrtf(qn + 1e-6f);
@@ -295,123 +457,141 @@ chgdp(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float *ou
 					Sr[c] += beta * vp * (kj[c] * kn);
 			}
 		}
+		yh = y + h * dv;
+		gh = gate + h * dv;
 		for(r = 0; r < dv; r++){
 			float *Sr = S + (vlong)r * dk;
 			float acc = 0.0f;
 			for(c = 0; c < dk; c++)
 				acc += Sr[c] * (qh[c] * qn);
-			y[h * dv + r] = acc;
-		}
-	}
-
-	/* RMSNormGated: gate-before-norm (norm_before_gate=False), silu gate */
-	for(h = 0; h < nv; h++){
-		float *yh = y + h * dv;
-		float *gh = gate + h * dv;
-		float ss = 0.0f, inv;
-		for(r = 0; r < dv; r++){
-			yh[r] = yh[r] * chsilu(gh[r]);
+			yh[r] = acc * chsilu(gh[r]);
 			ss += yh[r] * yh[r];
 		}
 		inv = 1.0f / sqrtf(ss / (float)dv + ai->rmsnormε);
 		for(r = 0; r < dv; r++)
 			yh[r] = yh[r] * inv * chload1(&lw->gdp_onorm, h * dv + r);
 	}
-	chgemv(out, &lw->gdp_wo, y);
-	free(q);
+	cycleadd(&m->cyclesgdnrec, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncgdnrec);
+	if(tid == 0){
+		w1 = nsec();
+		pool.wall.gdn_rec += w1 - w0;
+		pool.wall.bytes_gdn_rec += tbytes(&lw->gdp_alog) + tbytes(&lw->gdp_dtbias) + tbytes(&lw->gdp_onorm);
+		pool.wall.bytes_gdn_rec_state += (vlong)nv * dv * dk * 2 * sizeof(float);
+		w0 = w1;
+	}
+	cycles(&tc);
+	chgemvpar(out, &lw->gdp_wo, y, tid, nactive);
+	cycleadd(&m->cyclesgdnout, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncnorm);
+	if(tid == 0){
+		pool.wall.gdn_out += nsec() - w0;
+		pool.wall.bytes_gdn_out += tbytes(&lw->gdp_wo);
+	}
 }
 
 static void
-chattn(AISession *s, AI *ai, LayerWeights *lw, int layer, int pos, float *xnorm, float *out)
+chattnpar(AISession *s, AI *ai, LayerWeights *lw, int layer, int pos, float *xnorm, float *out, int tid, int nactive, int *sense)
 {
 	int fidx = ai->ch_fullidx[layer];
 	int nh = (int)ai->nheads, hd = (int)ai->dhead;
 	int idxh = (int)ai->dsa_nheads, idxd = (int)ai->dsa_dhead;
 	int topk = (int)ai->dsa_topk;
 	int npos = pos + 1;
-	float *q, *kc, *vc, *attno, *qin, *iq, *iw, *ik, *idxcache, *sc;
+	float *q = cw.aq, *attno = cw.aattno, *qin = cw.aqin, *iq = cw.aiq, *iw = cw.aiw, *sc = cw.asc;
+	float *kc, *vc, *idxcache, *ik;
 	float attnscale = 1.0f / sqrtf((float)hd);
 	float wscale = (1.0f / sqrtf((float)idxd)) * (1.0f / sqrtf((float)idxh));
 	int *sel, nsel, h, j, d, ih;
+	ThreadMetric *m = &pool.metrics[tid];
+	vlong w0, w1;
+	uvlong tc;
 
 	assert(fidx >= 0);
-	q = calloc(nh * hd + nh * hd + ai->dmodel + idxh * idxd + idxh + npos, sizeof(float));
-	if(q == nil)
-		sysfatal("chonk: oom in attn");
-	attno = q + nh * hd;
-	qin = attno + nh * hd;
-	iq = qin + ai->dmodel;
-	iw = iq + idxh * idxd;
-	sc = iw + idxh;
-
-	chgemv(q, &lw->wq, xnorm);
 	kc = s->ch_kcache + ((vlong)fidx * s->ch_capseq + pos) * hd;
 	vc = s->ch_vcache + ((vlong)fidx * s->ch_capseq + pos) * hd;
-	chgemv(kc, &lw->wk, xnorm);
-	chgemv(vc, &lw->wv, xnorm);
-
-	/* DSA lightning indexer: LayerNorm (weight+bias, eps=dsa_normeps) */
-	chlayernorm(qin, xnorm, &lw->dsa_qinw, &lw->dsa_qinb, (int)ai->dmodel, ai->dsa_normeps);
-	chgemv(iq, &lw->dsa_wqb, qin);
-	chgemv(iw, &lw->dsa_wproj, xnorm);
 	idxcache = s->ch_idxcache + (vlong)fidx * s->ch_capseq * idxd;
 	ik = idxcache + (vlong)pos * idxd;
-	chgemv(ik, &lw->dsa_wk, xnorm);
-	chlayernorm(ik, ik, &lw->dsa_knormw, &lw->dsa_knormb, idxd, ai->dsa_normeps);
+
+	w0 = wallstart(tid);
+	cycles(&tc);
+	chgemvpar(q, &lw->wq, xnorm, tid, nactive);
+	if(tid == 0){
+		chgemv(kc, &lw->wk, xnorm);
+		chgemv(vc, &lw->wv, xnorm);
+		chlayernorm(qin, xnorm, &lw->dsa_qinw, &lw->dsa_qinb, (int)ai->dmodel, ai->dsa_normeps);
+		chgemv(iq, &lw->dsa_wqb, qin);
+		chgemv(iw, &lw->dsa_wproj, xnorm);
+		chgemv(ik, &lw->dsa_wk, xnorm);
+		chlayernorm(ik, ik, &lw->dsa_knormw, &lw->dsa_knormb, idxd, ai->dsa_normeps);
+		if(npos > topk){
+			for(j = 0; j < npos; j++){
+				float *kj = idxcache + (vlong)j * idxd;
+				float tot = 0.0f;
+				for(ih = 0; ih < idxh; ih++){
+					float *qih = iq + ih * idxd;
+					float dot = 0.0f;
+					for(d = 0; d < idxd; d++)
+						dot += qih[d] * kj[d];
+					if(dot > 0.0f)
+						tot += iw[ih] * dot;
+				}
+				sc[j] = tot * wscale;
+			}
+			for(ih = 0; ih < topk; ih++){
+				int bi = 0;
+				float bv = -1e30f;
+				for(j = 0; j < npos; j++){
+					if(sc[j] > bv){
+						bv = sc[j];
+						bi = j;
+					}
+				}
+				cw.asel[ih] = bi;
+				sc[bi] = -1e30f;
+			}
+		}
+	}
+	cycleadd(&m->cyclesq, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncproj);
+	if(tid == 0){
+		w1 = nsec();
+		pool.wall.qkv += w1 - w0;
+		pool.wall.bytes_qkv += tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) +
+			tbytes(&lw->dsa_wqb) + tbytes(&lw->dsa_wproj) + tbytes(&lw->dsa_wk);
+		w0 = w1;
+	}
 
 	if(npos <= topk){
 		nsel = npos;
 		sel = nil;
 	} else {
-		sel = malloc((ulong)topk * sizeof(int));
-		if(sel == nil)
-			sysfatal("chonk: oom in dsa topk");
-		for(j = 0; j < npos; j++){
-			float *kj = idxcache + (vlong)j * idxd;
-			float tot = 0.0f;
-			for(ih = 0; ih < idxh; ih++){
-				float *qih = iq + ih * idxd;
-				float dot = 0.0f;
-				for(d = 0; d < idxd; d++)
-					dot += qih[d] * kj[d];
-				if(dot > 0.0f)
-					tot += iw[ih] * dot;
-			}
-			sc[j] = tot * wscale;
-		}
-		for(ih = 0; ih < topk; ih++){
-			int bi = 0;
-			float bv = -1e30f;
-			for(j = 0; j < npos; j++){
-				if(sc[j] > bv){
-					bv = sc[j];
-					bi = j;
-				}
-			}
-			sel[ih] = bi;
-			sc[bi] = -1e30f;
-		}
 		nsel = topk;
+		sel = cw.asel;
 	}
 
-	/* MQA (nkvheads=1, NoPE) over selected positions */
-	for(h = 0; h < nh; h++){
+	cycles(&tc);
+	for(h = tid; h < nh; h += nactive){
 		float *qh = q + h * hd;
 		float *oh = attno + h * hd;
 		float mx = -1e30f, sum = 0.0f;
+		float lsc[256];
+		float *sp = (nsel <= nelem(lsc)) ? lsc : malloc((ulong)nsel * sizeof(float));
+		if(sp == nil)
+			sysfatal("chonk: oom in attn scores");
 		for(j = 0; j < nsel; j++){
 			int pj = (sel != nil) ? sel[j] : j;
 			float *kj = s->ch_kcache + ((vlong)fidx * s->ch_capseq + pj) * hd;
 			float dot = 0.0f;
 			for(d = 0; d < hd; d++)
 				dot += qh[d] * kj[d];
-			sc[j] = dot * attnscale;
-			if(sc[j] > mx)
-				mx = sc[j];
+			sp[j] = dot * attnscale;
+			if(sp[j] > mx)
+				mx = sp[j];
 		}
 		memset(oh, 0, (ulong)hd * sizeof(float));
 		for(j = 0; j < nsel; j++){
-			float e = expf(sc[j] - mx);
+			float e = expf(sp[j] - mx);
 			int pj = (sel != nil) ? sel[j] : j;
 			float *vj = s->ch_vcache + ((vlong)fidx * s->ch_capseq + pj) * hd;
 			sum += e;
@@ -420,167 +600,302 @@ chattn(AISession *s, AI *ai, LayerWeights *lw, int layer, int pos, float *xnorm,
 		}
 		for(d = 0; d < hd; d++)
 			oh[d] /= sum;
+		if(sp != lsc)
+			free(sp);
 	}
-
-	chgemv(out, &lw->wo, attno);
-	free(sel);
-	free(q);
+	cycleadd(&m->cyclesattn, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncattncore);
+	if(tid == 0){
+		w1 = nsec();
+		pool.wall.attn += w1 - w0;
+		pool.wall.bytes_attn += (vlong)nsel * hd * 2 * sizeof(float);
+		w0 = w1;
+	}
+	cycles(&tc);
+	chgemvpar(out, &lw->wo, attno, tid, nactive);
+	cycleadd(&m->cycleswo, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncnorm);
+	if(tid == 0){
+		pool.wall.wo += nsec() - w0;
+		pool.wall.bytes_wo += tbytes(&lw->wo);
+	}
 }
 
 static void
-chdense(AI *ai, LayerWeights *lw, float *xnorm, float *out)
+chdensepar(AI *ai, LayerWeights *lw, float *xnorm, float *out, int tid, int nactive, int *sense)
 {
-	float *h = calloc(ai->dff, sizeof(float));
-	if(h == nil)
-		sysfatal("chonk: oom in dense ffn");
-	chgemv(h, &lw->w1, xnorm);
-	chclampedrelu2(h, (int)ai->dff, ai->sqreluclamp);
-	chgemv(out, &lw->w2, h);
-	free(h);
+	int r0, r1;
+	ThreadMetric *m = &pool.metrics[tid];
+	vlong w0, w1;
+	uvlong tc;
+
+	w0 = wallstart(tid);
+	cycles(&tc);
+	chgemvpar(cw.dfh, &lw->w1, xnorm, tid, nactive);
+	cycleadd(&m->cyclesswiglu, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+	chrowslice((int)ai->dff, 1, tid, nactive, &r0, &r1);
+	if(r0 < r1)
+		chclampedrelu2(cw.dfh + r0, r1 - r0, ai->sqreluclamp);
+	barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+	if(tid == 0){
+		w1 = nsec();
+		pool.wall.w13 += w1 - w0;
+		pool.wall.bytes_w13 += tbytes(&lw->w1);
+		w0 = w1;
+	}
+	cycles(&tc);
+	chgemvpar(out, &lw->w2, cw.dfh, tid, nactive);
+	cycleadd(&m->cyclesw2, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncffn);
+	if(tid == 0){
+		pool.wall.w2 += nsec() - w0;
+		pool.wall.bytes_w2 += tbytes(&lw->w2);
+	}
 }
 
 static void
-chmoe(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out)
+chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, int tid, int nactive, int *sense)
 {
 	int ne = (int)ai->nexperts, topk = (int)ai->nexperts_used;
 	int lat = (int)ai->moe_latentdim, d = (int)ai->dmodel;
 	int edff = (int)ai->moe_dff, sdff = (int)ai->shared_dff;
-	float *glog, *sig, *latx, *latsum, *eh, *eout, *sh, *tmp;
-	int *sel, i, j, bi;
-	float *w, wsum = 0.0f;
+	float *latx = cw.mlatx, *latsum = cw.mlatsum, *sh = cw.msh, *tmp = cw.mtmp;
+	float *tl = cw.mlat_t[tid], *eh = cw.meh_t[tid], *eout = cw.meout_t[tid];
+	int i, j, bi, r0, r1;
+	float wsum = 0.0f;
+	ThreadMetric *m = &pool.metrics[tid];
+	vlong w0, w1, ebytes = 0;
+	uvlong tc;
 
-	glog = calloc(ne + ne + lat + lat + edff + lat + sdff + d, sizeof(float));
-	sel = malloc((ulong)topk * sizeof(int));
-	w = malloc((ulong)topk * sizeof(float));
-	if(glog == nil || sel == nil || w == nil)
-		sysfatal("chonk: oom in moe");
-	sig = glog + ne;
-	latx = sig + ne;
-	latsum = latx + lat;
-	eh = latsum + lat;
-	eout = eh + edff;
-	sh = eout + lat;
-	tmp = sh + sdff;
+	assert(topk <= nelem(cw.msel));
+	w0 = wallstart(tid);
+	cycles(&tc);
+	chgemvpar(cw.mglog, &lw->gate, scnorm, tid, nactive);
+	chgemvpar(latx, &lw->lat_down, scnorm, tid, nactive);
+	chgemvpar(sh, &lw->shr_w1, ffnnorm, tid, nactive);
+	cycleadd(&m->cyclesrouter, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncrouter);
 
-	/* Router: NORMALIZED_SIGMOID; bias in score space for selection only */
-	chgemv(glog, &lw->gate, scnorm);
-	for(i = 0; i < ne; i++)
-		sig[i] = chsig(glog[i]);
-	for(i = 0; i < topk; i++){
-		float bv = -1e30f;
-		bi = 0;
-		for(j = 0; j < ne; j++){
-			float key = sig[j] + chload1(&lw->lat_biases, j);
-			int k, used = 0;
-			for(k = 0; k < i; k++){
-				if(sel[k] == j){
-					used = 1;
-					break;
+	if(tid == 0){
+		for(i = 0; i < ne; i++)
+			cw.msig[i] = chsig(cw.mglog[i]);
+		for(i = 0; i < topk; i++){
+			float bv = -1e30f;
+			bi = 0;
+			for(j = 0; j < ne; j++){
+				float key = cw.msig[j] + chload1(&lw->lat_biases, j);
+				int k, used = 0;
+				for(k = 0; k < i; k++){
+					if(cw.msel[k] == j){
+						used = 1;
+						break;
+					}
+				}
+				if(!used && key > bv){
+					bv = key;
+					bi = j;
 				}
 			}
-			if(!used && key > bv){
-				bv = key;
-				bi = j;
-			}
+			cw.msel[i] = bi;
+			cw.mw[i] = cw.msig[bi];
+			wsum += cw.mw[i];
 		}
-		sel[i] = bi;
-		w[i] = sig[bi];
-		wsum += w[i];
+		for(i = 0; i < topk; i++)
+			cw.mw[i] = (cw.mw[i] / wsum) * ai->moe_routedscale;
 	}
-	for(i = 0; i < topk; i++)
-		w[i] = (w[i] / wsum) * ai->moe_routedscale;
+	chrowslice(sdff, 1, tid, nactive, &r0, &r1);
+	if(r0 < r1)
+		chclampedrelu2(sh + r0, r1 - r0, ai->sqreluclamp);
+	barriersync(tid, nactive, sense, nil, &m->syncrouter);
+	if(tid == 0){
+		w1 = nsec();
+		pool.wall.router += w1 - w0;
+		pool.wall.bytes_router += tbytes(&lw->gate) + tbytes(&lw->lat_down) + tbytes(&lw->shr_w1) + tbytes(&lw->lat_biases);
+		w0 = w1;
+	}
 
-	chgemv(latx, &lw->lat_down, scnorm);
-	for(i = 0; i < topk; i++){
-		int eid = sel[i];
+	cycles(&tc);
+	memset(tl, 0, (ulong)lat * sizeof(float));
+	for(i = tid; i < topk; i += nactive){
+		int eid = cw.msel[i];
+		float wi = cw.mw[i];
 		chgemv(eh, &lw->mxw1[eid], latx);
 		chclampedrelu2(eh, edff, ai->sqreluclamp);
 		chgemv(eout, &lw->mxw2[eid], eh);
 		for(j = 0; j < lat; j++)
-			latsum[j] += w[i] * eout[j];
+			tl[j] += wi * eout[j];
 	}
-	chrmsnorm(latsum, latsum, &lw->lat_norm, lat, ai->rmsnormε);
-	chgemv(out, &lw->lat_up, latsum);
+	chgemvpar(tmp, &lw->shr_w2, sh, tid, nactive);
+	cycleadd(&m->cyclesswiglu, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+	if(tid == 0){
+		w1 = nsec();
+		for(i = 0; i < topk; i++)
+			ebytes += tbytes(&lw->mxw1[cw.msel[i]]) + tbytes(&lw->mxw2[cw.msel[i]]);
+		pool.wall.w13 += w1 - w0;
+		pool.wall.bytes_w13 += ebytes + tbytes(&lw->shr_w2);
+		w0 = w1;
+	}
 
-	/* Shared expert reads ffnnorm (post-mixer wide-residual read) */
-	chgemv(sh, &lw->shr_w1, ffnnorm);
-	chclampedrelu2(sh, sdff, ai->sqreluclamp);
-	chgemv(tmp, &lw->shr_w2, sh);
-	for(j = 0; j < d; j++)
+	if(tid == 0){
+		memset(latsum, 0, (ulong)lat * sizeof(float));
+		for(i = 0; i < nactive; i++){
+			float *ti = cw.mlat_t[i];
+			for(j = 0; j < lat; j++)
+				latsum[j] += ti[j];
+		}
+		chrmsnorm(latsum, latsum, &lw->lat_norm, lat, ai->rmsnormε);
+	}
+	barriersync(tid, nactive, sense, nil, &m->syncffn);
+
+	cycles(&tc);
+	chgemvpar(out, &lw->lat_up, latsum, tid, nactive);
+	chrowslice(d, 1, tid, nactive, &r0, &r1);
+	for(j = r0; j < r1; j++)
 		out[j] += tmp[j];
-
-	free(w);
-	free(sel);
-	free(glog);
+	cycleadd(&m->cyclesw2, tc);
+	barriersync(tid, nactive, sense, nil, &m->syncffn);
+	if(tid == 0){
+		pool.wall.w2 += nsec() - w0;
+		pool.wall.bytes_w2 += tbytes(&lw->lat_up) + tbytes(&lw->lat_norm);
+	}
 }
 
-static int
-chonkstep(AISession *s, u32int tok, u32int pos, float *logitsout)
+void
+chonksteppar(int tid, int nactive, int *sense)
 {
+	AISession *s = cw.s;
 	AI *ai = s->ai;
-	int d = (int)ai->dmodel, nres = (int)ai->nresiduals, k, l;
-	float *xnorm, *scnorm, *u, *emb;
-	Tensor erow;
+	int d = (int)ai->dmodel, nres = (int)ai->nresiduals;
+	int t, k, l;
+	float *xnorm = cw.xnorm, *scnorm = cw.scnorm, *u = cw.u;
+	ThreadMetric *m = &pool.metrics[tid];
+	vlong w0;
+	uvlong tc;
 
-	assert(tok < ai->nvocab);
-	chonkstateinit(s, (int)pos + 1);
-	xnorm = calloc(d * 3, sizeof(float));
-	if(xnorm == nil)
-		sysfatal("chonk: oom in step");
-	scnorm = xnorm + d;
-	u = scnorm + d;
+	for(t = 0; t < cw.ntokens; t++){
+		u32int tok = cw.tokens[t];
+		u32int pos = cw.startpos + (u32int)t;
 
-	/* wide_embedding=false: replicate embedding across all 3 streams */
-	erow = tensorsliceoffset(&ai->tokenembeddingtable, (vlong)tok * d, d);
-	tensorcopyf32(u, erow.data, erow.kind, d);
-	emb = u;
-	for(k = 0; k < nres; k++)
-		memmove(s->ch_wrstreams + (vlong)k * d, emb, (ulong)d * sizeof(float));
-
-	for(l = 0; l < (int)ai->nlayers; l++){
-		LayerWeights *lw = &ai->layers[l];
-		if(lw->is_moe){
-			/* Shortcut read happens BEFORE the mixer writes back */
-			chwrread(scnorm, s->ch_wrstreams, &lw->lat_reader, nres, d);
-			chrmsnorm(scnorm, scnorm, &lw->lat_prenorm, d, ai->rmsnormε);
+		w0 = wallstart(tid);
+		if(tid == 0){
+			Tensor erow = tensorsliceoffset(&ai->tokenembeddingtable, (vlong)tok * d, d);
+			tensorcopyf32(u, erow.data, erow.kind, d);
+			for(k = 0; k < nres; k++)
+				memmove(s->ch_wrstreams + (vlong)k * d, u, (ulong)d * sizeof(float));
 		}
-		if(lw->type != LAYER_DENSE_FFN){
-			chwrread(xnorm, s->ch_wrstreams, &lw->wr_aread, nres, d);
-			chrmsnorm(xnorm, xnorm, &lw->rmsattweight, d, ai->rmsnormε);
-			if(lw->type == LAYER_LINEAR_ATTN)
-				chgdp(s, ai, lw, l, xnorm, u);
-			else
-				chattn(s, ai, lw, l, (int)pos, xnorm, u);
-			chwrwrite(s->ch_wrstreams, u, &lw->wr_awrite, &lw->wr_aretain, nres, d);
+		barriersync(tid, nactive, sense, nil, &m->syncnormred);
+		if(tid == 0){
+			pool.wall.embed += nsec() - w0;
+			pool.wall.bytes_embed += tensorbytes(ai->tokenembeddingtable.kind, 1, d);
 		}
-		if(lw->is_moe || lw->type == LAYER_DENSE_FFN){
-			chwrread(xnorm, s->ch_wrstreams, &lw->wr_fread, nres, d);
-			chrmsnorm(xnorm, xnorm, &lw->rmsffnweight, d, ai->rmsnormε);
-			if(lw->is_moe)
-				chmoe(ai, lw, scnorm, xnorm, u);
-			else
-				chdense(ai, lw, xnorm, u);
-			chwrwrite(s->ch_wrstreams, u, &lw->wr_fwrite, &lw->wr_fretain, nres, d);
+
+		for(l = 0; l < (int)ai->nlayers; l++){
+			LayerWeights *lw = &ai->layers[l];
+			w0 = wallstart(tid);
+			if(tid == 0){
+				if(lw->is_moe){
+					chwrread(scnorm, s->ch_wrstreams, &lw->lat_reader, nres, d);
+					chrmsnorm(scnorm, scnorm, &lw->lat_prenorm, d, ai->rmsnormε);
+				}
+				if(lw->type != LAYER_DENSE_FFN){
+					chwrread(xnorm, s->ch_wrstreams, &lw->wr_aread, nres, d);
+					chrmsnorm(xnorm, xnorm, &lw->rmsattweight, d, ai->rmsnormε);
+				}
+			}
+			barriersync(tid, nactive, sense, nil, &m->syncnorm);
+			if(tid == 0){
+				pool.wall.norm += nsec() - w0;
+				if(lw->is_moe)
+					pool.wall.bytes_norm += tbytes(&lw->lat_prenorm);
+				if(lw->type != LAYER_DENSE_FFN)
+					pool.wall.bytes_norm += tbytes(&lw->rmsattweight);
+			}
+
+			if(lw->type != LAYER_DENSE_FFN){
+				if(lw->type == LAYER_LINEAR_ATTN)
+					chgdppar(s, ai, lw, l, xnorm, u, tid, nactive, sense);
+				else
+					chattnpar(s, ai, lw, l, (int)pos, xnorm, u, tid, nactive, sense);
+				if(tid == 0)
+					chwrwrite(s->ch_wrstreams, u, &lw->wr_awrite, &lw->wr_aretain, nres, d);
+				barriersync(tid, nactive, sense, nil, &m->syncnormred);
+			}
+			if(lw->is_moe || lw->type == LAYER_DENSE_FFN){
+				w0 = wallstart(tid);
+				if(tid == 0){
+					chwrread(xnorm, s->ch_wrstreams, &lw->wr_fread, nres, d);
+					chrmsnorm(xnorm, xnorm, &lw->rmsffnweight, d, ai->rmsnormε);
+				}
+				barriersync(tid, nactive, sense, nil, &m->syncnorm);
+				if(tid == 0){
+					pool.wall.norm += nsec() - w0;
+					pool.wall.bytes_norm += tbytes(&lw->rmsffnweight);
+				}
+				if(lw->is_moe)
+					chmoepar(ai, lw, scnorm, xnorm, u, tid, nactive, sense);
+				else
+					chdensepar(ai, lw, xnorm, u, tid, nactive, sense);
+				if(tid == 0)
+					chwrwrite(s->ch_wrstreams, u, &lw->wr_fwrite, &lw->wr_fretain, nres, d);
+				barriersync(tid, nactive, sense, nil, &m->syncnormred);
+			}
+		}
+
+		if(t == cw.ntokens - 1 && cw.logitsout != nil){
+			w0 = wallstart(tid);
+			if(tid == 0){
+				chwrread(xnorm, s->ch_wrstreams, &ai->wr_readout, nres, d);
+				chrmsnorm(xnorm, xnorm, &ai->rmsfinalweight, d, ai->rmsnormε);
+			}
+			barriersync(tid, nactive, sense, nil, &m->syncnorm);
+			if(tid == 0){
+				vlong w1 = nsec();
+				pool.wall.norm += w1 - w0;
+				pool.wall.bytes_norm += tbytes(&ai->rmsfinalweight);
+				w0 = w1;
+			}
+			cycles(&tc);
+			chgemvpar(cw.logitsout, &ai->wcls, xnorm, tid, nactive);
+			cycleadd(&m->cyclescls, tc);
+			barriersync(tid, nactive, sense, nil, &m->synccls);
+			if(tid == 0){
+				pool.wall.cls += nsec() - w0;
+				pool.wall.bytes_cls += tbytes(&ai->wcls);
+			}
 		}
 	}
-
-	chwrread(xnorm, s->ch_wrstreams, &ai->wr_readout, nres, d);
-	chrmsnorm(xnorm, xnorm, &ai->rmsfinalweight, d, ai->rmsnormε);
-	if(logitsout != nil)
-		chgemv(logitsout, &ai->wcls, xnorm);
-	free(xnorm);
-	return 0;
 }
 
 int
 chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout)
 {
-	int i;
+	int nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
+	int sense, i;
+	u32int targetgen;
 
-	for(i = 0; i < ntokens; i++){
-		float *lo = (i == ntokens - 1) ? logitsout : nil;
-		if(chonkstep(s, tokens[i], startpos + (u32int)i, lo) < 0)
-			return -1;
-	}
+	if(ntokens <= 0)
+		return 0;
+	chonkbufinit(s->ai, nactive);
+	chonkstateinit(s, (int)startpos + ntokens);
+
+	cw.s = s;
+	cw.tokens = tokens;
+	cw.ntokens = ntokens;
+	cw.startpos = startpos;
+	cw.logitsout = logitsout;
+
+	pool.taskmode = TASK_CHONK;
+	pool.nactive = nactive;
+	coherence();
+	targetgen = pool.taskgen + 1;
+	pool.taskgen = targetgen;
+
+	sense = pool.bar.releasesense;
+	chonksteppar(0, nactive, &sense);
+	for(i = 1; i < nactive; i++)
+		mwait(&pool.donegen[i], targetgen);
+	pool.taskmode = TASK_FORWARD;
 	return 0;
 }

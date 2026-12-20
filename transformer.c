@@ -992,6 +992,11 @@ transformerstep(int tid, int nactive)
 		dflashdraftstep(tid, nactive, &localsense);
 		return;
 	}
+	if(pool.taskmode == TASK_CHONK){
+		localsense = pool.bar.releasesense;
+		chonksteppar(tid, nactive, &localsense);
+		return;
+	}
 
 	s = pool.session;
 	assert(s != nil && s->ai != nil);

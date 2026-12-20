@@ -314,15 +314,20 @@ cgemvmxfp4(Tensor *out, Tensor *w, Tensor *x)
 		for(b = 0; b < sbytes; b++){
 			u32int u;
 			uchar e = sp[b];
+			uchar *cb = cp + b * 16;
+			float *xb = xp + b * 32;
+			float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 			assert(e != 255);
 			u = (u32int)e << 23;
 			memmove(&sc, &u, sizeof sc);
-			bs = 0.0f;
-			for(j = 0; j < 16; j++){
-				uchar c = cp[b * 16 + j];
-				float *xb = xp + b * 32 + j * 2;
-				bs += mxfp4lut[c & 0xF] * xb[0] + mxfp4lut[c >> 4] * xb[1];
+			for(j = 0; j < 16; j += 4){
+				uchar c0 = cb[j + 0], c1 = cb[j + 1], c2 = cb[j + 2], c3 = cb[j + 3];
+				s0 += mxfp4lut[c0 & 0xF] * xb[j * 2 + 0] + mxfp4lut[c0 >> 4] * xb[j * 2 + 1];
+				s1 += mxfp4lut[c1 & 0xF] * xb[j * 2 + 2] + mxfp4lut[c1 >> 4] * xb[j * 2 + 3];
+				s2 += mxfp4lut[c2 & 0xF] * xb[j * 2 + 4] + mxfp4lut[c2 >> 4] * xb[j * 2 + 5];
+				s3 += mxfp4lut[c3 & 0xF] * xb[j * 2 + 6] + mxfp4lut[c3 >> 4] * xb[j * 2 + 7];
 			}
+			bs = (s0 + s1) + (s2 + s3);
 			acc += bs * sc;
 		}
 		op[r] = acc;

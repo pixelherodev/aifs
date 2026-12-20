@@ -432,6 +432,33 @@ dispatchinitbase(void)
 }
 
 #ifdef ARCH6
+extern void mxfp4gemv_avx2(float *out, uchar *w, float *x, int rows, int cols);
+extern void mxfp4gemv_avx512(float *out, uchar *w, float *x, int rows, int cols);
+
+static void
+gemvmxfp4_avx2(Tensor *out, Tensor *w, Tensor *x)
+{
+	assert(out->kind == F32 && x->kind == F32 && w->kind == MXFP4);
+	assert(out->rows == 1 && out->cols == w->rows && x->rows == 1 && x->cols == w->cols);
+	if((w->cols & 31) != 0){
+		cgemvmxfp4(out, w, x);
+		return;
+	}
+	mxfp4gemv_avx2((float*)out->data, (uchar*)w->data, (float*)x->data, (int)w->rows, (int)w->cols);
+}
+
+static void
+gemvmxfp4_avx512(Tensor *out, Tensor *w, Tensor *x)
+{
+	assert(out->kind == F32 && x->kind == F32 && w->kind == MXFP4);
+	assert(out->rows == 1 && out->cols == w->rows && x->rows == 1 && x->cols == w->cols);
+	if((w->cols & 31) != 0){
+		cgemvmxfp4(out, w, x);
+		return;
+	}
+	mxfp4gemv_avx512((float*)out->data, (uchar*)w->data, (float*)x->data, (int)w->rows, (int)w->cols);
+}
+
 static void
 dispatchinitavx2(void)
 {
@@ -441,6 +468,7 @@ dispatchinitavx2(void)
 	kernels.gemv[Q4_K128] = gemvv3q8;
 	kernels.gemv[Z7_K128] = gemvv3q8;
 	kernels.gemv[D2_5H_K64] = gemvd25hk64_avx2;
+	kernels.gemv[MXFP4] = gemvmxfp4_avx2;
 	kernels.swiglu = swiglu_avx2;
 	kernels.rmsnorm[F32] = rmsnormf32_avx2;
 	kernels.vecadd[F32] = vecaddf32_avx2;
@@ -462,6 +490,7 @@ dispatchinitavx512(void)
 
 	kernels.avx512vnni = 1;
 	kernels.gemv[D2_5H_K64] = gemvv3q8;
+	kernels.gemv[MXFP4] = gemvmxfp4_avx512;
 	kernels.gdnchunk = gdnchunk_avx512;
 	kernels.attndotkv4gqa = attndotkv4gqa_avx512;
 	kernels.attnacckv4gqa = attnacckv4gqa_avx512;

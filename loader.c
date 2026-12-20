@@ -1246,6 +1246,10 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 			else if(ai->layer_types[l] == LAYER_LINEAR_ATTN)
 				ai->ch_gdpidx[l] = ai->ch_ngdp++;
 		}
+		if(ai->thinkstart == 0 || ai->thinkstart >= ai->nvocab)
+			ai->thinkstart = 34;	/* [THINK] */
+		if(ai->thinkend == 0 || ai->thinkend >= ai->nvocab)
+			ai->thinkend = 35;	/* [/THINK] */
 	}
 	return 0;
 }

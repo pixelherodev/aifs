@@ -186,6 +186,51 @@ aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nh
 	if(tokbuf == nil)
 		return -1;
 
+	if(s->ai->arch == ACHONK){
+		if(sysprompt != nil && sysprompt[0] != '\0'){
+			ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->bos);
+			ntok = appendtok(tokbuf, ntok, maxbuf, 3);	/* [INST] */
+			ntok = appendstr(s, tokbuf, ntok, maxbuf, sysprompt);
+			ntok = appendstr(s, tokbuf, ntok, maxbuf, "\n\n");
+			sysend = ntok;
+		} else if(s->pos == 0 && nhist == 0){
+			ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->bos);
+			ntok = appendtok(tokbuf, ntok, maxbuf, 3);
+		}
+		for(i = 0; i < nhist; i++){
+			if(texts[i] == nil || texts[i][0] == '\0')
+				continue;
+			if(strcmp(roles[i], "user") == 0){
+				if(i > 0 || ntok == 0)
+					ntok = appendtok(tokbuf, ntok, maxbuf, 3);
+				ntok = appendstr(s, tokbuf, ntok, maxbuf, texts[i]);
+				ntok = appendtok(tokbuf, ntok, maxbuf, 4);
+			} else {
+				ntok = appendstr(s, tokbuf, ntok, maxbuf, texts[i]);
+				ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->eos);
+			}
+			if(ntok < 0){
+				free(tokbuf);
+				return -1;
+			}
+		}
+		if(usertext != nil && usertext[0] != '\0'){
+			if(nhist > 0 || (sysprompt == nil || sysprompt[0] == '\0'))
+				if(ntok == 0 || tokbuf[ntok - 1] != 3)
+					ntok = appendtok(tokbuf, ntok, maxbuf, 3);
+			ntok = appendstr(s, tokbuf, ntok, maxbuf, usertext);
+			ntok = appendtok(tokbuf, ntok, maxbuf, 4);	/* [/INST] */
+		}
+		if(ntok < 0){
+			free(tokbuf);
+			return -1;
+		}
+		*tokout = tokbuf;
+		if(sysendout != nil)
+			*sysendout = sysend;
+		return ntok;
+	}
+
 	if(sysprompt != nil && sysprompt[0] != '\0'){
 		ntok = chatpack(s, tokbuf, ntok, maxbuf, "system", sysprompt);
 		if(ntok < 0){

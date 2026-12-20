@@ -634,9 +634,11 @@ achonkparamsparse(void)
 	expect(achonkpatlen > 0, "params.json has no n_layers");
 	expect(ai.nlayers + achonkne == achonkpatlen,
 		"achonk: %ud engine layers + %ud E layers != n_layers %ud", ai.nlayers, achonkne, achonkpatlen);
-	/* tekken specials 0=<unk> 1=<s> 2=</s> 3=[INST] 4=[/INST]; layout re-anchored in tekkenparse */
+	/* tekken specials 0=<unk> 1=<s> 2=</s> 3=[INST] 4=[/INST] 34=[THINK] 35=[/THINK] */
 	ai.bos = 1;
 	ai.eos = 2;
+	ai.thinkstart = 34;
+	ai.thinkend = 35;
 }
 
 static void

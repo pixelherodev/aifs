@@ -602,6 +602,7 @@ enum {
 	TASK_LOAD = 3,
 	TASK_DFCTX = 4,
 	TASK_DFDRAFT = 5,
+	TASK_CHONK = 6,
 };
 
 enum {

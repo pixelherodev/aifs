@@ -529,7 +529,7 @@ fmtcpuphases(char *p, char *e, AI *model, CycleSummary *cs, vlong ngen, double g
 	double matmulms = (double)(dwall.qkv + dwall.wo + dwall.gdn_proj + dwall.gdn_out +
 		dwall.router + dwall.w13 + dwall.w2 + dwall.mtp_fc + dwall.cls) / 1e6;
 	double dotms = 0.0, smms = 0.0, accms = 0.0;
-	int hasgdn = (model->linear_conv_dim > 0);
+	int hasgdn = (model->linear_conv_dim > 0 || model->ch_ngdp > 0);
 	PhaseRow rows[] = {
 		{ "RMSNorm",               (double)dwall.norm / 1e6,     dwall.bytes_norm,                                        1, 1 },
 		{ "QKV Proj (Wq/Wk/Wv)",   (double)dwall.qkv / 1e6,      dwall.bytes_qkv,                                         1, 1 },
@@ -609,7 +609,7 @@ fmtgpuphases(char *p, char *e, vlong ngen, double genms, vlong routerbytes,
 static char*
 fmtbarriers(char *p, char *e, CycleSummary *cs, int nactive, int nbars, int hasgpu, double genms)
 {
-	double perthread = (double)(cs->totcycles / nactive);
+	double perthread = (double)cs->totcycles / (double)nactive;
 	int b, i;
 
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
@@ -674,7 +674,7 @@ fmtperthread(char *p, char *e, char *hdr, int nactive, double genms, double pert
 static char*
 fmtskew(char *p, char *e, CycleSummary *cs, int nactive, double genms)
 {
-	double perthread = (double)(cs->totcycles / nactive);
+	double perthread = (double)cs->totcycles / (double)nactive;
 
 	p = seprint(p, e, "-------------------------------------------------------------------------\n");
 	p = seprint(p, e, "THREAD EXECUTION SKEW ANALYSIS (%d threads):\n", nactive);
@@ -768,7 +768,7 @@ metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong startt
 		dwall.bytes_gdn_rec_state + gpustatebytes);
 	bwoverall = (prefillsec > 0.0) ? ((((double)totalbytes + statebytes) / 1e9) / prefillsec) : 0.0;
 
-	nbars = (model->linear_conv_dim > 0) ? 12 : 9;
+	nbars = (model->linear_conv_dim > 0 || model->ch_ngdp > 0) ? 12 : 9;
 	nactive = pool.nactive > 0 ? pool.nactive : 1;
 	metricscollect(&cs, nactive, nbars);
 
@@ -847,7 +847,7 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 		return (int)(p - buf);
 	}
 
-	nbars = (model->linear_conv_dim > 0) ? 12 : 9;
+	nbars = (model->linear_conv_dim > 0 || model->ch_ngdp > 0) ? 12 : 9;
 	nactive = pool.nactive > 0 ? pool.nactive : 1;
 	metricscollect(&cs, nactive, nbars);
 
