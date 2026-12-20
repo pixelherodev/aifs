@@ -7642,7 +7642,7 @@ chgemv(cl_mem out, int tid, cl_mem x, int rows, int cols)
 			err |= clSetKernelArg(chk_rht32_q8, 3, sizeof(cl_mem), &x);
 			err |= clSetKernelArg(chk_rht32_q8, 4, sizeof(int), &nb64);
 			if(err == CL_SUCCESS)
-				err = clEnqueueNDRangeKernel(gpuq, chk_rht32_q8, 1, NULL, &rg, &rl, 0, NULL, NULL);
+				err = chenqprof(CHP_RHT, chk_rht32_q8, 1, &rg, &rl);
 			if(err != CL_SUCCESS){ gpuwarn("chk_rht32_q8", err); return; }
 			ch_xrht_src = x;
 			ch_xrht_cols = cols;
@@ -7657,7 +7657,7 @@ chgemv(cl_mem out, int tid, cl_mem x, int rows, int cols)
 		err |= clSetKernelArg(k, 5, sizeof(int), &rows);
 		err |= clSetKernelArg(k, 6, sizeof(int), &cols);
 		if(err != CL_SUCCESS){ gpuwarn("chgemv arg", err); return; }
-		err = clEnqueueNDRangeKernel(gpuq, k, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
+		err = chenqprof(CHP_GEMM_Q8, k, 1, &gsz, &lsz);
 		if(err != CL_SUCCESS) gpuwarn("chgemv launch", err);
 		if(out == ch_xrht_src) ch_xrht_src = NULL;
 		return;
@@ -7674,7 +7674,7 @@ chgemv(cl_mem out, int tid, cl_mem x, int rows, int cols)
 	err |= clSetKernelArg(k, 3, sizeof(int), &rows);
 	err |= clSetKernelArg(k, 4, sizeof(int), &cols);
 	if(err != CL_SUCCESS){ gpuwarn("chgemv arg", err); return; }
-	err = clEnqueueNDRangeKernel(gpuq, k, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
+	err = chenqprof(kd == 0 ? CHP_GEMM_BF16 : CHP_GEMM_F32, k, 1, &gsz, &lsz);
 	if(err != CL_SUCCESS) gpuwarn("chgemv launch", err);
 	if(out == ch_xrht_src) ch_xrht_src = NULL;
 }
@@ -7697,7 +7697,7 @@ chwrreadrms(cl_mem out, cl_mem streams, int rtid, int wtid, int nres, int d, flo
 	err |= clSetKernelArg(chk_wr_read_rms, 7, sizeof(int), &d);
 	err |= clSetKernelArg(chk_wr_read_rms, 8, sizeof(float), &eps);
 	if(err == CL_SUCCESS)
-		err = clEnqueueNDRangeKernel(gpuq, chk_wr_read_rms, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
+		err = chenqprof(CHP_WR_R, chk_wr_read_rms, 1, &gsz, &lsz);
 	if(err != CL_SUCCESS) gpuwarn("chwrreadrms", err);
 	if(out == ch_xrht_src) ch_xrht_src = NULL;
 }
@@ -7719,7 +7719,7 @@ chwrwrite(cl_mem streams, cl_mem u, int wtid, int rettid, int nres, int d)
 	err |= clSetKernelArg(chk_wr_write, 6, sizeof(int), &nres);
 	err |= clSetKernelArg(chk_wr_write, 7, sizeof(int), &d);
 	if(err == CL_SUCCESS)
-		err = clEnqueueNDRangeKernel(gpuq, chk_wr_write, 1, NULL, &gsz, NULL, 0, NULL, NULL);
+		err = chenqprof(CHP_WR_W, chk_wr_write, 1, &gsz, NULL);
 	if(err != CL_SUCCESS) gpuwarn("chwrwrite", err);
 }
 
@@ -7934,7 +7934,7 @@ gpuchonkattn(int sessid, int layer, int pos)
 		err |= clSetKernelArg(chk_gdp, 17, sizeof(int), &chcfg.gdp_nh);
 		err |= clSetKernelArg(chk_gdp, 18, sizeof(float), &chcfg.rmsnormeps);
 		if(err == CL_SUCCESS)
-			err = clEnqueueNDRangeKernel(gpuq, chk_gdp, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
+			err = chenqprof(CHP_GDP, chk_gdp, 1, &gsz, &lsz);
 		if(err != CL_SUCCESS) gpuwarn("chk_gdp", err);
 		chgemv(ch_u, lc->gdp_wo, ch_gy, chcfg.dmodel, odim);
 		clReleaseMemObject(cqv); clReleaseMemObject(cst);
@@ -7984,7 +7984,7 @@ gpuchonkattn(int sessid, int layer, int pos)
 			err |= clSetKernelArg(chk_dsa_score, 6, sizeof(int), &idxd);
 			err |= clSetKernelArg(chk_dsa_score, 7, sizeof(float), &wscale);
 			if(err == CL_SUCCESS)
-				err = clEnqueueNDRangeKernel(gpuq, chk_dsa_score, 1, NULL, &sgsz, NULL, 0, NULL, NULL);
+				err = chenqprof(CHP_DSA, chk_dsa_score, 1, &sgsz, NULL);
 			if(err != CL_SUCCESS) gpuwarn("chk_dsa_score", err);
 
 			err = clSetKernelArg(chk_dsa_topk_pf, 0, sizeof(cl_mem), &ch_asel);
@@ -7994,7 +7994,7 @@ gpuchonkattn(int sessid, int layer, int pos)
 			err |= clSetKernelArg(chk_dsa_topk_pf, 4, sizeof(int), &npos);
 			err |= clSetKernelArg(chk_dsa_topk_pf, 5, sizeof(int), &topk);
 			if(err == CL_SUCCESS)
-				err = clEnqueueNDRangeKernel(gpuq, chk_dsa_topk_pf, 2, NULL, tg, tl, 0, NULL, NULL);
+				err = chenqprof(CHP_DSA, chk_dsa_topk_pf, 2, tg, tl);
 			if(err != CL_SUCCESS) gpuwarn("chk_dsa_topk_pf decode", err);
 		}
 		err = clSetKernelArg(chk_attn, 0, sizeof(cl_mem), &ch_aattno);
@@ -8008,7 +8008,7 @@ gpuchonkattn(int sessid, int layer, int pos)
 		err |= clSetKernelArg(chk_attn, 8, sizeof(int), &usesel);
 		err |= clSetKernelArg(chk_attn, 9, sizeof(float), &attnscale);
 		if(err == CL_SUCCESS)
-			err = clEnqueueNDRangeKernel(gpuq, chk_attn, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
+			err = chenqprof(CHP_ATTN, chk_attn, 1, &gsz, &lsz);
 		if(err != CL_SUCCESS) gpuwarn("chk_attn", err);
 		chgemv(ch_u, lc->wo, ch_aattno, chcfg.dmodel, nh * hd);
 		clReleaseMemObject(kc); clReleaseMemObject(vc); clReleaseMemObject(ic);
@@ -8186,7 +8186,7 @@ gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1pt
 			err |= clSetKernelArg(chk_moe_w1_relu2, 5, sizeof(int), &chmoelat);
 			err |= clSetKernelArg(chk_moe_w1_relu2, 6, sizeof(float), &chcfg.sqreluclamp);
 			if(err == CL_SUCCESS)
-				err = clEnqueueNDRangeKernel(gpuq, chk_moe_w1_relu2, 2, NULL, g1, l1, 0, NULL, NULL);
+				err = chenqprof(CHP_MOE_W1, chk_moe_w1_relu2, 2, g1, l1);
 			if(err != CL_SUCCESS) gpuwarn("chk_moe_w1_relu2", err);
 			err = clSetKernelArg(chk_moe_w2_sum, 0, sizeof(cl_mem), &ch_mlatsum_gpu);
 			err |= clSetKernelArg(chk_moe_w2_sum, 1, sizeof(cl_mem), &chmoeslabs[si]);
@@ -8198,7 +8198,7 @@ gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1pt
 			err |= clSetKernelArg(chk_moe_w2_sum, 7, sizeof(int), &nh);
 			err |= clSetKernelArg(chk_moe_w2_sum, 8, sizeof(cl_ulong), &w1b);
 			if(err == CL_SUCCESS)
-				err = clEnqueueNDRangeKernel(gpuq, chk_moe_w2_sum, 1, NULL, &g2, &l2, 0, NULL, NULL);
+				err = chenqprof(CHP_MOE_W2, chk_moe_w2_sum, 1, &g2, &l2);
 			if(err != CL_SUCCESS) gpuwarn("chk_moe_w2_sum", err);
 		}
 		clFlush(gpuq);
@@ -8306,6 +8306,28 @@ gpuchonkcls(int sessid, float *logitsout)
 	chwrreadrms(ch_xnorm, cs->wrstreams, chcfg.wr_readout, chcfg.rmsfinal, chcfg.nres, chcfg.dmodel, chcfg.rmsnormeps);
 	chgemv(ch_logits, chcfg.wcls, ch_xnorm, chcfg.nvocab, chcfg.dmodel);
 	clread(ch_logits, CL_TRUE, 0, (size_t)chcfg.nvocab * 4, logitsout, "ch logits read");
+	if(gpuprofen){
+		static int clsstep;
+		clsstep++;
+		if(clsstep == 16 || clsstep == 64){
+			unsigned long long tot = 0;
+			int k;
+			fprintf(stderr, "=== CHONK DECODE GPU KERNEL PROFILE (step=%d) ===\n", clsstep);
+			for(k = 0; k < CHP_NK; k++) tot += chpfprofns[k];
+			for(k = 0; k < CHP_NK; k++){
+				if(chpfprofcnt[k] == 0) continue;
+				fprintf(stderr, "  %-14s : %8.2f ms (%5.1f%%)  %5d calls  %7.3f ms/call\n",
+					chpfprofnames[k], (double)chpfprofns[k] * 1e-6,
+					tot ? 100.0 * (double)chpfprofns[k] / (double)tot : 0.0,
+					chpfprofcnt[k], (double)chpfprofns[k] * 1e-6 / (double)chpfprofcnt[k]);
+			}
+			fprintf(stderr, "  %-14s : %8.2f ms\n", "TOTAL", (double)tot * 1e-6);
+		}
+		if(clsstep == 1){
+			memset(chpfprofns, 0, sizeof(chpfprofns));
+			memset(chpfprofcnt, 0, sizeof(chpfprofcnt));
+		}
+	}
 	pthread_mutex_unlock(&gpulock);
 }
 
