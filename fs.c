@@ -1871,6 +1871,13 @@ turnbegin(ActiveTurn *at, Session *s, char *pbuf)
 	}
 
 	ntok = aichatpackturn(&s->session, sys, roles, texts, nhist, pbuf, !s->first, &at->pftoks, &at->pfsysend);
+	if(getenv("AIFS_DUMPTOK") != nil && ntok > 0){
+		int k;
+		fprint(2, "aifs: packturn ntok=%d sysend=%d nhist=%d pos=%ud usertext=%s\n", ntok, at->pfsysend, nhist, s->session.pos, pbuf);
+		for(k = 0; k < ntok; k++)
+			if(k < 6 || k + 12 >= ntok || (at->pfsysend > 0 && k + 4 >= at->pfsysend && k <= at->pfsysend + 4))
+				fprint(2, "  [%d]=%ud\n", k, at->pftoks[k]);
+	}
 	free(roles);
 	free(texts);
 	if(nhist > 0)
