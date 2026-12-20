@@ -7217,7 +7217,9 @@ static cl_program chprog;
 static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32, chk_rht32_q8, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
 static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum;
 static cl_kernel chk_moe_pf_w1_relu2, chk_moe_pf_w2, chk_moe_pf_reduce, chk_quant32_i8;
-static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn;
+static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn, chk_attn_split, chk_attn_merge;
+static cl_mem ch_aopart, ch_ampart, ch_alpart;
+static int ch_ansplit = 16;
 static cl_kernel chk_rht32_q8_b, chk_gemm_q8k64, chk_gemm_bf16, chk_gemm_f32;
 static cl_kernel chk_wr_init_b, chk_wr_read_rms_b, chk_wr_write_b, chk_rmsnorm_b;
 static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_chunk_prep, chk_gdp_chunk_state, chk_gdp_onorm_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
@@ -7346,6 +7348,8 @@ chbuildprog(void)
 	CHK(chk_gdp, "ch_gdp_step");
 	CHK(chk_dsa_score, "ch_dsa_score");
 	CHK(chk_attn, "ch_attn_step");
+	CHK(chk_attn_split, "ch_attn_split");
+	CHK(chk_attn_merge, "ch_attn_merge");
 	CHK(chk_rht32_q8_b, "ch_rht32_q8_b");
 	CHK(chk_gemm_q8k64, "ch_gemm_q8k64");
 	CHK(chk_gemm_bf16, "ch_gemm_bf16");
@@ -7444,6 +7448,9 @@ gpuchonkinit(GpuChonkCfg *cfg)
 	ch_aqin = clbufnew(CL_MEM_READ_WRITE, (size_t)d * 4, NULL, "ch_aqin");
 	ch_aiq = clbufnew(CL_MEM_READ_WRITE, (size_t)cfg->dsa_nheads * cfg->dsa_dhead * 4, NULL, "ch_aiq");
 	ch_aiw = clbufnew(CL_MEM_READ_WRITE, (size_t)cfg->dsa_nheads * 4, NULL, "ch_aiw");
+	ch_aopart = clbufnew(CL_MEM_READ_WRITE, (size_t)cfg->nheads * (size_t)ch_ansplit * (size_t)cfg->dhead * 4, NULL, "ch_aopart");
+	ch_ampart = clbufnew(CL_MEM_READ_WRITE, (size_t)cfg->nheads * (size_t)ch_ansplit * 4, NULL, "ch_ampart");
+	ch_alpart = clbufnew(CL_MEM_READ_WRITE, (size_t)cfg->nheads * (size_t)ch_ansplit * 4, NULL, "ch_alpart");
 	ch_asel = clbufnew(CL_MEM_READ_WRITE, (size_t)cfg->dsa_topk * 4, NULL, "ch_asel");
 	ch_dfh = clbufnew(CL_MEM_READ_WRITE, (size_t)cfg->dff * 4, NULL, "ch_dfh");
 	ch_mglog = clbufnew(CL_MEM_READ_WRITE, (size_t)cfg->nexperts * 4, NULL, "ch_mglog");
@@ -7998,19 +8005,49 @@ gpuchonkattn(int sessid, int layer, int pos)
 				err = chenqprof(CHP_DSA, chk_dsa_topk_pf, 2, tg, tl);
 			if(err != CL_SUCCESS) gpuwarn("chk_dsa_topk_pf decode", err);
 		}
-		err = clSetKernelArg(chk_attn, 0, sizeof(cl_mem), &ch_aattno);
-		err |= clSetKernelArg(chk_attn, 1, sizeof(cl_mem), &ch_aq);
-		err |= clSetKernelArg(chk_attn, 2, sizeof(cl_mem), &kc);
-		err |= clSetKernelArg(chk_attn, 3, sizeof(cl_mem), &vc);
-		err |= clSetKernelArg(chk_attn, 4, sizeof(cl_mem), &ch_asel);
-		err |= clSetKernelArg(chk_attn, 5, sizeof(int), &nsel);
-		err |= clSetKernelArg(chk_attn, 6, sizeof(int), &nh);
-		err |= clSetKernelArg(chk_attn, 7, sizeof(int), &hd);
-		err |= clSetKernelArg(chk_attn, 8, sizeof(int), &usesel);
-		err |= clSetKernelArg(chk_attn, 9, sizeof(float), &attnscale);
-		if(err == CL_SUCCESS)
-			err = chenqprof(CHP_ATTN, chk_attn, 1, &gsz, &lsz);
-		if(err != CL_SUCCESS) gpuwarn("chk_attn", err);
+		if(nsel > 256 && ch_aopart != NULL){
+			size_t spg[2] = { (size_t)nh * 16, (size_t)ch_ansplit }, spl[2] = { 16, 1 };
+			err = clSetKernelArg(chk_attn_split, 0, sizeof(cl_mem), &ch_aopart);
+			err |= clSetKernelArg(chk_attn_split, 1, sizeof(cl_mem), &ch_ampart);
+			err |= clSetKernelArg(chk_attn_split, 2, sizeof(cl_mem), &ch_alpart);
+			err |= clSetKernelArg(chk_attn_split, 3, sizeof(cl_mem), &ch_aq);
+			err |= clSetKernelArg(chk_attn_split, 4, sizeof(cl_mem), &kc);
+			err |= clSetKernelArg(chk_attn_split, 5, sizeof(cl_mem), &vc);
+			err |= clSetKernelArg(chk_attn_split, 6, sizeof(cl_mem), &ch_asel);
+			err |= clSetKernelArg(chk_attn_split, 7, sizeof(int), &nsel);
+			err |= clSetKernelArg(chk_attn_split, 8, sizeof(int), &nh);
+			err |= clSetKernelArg(chk_attn_split, 9, sizeof(int), &hd);
+			err |= clSetKernelArg(chk_attn_split, 10, sizeof(int), &usesel);
+			err |= clSetKernelArg(chk_attn_split, 11, sizeof(float), &attnscale);
+			err |= clSetKernelArg(chk_attn_split, 12, sizeof(int), &ch_ansplit);
+			if(err == CL_SUCCESS)
+				err = chenqprof(CHP_ATTN, chk_attn_split, 2, spg, spl);
+			if(err != CL_SUCCESS) gpuwarn("chk_attn_split", err);
+			err = clSetKernelArg(chk_attn_merge, 0, sizeof(cl_mem), &ch_aattno);
+			err |= clSetKernelArg(chk_attn_merge, 1, sizeof(cl_mem), &ch_aopart);
+			err |= clSetKernelArg(chk_attn_merge, 2, sizeof(cl_mem), &ch_ampart);
+			err |= clSetKernelArg(chk_attn_merge, 3, sizeof(cl_mem), &ch_alpart);
+			err |= clSetKernelArg(chk_attn_merge, 4, sizeof(int), &nh);
+			err |= clSetKernelArg(chk_attn_merge, 5, sizeof(int), &hd);
+			err |= clSetKernelArg(chk_attn_merge, 6, sizeof(int), &ch_ansplit);
+			if(err == CL_SUCCESS)
+				err = chenqprof(CHP_ATTN, chk_attn_merge, 1, &gsz, &lsz);
+			if(err != CL_SUCCESS) gpuwarn("chk_attn_merge", err);
+		} else {
+			err = clSetKernelArg(chk_attn, 0, sizeof(cl_mem), &ch_aattno);
+			err |= clSetKernelArg(chk_attn, 1, sizeof(cl_mem), &ch_aq);
+			err |= clSetKernelArg(chk_attn, 2, sizeof(cl_mem), &kc);
+			err |= clSetKernelArg(chk_attn, 3, sizeof(cl_mem), &vc);
+			err |= clSetKernelArg(chk_attn, 4, sizeof(cl_mem), &ch_asel);
+			err |= clSetKernelArg(chk_attn, 5, sizeof(int), &nsel);
+			err |= clSetKernelArg(chk_attn, 6, sizeof(int), &nh);
+			err |= clSetKernelArg(chk_attn, 7, sizeof(int), &hd);
+			err |= clSetKernelArg(chk_attn, 8, sizeof(int), &usesel);
+			err |= clSetKernelArg(chk_attn, 9, sizeof(float), &attnscale);
+			if(err == CL_SUCCESS)
+				err = chenqprof(CHP_ATTN, chk_attn, 1, &gsz, &lsz);
+			if(err != CL_SUCCESS) gpuwarn("chk_attn", err);
+		}
 		chgemv(ch_u, lc->wo, ch_aattno, chcfg.dmodel, nh * hd);
 		clReleaseMemObject(kc); clReleaseMemObject(vc); clReleaseMemObject(ic);
 		clReleaseMemObject(kp); clReleaseMemObject(vp); clReleaseMemObject(ip);
