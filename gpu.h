@@ -216,5 +216,8 @@ void gpuchonkstepstart(int sessid, float *embed, int needpos);
 void gpuchonkattn(int sessid, int layer, int pos);
 void gpuchonkdense(int sessid, int layer);
 void gpuchonkmoepre(int sessid, int layer, float *mglog, float *latx, float *shtmp);
+void gpuchonkmoecacheinit(int nlayers, int nexperts, int moe_lat, int moe_dff, long long w1bytes, long long w2bytes);
+unsigned int gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs);
 void gpuchonkmoepost(int sessid, int layer, float *latsum);
+void gpuchonkmoestats(long long *hits, long long *total, int *used, int *cap, long long *bytes);
 void gpuchonkcls(int sessid, float *logitsout);

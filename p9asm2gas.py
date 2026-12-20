@@ -28,7 +28,7 @@ SIGS = {
     "v3q4k128_avx2":         "iiiiiiiiiii",
     "v3z7k128_avx2":         "iiiiiiiiiii",
     "v3d25h_actlut_avx2":    "iiiiiiiii",
-    "mxfp4gemv_avx2":        "iiiii",
+    "mxfp4gemv_avx2":        "iiiiii",
     "gdnchunk_avx512":       "iiiiiiiiff",
     "gemvbf16_8_avx512":     "iiiiii",
     "vecaddscaled_avx512":   "iiif",
@@ -41,7 +41,7 @@ SIGS = {
     "v3q4k128_avx512":       "iiiiiiiii",
     "v3z7k128_avx512":       "iiiiiiiii",
     "v3d25h_avx512":         "iiiiiiiii",
-    "mxfp4gemv_avx512":      "iiiii",
+    "mxfp4gemv_avx512":      "iiiiii",
 }
 
 REG64 = {

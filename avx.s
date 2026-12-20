@@ -2388,24 +2388,22 @@ v3d5_done:
 	VZEROUPPER
 	RET
 
-/* void mxfp4gemv_avx2(float *out, uchar *w, float *x, int rows, int cols) */
+/* void mxfp4gemv_avx2(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols) */
 TEXT mxfp4gemv_avx2(SB), 0, $48
 	MOVQ	BP, DI
-	MOVQ	w+8(FP), SI
-	MOVQ	x+16(FP), R8
-	MOVL	rows+24(FP), R9
+	MOVQ	codes+8(FP), SI
+	MOVQ	scales+16(FP), AX
+	MOVQ	AX, 40(SP)		/* sp */
+	MOVQ	x+24(FP), R8
+	MOVL	rows+32(FP), R9
 	TESTL	R9, R9
 	JLE	mxa2_done
-	MOVL	cols+32(FP), R10
+	MOVL	cols+40(FP), R10
 	SHRL	$5, R10
 	TESTL	R10, R10
 	JLE	mxa2_done
 	MOVQ	R10, R11
 	SHLQ	$4, R11			/* cbytes = nb * 16 */
-	MOVL	R9, AX
-	IMULQ	R11, AX
-	ADDQ	SI, AX
-	MOVQ	AX, 40(SP)		/* sp = w + rows * cbytes */
 
 	/* lut2x = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12} */
 	MOVQ	$0x0c08060403020100, AX
