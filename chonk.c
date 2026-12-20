@@ -1148,24 +1148,35 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 			if(lw->type != LAYER_DENSE_FFN){
 				w0 = nsec();
 				gpuchonkattn(sid, l, pos);
-				if(lw->type == LAYER_LINEAR_ATTN)
+				if(lw->type == LAYER_LINEAR_ATTN){
 					pool.wall.gpugdn += nsec() - w0;
-				else
+					pool.wall.bytesgpugdn += tbytes(&lw->gdp_wq) + tbytes(&lw->gdp_wk) + tbytes(&lw->gdp_wv) +
+						tbytes(&lw->gdp_wogate) + tbytes(&lw->gdp_wdecay) + tbytes(&lw->gdp_wbeta) +
+						tbytes(&lw->gdp_wo) + tbytes(&lw->gdp_qconv) + tbytes(&lw->gdp_kconv) +
+						tbytes(&lw->gdp_vconv) + tbytes(&lw->gdp_alog) + tbytes(&lw->gdp_dtbias) +
+						tbytes(&lw->gdp_onorm);
+				} else {
 					pool.wall.gpuattn += nsec() - w0;
+					pool.wall.bytesgpuattn += tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) +
+						tbytes(&lw->wo) + tbytes(&lw->dsa_wqb) + tbytes(&lw->dsa_wproj) +
+						tbytes(&lw->dsa_wk) + tbytes(&lw->dsa_qinw) + tbytes(&lw->dsa_qinb) +
+						tbytes(&lw->dsa_knormw) + tbytes(&lw->dsa_knormb);
+				}
 			}
 			if(lw->is_moe){
-				vlong ebytes = 0;
+				vlong ebytes = 0, hbytes = 0;
+				int topk = (int)ai->nexperts_used;
 				w0 = nsec();
 				gpuchonkmoepre(sid, l, cw.mglog, cw.mlatx, cw.mtmp);
 				pool.wall.router += nsec() - w0;
-				pool.wall.bytes_router += tbytes(&lw->gate) + tbytes(&lw->lat_down) + tbytes(&lw->shr_w1) + tbytes(&lw->shr_w2);
+				pool.wall.bytes_router += tbytes(&lw->gate) + tbytes(&lw->lat_down);
+				pool.wall.bytesgpushared += tbytes(&lw->shr_w1) + tbytes(&lw->shr_w2);
 
 				w0 = nsec();
 				chmoeroute(ai, lw);
 				{
 					void *w1p[32], *w2p[32];
 					unsigned int cmask;
-					int topk = (int)ai->nexperts_used;
 					for(i = 0; i < topk; i++){
 						int eid = cw.msel[i];
 						w1p[i] = lw->mxw1[eid].data;
@@ -1178,9 +1189,12 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 							cw.gpumiss[cw.gpunmiss] = cw.msel[i];
 							cw.gpumissw[cw.gpunmiss] = cw.mw[i];
 							cw.gpunmiss++;
+						} else {
+							hbytes += tbytes(&lw->mxw1[cw.msel[i]]) + tbytes(&lw->mxw2[cw.msel[i]]);
 						}
 					}
 				}
+				pool.wall.bytesgpuhotmoe += hbytes;
 				if(cw.gpunmiss > 0){
 					cw.gpumoe = 1;
 					cw.gpulw = lw;
@@ -1211,8 +1225,8 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 			} else if(lw->type == LAYER_DENSE_FFN){
 				w0 = nsec();
 				gpuchonkdense(sid, l);
-				pool.wall.w13 += nsec() - w0;
-				pool.wall.bytes_w13 += tbytes(&lw->w1) + tbytes(&lw->w2);
+				pool.wall.gpugdn += nsec() - w0;
+				pool.wall.bytesgpugdn += tbytes(&lw->w1) + tbytes(&lw->w2);
 			}
 		}
 		if(t == ntokens - 1 && logitsout != nil){
