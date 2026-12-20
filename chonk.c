@@ -261,6 +261,10 @@ struct ChonkWork {
 	float *pf_xs1;
 	int pf_cap_tok, pf_cap_pairs;
 #endif
+	int mtpmode;
+	u32int mtp_tok;
+	int mtp_pos;
+	float *mtp_hin, *mtp_hout, *mtp_cat, *mtp_logits;
 };
 
 static ChonkWork cw;
@@ -408,6 +412,13 @@ chonkfree(AISession *s)
 	free(s->ch_gdpconv); s->ch_gdpconv = nil;
 	free(s->ch_wrstreams); s->ch_wrstreams = nil;
 	s->ch_capseq = 0;
+	free(s->ch_mtpkcache); s->ch_mtpkcache = nil;
+	free(s->ch_mtpvcache); s->ch_mtpvcache = nil;
+	free(s->ch_mtpidxcache); s->ch_mtpidxcache = nil;
+	free(s->ch_mtph); s->ch_mtph = nil;
+	free(s->ch_mtpwr); s->ch_mtpwr = nil;
+	s->ch_mtpcapseq = 0;
+	s->ch_mtph_valid = 0;
 }
 
 static void
@@ -568,7 +579,7 @@ chgdppar(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float 
 static void
 chattnpar(AISession *s, AI *ai, LayerWeights *lw, int layer, int pos, float *xnorm, float *out, int tid, int nactive, int *sense)
 {
-	int fidx = ai->ch_fullidx[layer];
+	int fidx = cw.mtpmode ? 0 : ai->ch_fullidx[layer];
 	int nh = (int)ai->nheads, hd = (int)ai->dhead;
 	int idxh = (int)ai->dsa_nheads, idxd = (int)ai->dsa_dhead;
 	int topk = (int)ai->dsa_topk;
@@ -1208,6 +1219,44 @@ chonksteppar(int tid, int nactive, int *sense)
 		return;
 	}
 #endif
+
+	if(cw.mtpmode){
+		LayerWeights *lw = &ai->mtp_layers[0];
+		int pos = cw.mtp_pos;
+		if(tid == 0){
+			Tensor erow = tensorsliceoffset(&ai->tokenembeddingtable, (vlong)cw.mtp_tok * d, d);
+			float *en = cw.mtp_cat;
+			float *hn = cw.mtp_cat + d;
+			tensorcopyf32(en, erow.data, erow.kind, d);
+			chrmsnorm(en, en, &ai->mtp_pre_fc_norm_embed, d, ai->rmsnormε);
+			chrmsnorm(hn, cw.mtp_hin, &ai->mtp_pre_fc_norm_hidden, d, ai->rmsnormε);
+		}
+		barriersync(tid, nactive, sense, nil, &m->syncnorm);
+		chgemvpar(cw.mtp_hout, &ai->mtp_fc, cw.mtp_cat, tid, nactive);
+		barriersync(tid, nactive, sense, nil, &m->syncnormred);
+		if(tid == 0){
+			chrmsnorm(scnorm, cw.mtp_hout, &lw->lat_prenorm, d, ai->rmsnormε);
+			chrmsnorm(xnorm, cw.mtp_hout, &lw->rmsattweight, d, ai->rmsnormε);
+		}
+		barriersync(tid, nactive, sense, nil, &m->syncnorm);
+		chattnpar(s, ai, lw, 0, pos, xnorm, u, tid, nactive, sense);
+		if(tid == 0){
+			int j;
+			for(j = 0; j < d; j++)
+				cw.mtp_hout[j] += u[j];
+			chrmsnorm(xnorm, cw.mtp_hout, &lw->rmsffnweight, d, ai->rmsnormε);
+		}
+		barriersync(tid, nactive, sense, nil, &m->syncnorm);
+		chmoepar(ai, lw, scnorm, xnorm, u, tid, nactive, sense);
+		if(tid == 0){
+			int j;
+			for(j = 0; j < d; j++)
+				cw.mtp_hout[j] += u[j];
+			chrmsnorm(xnorm, cw.mtp_hout, &ai->mtp_norm, d, ai->rmsnormε);
+		}
+		barriersync(tid, nactive, sense, nil, &m->syncnorm);
+		return;
+	}
 
 	for(t = 0; t < cw.ntokens; t++){
 		u32int tok = cw.tokens[t];
@@ -1949,6 +1998,18 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 			gpuchonkcls(sid, logitsout);
 			pool.wall.gpucls += nsec() - w0;
 			pool.wall.bytesgpucls += tbytes(&ai->wcls);
+			if(ai->mtp_nlayers > 0 && ai->mtp_layers != nil){
+				if(s->ch_mtpwr == nil)
+					s->ch_mtpwr = malloc((ulong)ai->nresiduals * d * sizeof(float));
+				if(s->ch_mtph == nil)
+					s->ch_mtph = malloc((ulong)d * sizeof(float));
+				if(s->ch_mtpwr != nil && s->ch_mtph != nil){
+					gpuchonkreadwr(sid, s->ch_mtpwr);
+					chwrread(s->ch_mtph, s->ch_mtpwr, &ai->wr_readout, (int)ai->nresiduals, d);
+					chrmsnorm(s->ch_mtph, s->ch_mtph, &ai->rmsfinalweight, d, ai->rmsnormε);
+					s->ch_mtph_valid = 1;
+				}
+			}
 		}
 	}
 	{
@@ -1996,6 +2057,125 @@ chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *
 	for(i = 1; i < nactive; i++)
 		mwait(&pool.donegen[i], targetgen);
 	pool.taskmode = TASK_FORWARD;
+	return 0;
+}
+
+static void
+chonkmtpstateinit(AISession *s, int needseq)
+{
+	AI *ai = s->ai;
+	int hd = (int)ai->dhead, idxd = (int)ai->dsa_dhead;
+	int cap;
+
+	if(s->ch_mtpcapseq >= needseq)
+		return;
+	cap = s->ch_mtpcapseq ? s->ch_mtpcapseq * 2 : 512;
+	while(cap < needseq)
+		cap *= 2;
+	if(s->ch_mtpkcache != nil){
+		float *nk = calloc((ulong)cap * hd, sizeof(float));
+		float *nv = calloc((ulong)cap * hd, sizeof(float));
+		float *ni = calloc((ulong)cap * idxd, sizeof(float));
+		if(nk == nil || nv == nil || ni == nil)
+			sysfatal("chonkmtpstateinit: oom");
+		memmove(nk, s->ch_mtpkcache, (ulong)s->ch_mtpcapseq * hd * sizeof(float));
+		memmove(nv, s->ch_mtpvcache, (ulong)s->ch_mtpcapseq * hd * sizeof(float));
+		memmove(ni, s->ch_mtpidxcache, (ulong)s->ch_mtpcapseq * idxd * sizeof(float));
+		free(s->ch_mtpkcache); free(s->ch_mtpvcache); free(s->ch_mtpidxcache);
+		s->ch_mtpkcache = nk; s->ch_mtpvcache = nv; s->ch_mtpidxcache = ni;
+	} else {
+		s->ch_mtpkcache = calloc((ulong)cap * hd, sizeof(float));
+		s->ch_mtpvcache = calloc((ulong)cap * hd, sizeof(float));
+		s->ch_mtpidxcache = calloc((ulong)cap * idxd, sizeof(float));
+		if(s->ch_mtpkcache == nil || s->ch_mtpvcache == nil || s->ch_mtpidxcache == nil)
+			sysfatal("chonkmtpstateinit: oom");
+	}
+	s->ch_mtpcapseq = cap;
+}
+
+int
+chonkmtpstep(AISession *s, u32int tok0, int k, u32int *drafts, int *ndraftout)
+{
+	AI *ai = s->ai;
+	int d = (int)ai->dmodel, nv = (int)ai->nvocab;
+	int nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
+	AISession ms;
+	int j, i, sense;
+	u32int curtok = tok0, targetgen;
+	float *hcur, *hnext;
+
+	if(ndraftout != nil)
+		*ndraftout = 0;
+	if(ai->mtp_nlayers == 0 || ai->mtp_layers == nil || !s->ch_mtph_valid || s->ch_mtph == nil || k <= 0)
+		return 0;
+
+	chonkbufinit(ai, nactive);
+	chonkmtpstateinit(s, (int)s->pos + k + 1);
+	if(cw.mtp_cat == nil){
+		cw.mtp_cat = malloc((ulong)2 * d * sizeof(float));
+		cw.mtp_logits = malloc((ulong)nv * sizeof(float));
+		if(cw.mtp_cat == nil || cw.mtp_logits == nil)
+			sysfatal("chonkmtpstep: oom");
+	}
+	hcur = malloc((ulong)d * sizeof(float));
+	hnext = malloc((ulong)d * sizeof(float));
+	if(hcur == nil || hnext == nil)
+		sysfatal("chonkmtpstep: oom");
+	memmove(hcur, s->ch_mtph, (ulong)d * sizeof(float));
+
+	ms = *s;
+	ms.ch_kcache = s->ch_mtpkcache;
+	ms.ch_vcache = s->ch_mtpvcache;
+	ms.ch_idxcache = s->ch_mtpidxcache;
+	ms.ch_capseq = s->ch_mtpcapseq;
+
+	for(j = 0; j < k; j++){
+		int best = 0;
+		float bestv;
+		cw.s = &ms;
+		cw.mtpmode = 1;
+		cw.mtp_tok = curtok;
+		cw.mtp_pos = (int)s->pos + j;
+		cw.mtp_hin = hcur;
+		cw.mtp_hout = hnext;
+
+		pool.taskmode = TASK_CHONK;
+		pool.nactive = nactive;
+		coherence();
+		targetgen = pool.taskgen + 1;
+		pool.taskgen = targetgen;
+		sense = pool.bar.releasesense;
+		chonksteppar(0, nactive, &sense);
+		for(i = 1; i < nactive; i++)
+			mwait(&pool.donegen[i], targetgen);
+		pool.taskmode = TASK_FORWARD;
+		cw.mtpmode = 0;
+
+#ifdef USE_GPU
+		if(gpuchonkready())
+			gpuchonkclsv(cw.xnorm, cw.mtp_logits);
+		else
+#endif
+		{
+			Tensor ot = tensorvec(cw.mtp_logits, F32, nv);
+			Tensor xt = tensorvec(cw.xnorm, F32, d);
+			gemv(&ot, &ai->wcls, &xt);
+		}
+		bestv = cw.mtp_logits[0];
+		for(i = 1; i < nv; i++){
+			if(cw.mtp_logits[i] > bestv){
+				bestv = cw.mtp_logits[i];
+				best = i;
+			}
+		}
+		drafts[j] = (u32int)best;
+		curtok = (u32int)best;
+		memmove(hcur, hnext, (ulong)d * sizeof(float));
+	}
+	free(hcur);
+	free(hnext);
+	if(ndraftout != nil)
+		*ndraftout = k;
 	return 0;
 }
 

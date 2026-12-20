@@ -544,7 +544,7 @@ aiprefillchunk(AISession *s, u32int *tokens, int ntokens)
 	s->mtp_qtail = 0;
 	s->mtp_has_pending = 0;
 
-	if(ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid && s->mtp_h != nil){
+	if(ai->arch != ACHONK && ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid && s->mtp_h != nil){
 		prevh = malloc((ulong)hdim * sizeof(float));
 		if(prevh != nil)
 			memmove(prevh, s->mtp_h, (ulong)hdim * sizeof(float));
@@ -553,7 +553,7 @@ aiprefillchunk(AISession *s, u32int *tokens, int ntokens)
 		free(prevh);
 		return -1;
 	}
-	if(ai->mtp_nlayers > 0 && s->mtp_k > 0){
+	if(ai->arch != ACHONK && ai->mtp_nlayers > 0 && s->mtp_k > 0){
 		mtpchunk = (ai->hccount > 0 && MOE_CHUNK / (int)ai->hccount < MTP_CHUNK)
 			? (MOE_CHUNK / (int)ai->hccount) : MTP_CHUNK;
 		hsrc = (ai->arch == AQWEN4) ? (float*)s->state.hcx.data : (float*)s->state.xb.data;
@@ -1141,7 +1141,8 @@ aistep(AISession *s)
 		return (vlong)s->mtp_queue[s->mtp_qhead++];
 
 	usedflash = (s->mtp_k > 0 && dflashready(s));
-	usemtp = (!usedflash && ai->mtp_nlayers > 0 && s->mtp_k > 0 && s->mtp_h_valid);
+	usemtp = (!usedflash && ai->mtp_nlayers > 0 && s->mtp_k > 0 &&
+		(ai->arch == ACHONK ? s->ch_mtph_valid : s->mtp_h_valid));
 	usespec = usedflash || usemtp;
 	tok[0] = s->mtp_has_pending ? s->mtp_pending_tok : aisample(s);
 	s->mtp_has_pending = 0;
@@ -1152,7 +1153,7 @@ aistep(AISession *s)
 	else if(ai->thinkstart > 0 && tok[0] == ai->thinkstart)
 		s->inthink = 1;
 	rephistpush(s, tok[0]);
-	if(usemtp && indraftgap(ai, s->draftvocab, tok[0]))
+	if(usemtp && ai->arch != ACHONK && indraftgap(ai, s->draftvocab, tok[0]))
 		s->mtpbypass = 1;
 
 	k = usespec ? s->mtp_k : 0;
@@ -1162,6 +1163,41 @@ aistep(AISession *s)
 		k = MTP_MAX_DRAFT;
 	if((int)(s->pos + 1 + k) > (int)ai->maxseq)
 		k = (int)ai->maxseq - (int)s->pos - 1;
+	if(ai->arch == ACHONK && usemtp && k > 0){
+		int j, acc = 0;
+		u32int nexttok;
+		ndraft = 0;
+		if(chonkmtpstep(s, tok[0], k, tok + 1, &ndraft) < 0)
+			return -1;
+		for(j = 0; j < ndraft + 1; j++){
+			if(aiforward(s, &tok[j], 1, s->pos) == nil)
+				return -1;
+			tokhistpush(s, s->pos, tok[j]);
+			s->pos++;
+			nexttok = aisample(s);
+			if(j < ndraft){
+				s->mtp_drafted_pos[j]++;
+				if(nexttok == tok[j + 1]){
+					s->mtp_accepted_pos[j]++;
+					acc++;
+					if(nexttok == ai->eos || nexttok == ai->imend)
+						break;
+					rephistpush(s, nexttok);
+					if(s->mtp_qtail < nelem(s->mtp_queue))
+						s->mtp_queue[s->mtp_qtail++] = nexttok;
+					continue;
+				}
+			}
+			s->mtp_pending_tok = nexttok;
+			s->mtp_has_pending = 1;
+			break;
+		}
+		if(ndraft > 0){
+			s->mtp_drafted += ndraft;
+			s->mtp_accepted += acc;
+		}
+		return (vlong)tok[0];
+	}
 	if(k <= 0){
 		if(aiforward(s, &tok[0], 1, s->pos) == nil)
 			return -1;

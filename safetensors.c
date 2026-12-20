@@ -580,6 +580,40 @@ achonkpattern(JSONEl *o)
 }
 
 static void
+achonkmtp(JSONEl *o)
+{
+	JSONEl *e;
+
+	for(e = o->val->first; e != nil; e = e->next){
+		if(strcmp(e->name, "n_layers") == 0){
+			jsonexpecttype(e, JSONNumber);
+			ai.mtp_nlayers = (u32int)e->val->n;
+		} else if(strcmp(e->name, "depth") == 0){
+			jsonexpecttype(e, JSONNumber);
+		} else if(strcmp(e->name, "is_moe") == 0){
+			jsonexpecttype(e, JSONBool);
+			expect(e->val->n != 0.0, "achonk mtp: is_moe must be true");
+		} else if(strcmp(e->name, "shortcut_moe") == 0){
+			jsonexpecttype(e, JSONBool);
+			expect(e->val->n != 0.0, "achonk mtp: shortcut_moe must be true");
+		} else if(strcmp(e->name, "nope") == 0){
+			jsonexpecttype(e, JSONString);
+			expect(strcmp(e->val->s, "nope") == 0, "achonk mtp: unsupported nope");
+		} else if(strcmp(e->name, "target_activation_layers") == 0 ||
+		          strcmp(e->name, "norm_strategy") == 0){
+			jsonexpecttype(e, JSONString);
+		} else if(strcmp(e->name, "ragged_attention") == 0 ||
+		          strcmp(e->name, "dspark") == 0){
+			expect(e->val == nil || e->val->t == JSONNull, "achonk mtp: %s must be null", e->name);
+		} else if(strcmp(e->name, "dsa") == 0){
+			jsonexpecttype(e, JSONObject);
+		} else
+			sysfatal("unrecognized key in params.json mtp: %s", e->name);
+	}
+	expect(ai.mtp_nlayers == 1, "achonk mtp: expected n_layers == 1, got %ud", ai.mtp_nlayers);
+}
+
+static void
 achonkparamkey(JSONEl *e)
 {
 	if(strcmp(e->name, "dim") == 0)                  { jsonexpecttype(e, JSONNumber); ai.dmodel = (u32int)e->val->n; }
@@ -612,7 +646,8 @@ achonkparamkey(JSONEl *e)
 	else if(strcmp(e->name, "ssmax_scaling") == 0 || strcmp(e->name, "lerope") == 0 ||
 	         strcmp(e->name, "unemb_logits_in_fp32") == 0)
 		jsonexpecttype(e, JSONBool);
-	else if(strcmp(e->name, "vision_encoder") == 0 || strcmp(e->name, "mtp") == 0 ||
+	else if(strcmp(e->name, "mtp") == 0)             { jsonexpecttype(e, JSONObject); achonkmtp(e); }
+	else if(strcmp(e->name, "vision_encoder") == 0 ||
 	         strcmp(e->name, "quantization") == 0 || strcmp(e->name, "converted") == 0)
 		jsonexpecttype(e, JSONObject);
 	else
@@ -1747,7 +1782,8 @@ hasany(char *s, char **pats, int n)
 static int
 ismtplayer(char *name)
 {
-	return strncmp(name, "mtp.layers.", 11) == 0 || strstr(name, ".mtp.layers.") != nil;
+	return strncmp(name, "mtp.layers.", 11) == 0 || strncmp(name, "mtp_layers.", 11) == 0 ||
+		strstr(name, ".mtp.layers.") != nil;
 }
 
 static int
@@ -2696,6 +2732,50 @@ achonklayerplan(u32int layer, int emit)
 }
 
 static void
+achonkmtpplan(int emit)
+{
+	u32int e;
+
+	/* Header tensors: exact order expected by loader.c achonkmtp sidecar read. */
+	planbyname(emit, -1, "mtp_norm_e.weight");
+	planbyname(emit, -1, "mtp_norm_h.weight");
+	planbyname(emit, -1, "mtp_linear.weight");
+	planbyname(emit, -1, "mtp_norm.weight");
+
+	/* mtp_layers.0: DSA attention + shortcut MXFP4 MoE, no wide-residual ports. */
+	planbyname(emit, 0, "mtp_layers.0.attention_norm.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.wq.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.wk.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.wv.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.wo.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.indexer.k_norm.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.indexer.k_norm.bias");
+	planbyname(emit, 0, "mtp_layers.0.attention.indexer.q_input_norm.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.indexer.q_input_norm.bias");
+	planbyname(emit, 0, "mtp_layers.0.attention.indexer.weights_proj.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.indexer.wk.weight");
+	planbyname(emit, 0, "mtp_layers.0.attention.indexer.wq_b.weight");
+
+	planbyname(emit, 0, "mtp_layers.0.ffn_norm.weight");
+	planbyname(emit, 0, "mtp_layers.0.shortcut_moe_pre_norm.weight");
+	planbyname(emit, 0, "mtp_layers.0.gate.weight");
+	planbyname(emit, 0, "mtp_layers.0.router_biases");
+	planbyname(emit, 0, "mtp_layers.0.routed_expert_down_proj.weight");
+	planbyname(emit, 0, "mtp_layers.0.routed_expert_norm.weight");
+	planbyname(emit, 0, "mtp_layers.0.routed_expert_up_proj.weight");
+	for(e = 0; e < ai.nexperts; e++){
+		achonkpushpair(emit, 0,
+			"mtp_layers.%ud.experts.%ud.w1.weight",
+			"mtp_layers.%ud.experts.%ud.w1.weight_scale", 0, e);
+		achonkpushpair(emit, 0,
+			"mtp_layers.%ud.experts.%ud.w2.weight",
+			"mtp_layers.%ud.experts.%ud.w2.weight_scale", 0, e);
+	}
+	planbyname(emit, 0, "mtp_layers.0.shared_experts.w1.weight");
+	planbyname(emit, 0, "mtp_layers.0.shared_experts.w2.weight");
+}
+
+static void
 achonkmodelplan(int emit)
 {
 	u32int layer;
@@ -2725,6 +2805,20 @@ achonkmodelplan(int emit)
 			emitall(&outb);
 			free(epool.jobs);
 			memset(&epool, 0, sizeof(epool));
+		}
+	}
+	if(mtpsidecar != nil && ai.mtp_nlayers > 0){
+		if(emit){
+			print("emitting ACHONK MTP sidecar...\n");
+			memset(&epool, 0, sizeof(epool));
+		}
+		achonkmtpplan(emit);
+		if(emit){
+			mtpoutb.fd = mtpoutfd;
+			emitall(&mtpoutb);
+			free(epool.jobs);
+			memset(&epool, 0, sizeof(epool));
+			print("ACHONK MTP sidecar done!\n");
 		}
 	}
 	if(!emit)

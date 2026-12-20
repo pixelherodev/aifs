@@ -400,11 +400,15 @@ struct AISession {
 	int gpusessid;
 	int maxseq;
 
-	/* ACHONK step-1 CPU-only session state (allocated lazily in chonk.c). */
+	/* ACHONK session state (allocated lazily in chonk.c). */
 	float *ch_kcache, *ch_vcache, *ch_idxcache;
 	float *ch_gdpstate, *ch_gdpconv;
 	float *ch_wrstreams;
 	int ch_capseq;
+	float *ch_mtpkcache, *ch_mtpvcache, *ch_mtpidxcache;
+	int ch_mtpcapseq;
+	float *ch_mtph, *ch_mtpwr;
+	int ch_mtph_valid;
 };
 
 struct AISessionSnapshot {

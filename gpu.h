@@ -225,6 +225,8 @@ int gpuchonkmoeseed(int layer, int eid, void *w1ptr, void *w2ptr);
 void gpuchonkmoepost(int sessid, int layer, float *latsum);
 void gpuchonkmoestats(long long *hits, long long *total, int *used, int *cap, long long *bytes);
 void gpuchonkcls(int sessid, float *logitsout);
+void gpuchonkreadwr(int sessid, float *wrout);
+void gpuchonkclsv(float *hn, float *logitsout);
 int gpuchonkpfinit(int maxb);
 void gpuchonkpfstart(int sessid, float *embeds, int nt, int needpos);
 void gpuchonkpfattn(int sessid, int layer, int pos0, int nt);

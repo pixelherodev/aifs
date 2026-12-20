@@ -68,6 +68,7 @@ void chonksnapdims(AI *ai, int pos, vlong *wrbytes, vlong *stbytes, vlong *cvbyt
 int chonksnapsave(AISession *s, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf);
 int chonksnaprestore(AISession *s, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf);
 int chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout);
+int chonkmtpstep(AISession *s, u32int tok0, int k, u32int *drafts, int *ndraftout);
 void chonksteppar(int tid, int nactive, int *localsense);
 
 /* Thread Pool & Parallel Execution */

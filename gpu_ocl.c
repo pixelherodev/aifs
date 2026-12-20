@@ -8418,6 +8418,34 @@ gpuchonkcls(int sessid, float *logitsout)
 	pthread_mutex_unlock(&gpulock);
 }
 
+void
+gpuchonkreadwr(int sessid, float *wrout)
+{
+	ChonkSess *cs;
+	size_t nb;
+
+	if(!chready || sessid < 0 || sessid >= MAXCHONKSESS || wrout == NULL)
+		return;
+	pthread_mutex_lock(&gpulock);
+	cs = &chsess[sessid];
+	nb = (size_t)chcfg.nres * (size_t)chcfg.dmodel * sizeof(float);
+	clread(cs->wrstreams, CL_TRUE, 0, nb, wrout, "ch wr read");
+	pthread_mutex_unlock(&gpulock);
+}
+
+void
+gpuchonkclsv(float *hn, float *logitsout)
+{
+	if(!chready || hn == NULL || logitsout == NULL)
+		return;
+	pthread_mutex_lock(&gpulock);
+	clwrite(ch_xnorm, CL_FALSE, 0, (size_t)chcfg.dmodel * sizeof(float), hn, "ch clsv write");
+	ch_xrht_src = NULL;
+	chgemv(ch_logits, chcfg.wcls, ch_xnorm, chcfg.nvocab, chcfg.dmodel);
+	clread(ch_logits, CL_TRUE, 0, (size_t)chcfg.nvocab * sizeof(float), logitsout, "ch clsv read");
+	pthread_mutex_unlock(&gpulock);
+}
+
 static void
 chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 {

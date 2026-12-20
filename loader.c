@@ -624,11 +624,11 @@ aichonkreadconn(Tensor *read, Tensor *write, Tensor *retain)
  * Step 1 is CPU-only: every tensor reads unsharded (SHARD_NONE), no GPU upload.
  */
 static int
-aichonklayerread(AI *ai, int layer, int is_moe, LayerWeights *lw)
+aichonklayerread(AI *ai, int layer, int ismtp, int is_moe, LayerWeights *lw)
 {
 	int e;
 
-	lw->type = ai->layer_types[layer];
+	lw->type = ismtp ? LAYER_FULL_ATTN : ai->layer_types[layer];
 
 	if(lw->type != LAYER_DENSE_FFN){
 		if(streamreadtensor(&lw->rmsattweight, SHARD_NONE) < 0)
@@ -668,7 +668,7 @@ aichonklayerread(AI *ai, int layer, int is_moe, LayerWeights *lw)
 			if(readspecs(attn, nelem(attn)) < 0)
 				return -1;
 		}
-		if(aichonkreadconn(&lw->wr_aread, &lw->wr_awrite, &lw->wr_aretain) < 0)
+		if(!ismtp && aichonkreadconn(&lw->wr_aread, &lw->wr_awrite, &lw->wr_aretain) < 0)
 			return -1;
 	}
 
@@ -679,9 +679,11 @@ aichonklayerread(AI *ai, int layer, int is_moe, LayerWeights *lw)
 	if(streamreadtensor(&lw->rmsffnweight, SHARD_NONE) < 0)
 		return -1;
 	if(is_moe){
+		if(streamreadtensor(&lw->lat_prenorm, SHARD_NONE) < 0)
+			return -1;
+		if(!ismtp && streamreadtensor(&lw->lat_reader, SHARD_NONE) < 0)
+			return -1;
 		TensorSpec pre[] = {
-			{ &lw->lat_prenorm, SHARD_NONE },
-			{ &lw->lat_reader,  SHARD_NONE },
 			{ &lw->gate,        SHARD_NONE },
 			{ &lw->lat_biases,  SHARD_NONE },
 			{ &lw->lat_down,    SHARD_NONE },
@@ -736,6 +738,8 @@ aichonklayerread(AI *ai, int layer, int is_moe, LayerWeights *lw)
 			return -1;
 	}
 
+	if(ismtp)
+		return 0;
 	return aichonkreadconn(&lw->wr_fread, &lw->wr_fwrite, &lw->wr_fretain);
 }
 
@@ -743,7 +747,7 @@ static int
 layerread(AI *ai, int layer, int ismtp, int type, int is_moe, int hasbias, int hasqknorm, LayerWeights *lw)
 {
 	if(ai->arch == ACHONK)
-		return aichonklayerread(ai, layer, is_moe, lw);
+		return aichonklayerread(ai, layer, ismtp, is_moe, lw);
 	lw->type = type;
 	if(!ismtp && ai->arch == AQWEN4 && ai->layerple[layer]){
 		TensorSpec ple[] = {
@@ -1348,7 +1352,7 @@ loadslabs(AI *ai, vlong fsz, vlong vsz)
 	slabcap = (fsz / nshards) + (fsz / nshards) / 4 + 64 * 1024 * 1024;
 #ifdef PLAN9PORT
 	if(loadctx.mmapbase != nil && ai->arch == ACHONK)
-		slabcap = 64 * 1024 * 1024;
+		slabcap = (mtpsidecarsz / nshards) + (mtpsidecarsz / nshards) / 4 + 64 * 1024 * 1024;
 #endif
 	slabcap = (slabcap + SLABALIGN - 1) & ~(vlong)(SLABALIGN - 1);
 	raw = (uintptr)sbrk((vlong)nshards * slabcap + SLABALIGN);
@@ -1711,6 +1715,15 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 					ai->mtpfcembed.rows, ai->mtpfchidden.rows, ai->dmodel);
 				return -1;
 			}
+		} else if(ai->arch == ACHONK){
+			TensorSpec mtphdr[] = {
+				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
+				{ &ai->mtp_pre_fc_norm_hidden, SHARD_NONE },
+				{ &ai->mtp_fc,                 SHARD_NONE },
+				{ &ai->mtp_norm,               SHARD_NONE },
+			};
+			if(readspecs(mtphdr, nelem(mtphdr)) < 0)
+				return -1;
 		} else {
 			TensorSpec mtphdr[] = {
 				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
