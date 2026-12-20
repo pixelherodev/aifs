@@ -153,15 +153,24 @@ chlayernorm(float *out, float *in, Tensor *w, Tensor *b, int n, float eps)
 static void
 chclampedrelu2(float *x, int n, float clamp)
 {
+	float invclamp = 1.0f / clamp;
 	int i;
 
 	for(i = 0; i < n; i++){
-		float v = x[i];
+		float v = x[i], u, u2, num, den, c;
 		if(v <= 0.0f){
 			x[i] = 0.0f;
 			continue;
 		}
-		float c = clamp * tanhf(v / clamp);
+		u = v * invclamp;
+		if(u >= 4.0f){
+			c = clamp;
+		} else {
+			u2 = u * u;
+			num = u * (135135.0f + u2 * (17325.0f + u2 * (378.0f + u2)));
+			den = 135135.0f + u2 * (62370.0f + u2 * (3150.0f + 28.0f * u2));
+			c = clamp * (num / den);
+		}
 		c = bf16f(f16bf(c));
 		x[i] = (c > 0.0f) ? c * c : 0.0f;
 	}
@@ -858,7 +867,8 @@ chmxfp4quantx_off(schar *xq, int *xsum, float *xs, float *x, int r0, int n)
 		for(j = 0; j < 4; j++){
 			int sm = 0;
 			for(m = 0; m < 4; m++){
-				int q = (int)lrintf(xb[j * 4 + m] * invd);
+				float t = xb[j * 4 + m] * invd;
+				int q = (int)(t + (t >= 0.0f ? 0.5f : -0.5f));
 				if(q > 127) q = 127;
 				if(q < -127) q = -127;
 				xa[j * 4 + m] = (schar)q;
@@ -869,7 +879,8 @@ chmxfp4quantx_off(schar *xq, int *xsum, float *xs, float *x, int r0, int n)
 		for(j = 0; j < 4; j++){
 			int sm = 0;
 			for(m = 0; m < 4; m++){
-				int q = (int)lrintf(xb[16 + j * 4 + m] * invd);
+				float t = xb[16 + j * 4 + m] * invd;
+				int q = (int)(t + (t >= 0.0f ? 0.5f : -0.5f));
 				if(q > 127) q = 127;
 				if(q < -127) q = -127;
 				xbp[j * 4 + m] = (schar)q;

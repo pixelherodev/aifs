@@ -223,12 +223,14 @@ moegroupexperts(AISession *s)
 static void
 moeroutergroup(void)
 {
+	pool.moecoldnext = 0;
 	moegroupexperts(pool.session);
 }
 
 static void
 moerouterreduction(void)
 {
+	pool.moecoldnext = 0;
 	moeroutertopk(0, 1);
 	moeroutergroup();
 }
@@ -364,8 +366,11 @@ moew13(MoeCtx *c)
 		int tot = st->moe_nu * nrt;
 		int idx, rt, r0, r1;
 		uchar *q8dst = c->w2fused ? st->w2q8 : nil;
-		for(idx = c->tid; idx < tot; idx += c->nactive){
+		for(;;){
 			Tensor ew1s, ew3s;
+			idx = (int)ainc(&pool.moecoldnext) - 1;
+			if(idx >= tot)
+				break;
 			u = idx / nrt;
 			rt = idx % nrt;
 			r0 = rt * step;

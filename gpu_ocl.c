@@ -7218,7 +7218,7 @@ static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk
 static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn;
 static cl_kernel chk_rht32_q8_b, chk_gemm_q8k64, chk_gemm_bf16, chk_gemm_f32;
 static cl_kernel chk_wr_init_b, chk_wr_read_rms_b, chk_wr_write_b, chk_rmsnorm_b;
-static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
+static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_onorm_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
 static int chready;
 
 static int chpf_maxb;
@@ -7333,6 +7333,7 @@ chbuildprog(void)
 	CHK(chk_rmsnorm_b, "ch_rmsnorm_b");
 	CHK(chk_conv1d_qkv_pf, "ch_conv1d_qkv_pf");
 	CHK(chk_gdp_pf, "ch_gdp_pf");
+	CHK(chk_gdp_onorm_pf, "ch_gdp_onorm_pf");
 	CHK(chk_layernorm_b, "ch_layernorm_b");
 	CHK(chk_dsa_score_off, "ch_dsa_score_off");
 	CHK(chk_attn_off, "ch_attn_step_off");
@@ -8193,7 +8194,7 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 			chp_xcols = cols;
 		}
 		{
-			size_t bl[2] = { 64, 1 }, bg[2] = { (size_t)nrg * 64, (size_t)((nt + 15) >> 4) };
+			size_t bl[2] = { 64, 1 }, bg[2] = { (size_t)((nrg + 3) >> 2) * 64, (size_t)((nt + 31) >> 5) };
 			err = clSetKernelArg(chk_gemm_q8k64, 0, sizeof(cl_mem), &out);
 			err |= clSetKernelArg(chk_gemm_q8k64, 1, sizeof(cl_mem), &w);
 			err |= clSetKernelArg(chk_gemm_q8k64, 2, sizeof(cl_mem), &chp_xqs);
@@ -8437,7 +8438,8 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 		cl_mem am = chmem(lc->gdp_alog), dm = chmem(lc->gdp_dtbias), om = chmem(lc->gdp_onorm);
 		int af = chf32(lc->gdp_alog), df = chf32(lc->gdp_dtbias), of = chf32(lc->gdp_onorm);
 		size_t cgsz = (size_t)cdim;
-		size_t lsz = 128, gsz = (size_t)chcfg.gdp_nv * 128;
+		size_t lsz[2] = { 128, 1 }, gsz[2] = { (size_t)((chcfg.gdp_dv + 7) >> 3) * 128, (size_t)chcfg.gdp_nv };
+		size_t onl[2] = { 64, 1 }, ong[2] = { (size_t)((chcfg.gdp_nv + 3) >> 2) * 64, (size_t)nt };
 
 		chgemm(chp_gq, lc->gdp_wq, chp_xnorm, qdim, chcfg.dmodel, nt);
 		chgemm(chp_gk, lc->gdp_wk, chp_xnorm, kdim, chcfg.dmodel, nt);
@@ -8476,17 +8478,24 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 		err |= clSetKernelArg(chk_gdp_pf, 9, sizeof(int), &af);
 		err |= clSetKernelArg(chk_gdp_pf, 10, sizeof(cl_mem), &dm);
 		err |= clSetKernelArg(chk_gdp_pf, 11, sizeof(int), &df);
-		err |= clSetKernelArg(chk_gdp_pf, 12, sizeof(cl_mem), &om);
-		err |= clSetKernelArg(chk_gdp_pf, 13, sizeof(int), &of);
-		err |= clSetKernelArg(chk_gdp_pf, 14, sizeof(int), &chcfg.gdp_nv);
-		err |= clSetKernelArg(chk_gdp_pf, 15, sizeof(int), &chcfg.gdp_dk);
-		err |= clSetKernelArg(chk_gdp_pf, 16, sizeof(int), &chcfg.gdp_dv);
-		err |= clSetKernelArg(chk_gdp_pf, 17, sizeof(int), &chcfg.gdp_nh);
-		err |= clSetKernelArg(chk_gdp_pf, 18, sizeof(float), &chcfg.rmsnormeps);
-		err |= clSetKernelArg(chk_gdp_pf, 19, sizeof(int), &nt);
+		err |= clSetKernelArg(chk_gdp_pf, 12, sizeof(int), &chcfg.gdp_nv);
+		err |= clSetKernelArg(chk_gdp_pf, 13, sizeof(int), &chcfg.gdp_dk);
+		err |= clSetKernelArg(chk_gdp_pf, 14, sizeof(int), &chcfg.gdp_dv);
+		err |= clSetKernelArg(chk_gdp_pf, 15, sizeof(int), &chcfg.gdp_nh);
+		err |= clSetKernelArg(chk_gdp_pf, 16, sizeof(int), &nt);
 		if(err == CL_SUCCESS)
-			err = chenqprof(CHP_GDP, chk_gdp_pf, 1, &gsz, &lsz);
+			err = chenqprof(CHP_GDP, chk_gdp_pf, 2, gsz, lsz);
 		if(err != CL_SUCCESS) gpuwarn("chpf gdp", err);
+		err = clSetKernelArg(chk_gdp_onorm_pf, 0, sizeof(cl_mem), &chp_gy);
+		err |= clSetKernelArg(chk_gdp_onorm_pf, 1, sizeof(cl_mem), &om);
+		err |= clSetKernelArg(chk_gdp_onorm_pf, 2, sizeof(int), &of);
+		err |= clSetKernelArg(chk_gdp_onorm_pf, 3, sizeof(int), &chcfg.gdp_nv);
+		err |= clSetKernelArg(chk_gdp_onorm_pf, 4, sizeof(int), &chcfg.gdp_dv);
+		err |= clSetKernelArg(chk_gdp_onorm_pf, 5, sizeof(float), &chcfg.rmsnormeps);
+		err |= clSetKernelArg(chk_gdp_onorm_pf, 6, sizeof(int), &nt);
+		if(err == CL_SUCCESS)
+			err = chenqprof(CHP_GDP, chk_gdp_onorm_pf, 2, ong, onl);
+		if(err != CL_SUCCESS) gpuwarn("chpf gdp onorm", err);
 		chgemm(chp_u, lc->gdp_wo, chp_gy, chcfg.dmodel, odim, nt);
 		clReleaseMemObject(cqv); clReleaseMemObject(cst);
 	} else {
