@@ -604,7 +604,7 @@ aiprefill(AISession *s, u32int *tokens, int ntokens)
 #ifdef USE_GPU
 		if(s->ai->arch == ACHONK && s->gpusessid >= 0){
 			char *pe = getenv("AIGPU_PFB");
-			maxchunk = 4096;
+			maxchunk = 8192;
 			if(pe != nil && atoi(pe) >= 256)
 				maxchunk = atoi(pe);
 			if(maxchunk > 8192)

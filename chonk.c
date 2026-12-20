@@ -1555,7 +1555,7 @@ static int
 chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 {
 	enum { CHPFB_MAX = 8192 };
-	int chpfb = 1024;
+	int chpfb = CHPFB_MAX;
 	AI *ai = s->ai;
 	int d = (int)ai->dmodel, ne = (int)ai->nexperts;
 	int topk = (int)ai->nexperts_used;
@@ -1571,6 +1571,9 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 	if(pe != nil && atoi(pe) >= 256){
 		chpfb = atoi(pe);
 		if(chpfb > CHPFB_MAX) chpfb = CHPFB_MAX;
+	} else if(ntokens < chpfb){
+		chpfb = (ntokens + 63) & ~63;
+		if(chpfb < 256) chpfb = 256;
 	}
 	if(gpuchonkpfinit(chpfb) < 0)
 		return -1;
@@ -1800,7 +1803,6 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 			gpuchonkpfmoesync();
 		gpuchonkpfend(sid, nt);
 	}
-	gpuchonkpffree();
 	return 0;
 }
 
@@ -1819,6 +1821,7 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 	if(ntokens >= 4 && logitsout != nil){
 		if(chonkgpuprefill(s, tokens, ntokens - 1, startpos) < 0)
 			return -1;
+		gpuchonkpffree();
 		tokens += ntokens - 1;
 		startpos += (u32int)(ntokens - 1);
 		ntokens = 1;
