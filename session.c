@@ -224,6 +224,7 @@ aisessionreset(AISession *s)
 void
 aisessionfree(AISession *s)
 {
+	chonkfree(s);
 	if(s->gpusessid > 0 && gpu.sessfree != nil)
 		gpu.sessfree(s);
 }

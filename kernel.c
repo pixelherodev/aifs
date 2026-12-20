@@ -277,6 +277,58 @@ cgemvd25hk64(Tensor *out, Tensor *w, Tensor *x)
 	v3cgemv(out, w, x, 6, 336, d25hk64dot);
 }
 
+/*
+ * Contiguous MXFP4 GEMV (audit/chonk-impl-notes.md Item 1):
+ *   codes[rows * (cols/2)] followed by scales[rows * (cols/32)].
+ *   Each byte packs even col in bits 3:0, odd col in bits 7:4 (OCP E2M1).
+ *   Each UE8M0 scale byte covers 32 contiguous cols: 2^(e - 127).
+ */
+static float mxfp4lut[16] = {
+	 0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+	-0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+void
+cgemvmxfp4(Tensor *out, Tensor *w, Tensor *x)
+{
+	int rows, cols, cbytes, sbytes, r, b, j;
+	uchar *codes, *scales, *cp, *sp;
+	float *xp, *op, acc, bs, sc;
+
+	assert(out != nil && w != nil && x != nil);
+	assert(w->kind == MXFP4 && x->kind == F32 && out->kind == F32);
+	rows = w->rows;
+	cols = w->cols;
+	assert((cols & 31) == 0);
+	cbytes = cols >> 1;
+	sbytes = cols >> 5;
+	codes = (uchar*)w->data;
+	scales = codes + (vlong)rows * cbytes;
+	xp = (float*)x->data;
+	op = (float*)out->data;
+
+	for(r = 0; r < rows; r++){
+		cp = codes + (vlong)r * cbytes;
+		sp = scales + (vlong)r * sbytes;
+		acc = 0.0f;
+		for(b = 0; b < sbytes; b++){
+			u32int u;
+			uchar e = sp[b];
+			assert(e != 255);
+			u = (u32int)e << 23;
+			memmove(&sc, &u, sizeof sc);
+			bs = 0.0f;
+			for(j = 0; j < 16; j++){
+				uchar c = cp[b * 16 + j];
+				float *xb = xp + b * 32 + j * 2;
+				bs += mxfp4lut[c & 0xF] * xb[0] + mxfp4lut[c >> 4] * xb[1];
+			}
+			acc += bs * sc;
+		}
+		op[r] = acc;
+	}
+}
+
 float
 fastexpf(float x)
 {

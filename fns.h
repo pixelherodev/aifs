@@ -62,6 +62,9 @@ void gdnconv(float *qkv, float *cs, float *cw, vlong convdim, vlong r0, vlong r1
 void gdnhead(float *S, float *q, float *k, float *v, float *z, float *gnorm, float *y, vlong dk, vlong dv, float decay, float beta, float eps);
 void gdnchunk(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong dv, vlong j0, float decay, float beta);
 void copynt(void *dst, void *src, int nbytes);
+void cgemvmxfp4(Tensor *out, Tensor *w, Tensor *x);
+void chonkfree(AISession *s);
+int chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout);
 
 /* Thread Pool & Parallel Execution */
 void poolinit(int nthreads);

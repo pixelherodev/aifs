@@ -53,6 +53,7 @@ enum {
 	AQWEN3,
 	AQWEN35,
 	AQWEN4,
+	ACHONK,
 };
 
 enum {
@@ -65,12 +66,18 @@ enum {
 	Q4_K128,
 	Z7_K128,
 	D2_5H_K64,
+	MXFP4,
 	Nkind
 };
 
 enum {
 	LAYER_FULL_ATTN,
 	LAYER_LINEAR_ATTN,
+	LAYER_DENSE_FFN,	/* ACHONK: FFN-only layer, no attention block (pattern '-') */
+};
+
+enum {
+	MOERENORM_NSIGMOID = 0,	/* chonk renorm_strategy "NORMALIZED_SIGMOID" */
 };
 
 enum {
@@ -121,6 +128,23 @@ struct LayerWeights {
 	Tensor *ew1, *ew3;
 	Tensor *ew2;
 	Tensor shared_gate, sharedw1, sharedw3, shared_w2;
+
+	/* ACHONK. Checkpoint keys that map onto fields above are not re-declared:
+	 * attention_norm.weight -> rmsattweight, ffn_norm.weight -> rmsffnweight,
+	 * norm.weight -> rmsfinalweight, output.weight -> wcls, gate.weight -> gate,
+	 * ffn.ffn.w{1,2} -> w1/w2 (no w3: squared relu has no gate leg),
+	 * * layers' attention.{wq,wk,wv,wo} -> wq/wk/wv/wo. */
+	Tensor wr_aread, wr_awrite, wr_aretain;	/* attention_connection.*_logit [3] */
+	Tensor wr_fread, wr_fwrite, wr_fretain;	/* ffn_connection.*_logit [3] */
+	Tensor gdp_qconv, gdp_kconv, gdp_vconv;	/* attention.{q,k,v}_conv1d (GDP) */
+	Tensor gdp_alog, gdp_dtbias;		/* attention.decay.{A_log,dt_bias} */
+	Tensor gdp_wbeta, gdp_wdecay, gdp_wq, gdp_wk, gdp_wv;
+	Tensor gdp_wo, gdp_wogate, gdp_onorm;
+	Tensor dsa_knormw, dsa_knormb, dsa_qinw, dsa_qinb;	/* indexer norms (weight+bias) */
+	Tensor dsa_wproj, dsa_wk, dsa_wqb;
+	Tensor lat_prenorm, lat_reader, lat_biases, lat_down, lat_up, lat_norm;
+	Tensor shr_w1, shr_w2;		/* shared expert (no w3, no gate) */
+	Tensor *mxw1, *mxw2;		/* nexperts MXFP4 routed experts */
 };
 
 struct DFlashLayer {
@@ -189,6 +213,17 @@ struct AI {
 	u32int plerowbytes;
 	int plelayer;
 
+	/* ACHONK header block (v4; zero for every earlier arch). The per-sublayer
+	 * wide-residual logits are tensors, not header scalars: 72 layers x 3 logits
+	 * x 3 streams would not fit the 4096-byte header alongside the PLE arrays. */
+	u32int nresiduals;
+	u32int gdp_nqkheads, gdp_nvheads, gdp_dk, gdp_dv, gdp_convk, gdp_nhouseholder;
+	u32int dsa_topk, dsa_nheads, dsa_dhead, dsa_nope;
+	u32int moe_latentdim, moe_renorm;
+	float dsa_normeps, moe_routedscale, sqreluclamp;
+	int ch_fullidx[128], ch_gdpidx[128];
+	int ch_nfull, ch_ngdp;
+
 	char *strpool;
 	u32int *tokoff;
 	u32int *csroff;
@@ -197,6 +232,7 @@ struct AI {
 
 	Tensor tokenembeddingtable;
 	Tensor rmsfinalweight;
+	Tensor wr_readout;	/* ACHONK wide_residual_readout.read_logit [3] */
 	HyperConn hcmix;
 	Tensor wcls;
 	Tensor wclslo;
@@ -362,6 +398,12 @@ struct AISession {
 	u64int rng_state;
 	int gpusessid;
 	int maxseq;
+
+	/* ACHONK step-1 CPU-only session state (allocated lazily in chonk.c). */
+	float *ch_kcache, *ch_vcache, *ch_idxcache;
+	float *ch_gdpstate, *ch_gdpconv;
+	float *ch_wrstreams;
+	int ch_capseq;
 };
 
 struct AISessionSnapshot {
@@ -404,11 +446,19 @@ enum {
 	PRETOK_LETTERSM      = (1<<9),
 	PRETOK_PUNCTM        = (1<<10),
 	PRETOK_IGNORE_MERGES = (1<<11),
+	PRETOK_RAWBYTE      = (1<<12),	/* tekken: vocab[0..255] are raw bytes; decode emits token bytes verbatim, no ByteLevel inverse */
+	PRETOK_TKUPLOW      = (1<<13),	/* tekken v15 pretok branches */
+	PRETOK_TKLOWUP      = (1<<14),
+	PRETOK_TKNUM3G      = (1<<15),
+	PRETOK_TKNUM2       = (1<<16),
+	PRETOK_TKPUNCT      = (1<<17),
 
 	PRETOK_KNOWN = PRETOK_CONTRACT | PRETOK_LETTERS | PRETOK_NUM1 |
 	               PRETOK_NUM3 | PRETOK_PUNCT | PRETOK_NEWLINE |
 	               PRETOK_SPACETRAIL | PRETOK_SPACE | PRETOK_BYTE_LEVEL |
-	               PRETOK_LETTERSM | PRETOK_PUNCTM | PRETOK_IGNORE_MERGES,
+	               PRETOK_LETTERSM | PRETOK_PUNCTM | PRETOK_IGNORE_MERGES |
+	               PRETOK_RAWBYTE | PRETOK_TKUPLOW | PRETOK_TKLOWUP |
+	               PRETOK_TKNUM3G | PRETOK_TKNUM2 | PRETOK_TKPUNCT,
 };
 
 struct ArrivalSlot {

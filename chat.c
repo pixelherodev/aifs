@@ -238,6 +238,30 @@ aichatprompt(AISession *s, char *sysprompt, char *usertext)
 {
 	if(usertext == nil || usertext[0] == '\0')
 		return 0;
+	if(s->ai->arch == ACHONK){
+		u32int *tokbuf;
+		int maxbuf, ntok = 0, ret;
+
+		tokbuf = chatallocbuf(s, &maxbuf);
+		if(tokbuf == nil)
+			return -1;
+		if(s->pos == 0)
+			ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->bos);
+		ntok = appendtok(tokbuf, ntok, maxbuf, 3);	/* [INST] */
+		if(sysprompt != nil && sysprompt[0] != '\0'){
+			ntok = appendstr(s, tokbuf, ntok, maxbuf, sysprompt);
+			ntok = appendstr(s, tokbuf, ntok, maxbuf, "\n\n");
+		}
+		ntok = appendstr(s, tokbuf, ntok, maxbuf, usertext);
+		ntok = appendtok(tokbuf, ntok, maxbuf, 4);	/* [/INST] */
+		if(ntok < 0){
+			free(tokbuf);
+			return -1;
+		}
+		ret = aiprefill(s, tokbuf, ntok);
+		free(tokbuf);
+		return ret;
+	}
 	if(s->pos == 0){
 		if(aichatsys(s, sysprompt) < 0)
 			return -1;

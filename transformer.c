@@ -1157,6 +1157,12 @@ aiforward(AISession *s, u32int *tokens, int ntokens, int startpos)
 	assert(ntokens > 0 && ntokens <= MOE_CHUNK && ntokens <= s->ai->maxseq);
 	assert(startpos >= 0 && startpos + ntokens <= s->ai->maxseq);
 
+	if(s->ai->arch == ACHONK){
+		float *lo = (float*)s->state.logits.data;
+		if(chonkforward(s, tokens, ntokens, (u32int)startpos, lo) < 0)
+			return nil;
+		return lo;
+	}
 	pool.batchn = 0;
 	pool.batchlogits = nil;
 	embedandrun(s, tokens, ntokens, startpos);

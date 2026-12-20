@@ -326,14 +326,223 @@ pretokspace(char *s, int rem, int trail)
 	return consumed;
 }
 
+/*
+ * tekken v15 case classes. \p{N} maps to ASCII digits only (the port's
+ * isdigitrune, same precedent as NUM1/NUM3); \p{L}/\p{M} use the full
+ * libc tables. Case-ambiguous letters (Lm/Lo: no case distinction) belong
+ * to both classes, marks to both as well.
+ */
+static int
+isuplowrune(Rune r)	/* U-class: Lu | Lt | Lm | Lo | M */
+{
+	return isupperrune(r) || istitlerune(r) || ismarkrune(r) ||
+	       (isalpharune(r) && !islowerrune(r));
+}
+
+static int
+islowlowrune(Rune r)	/* L-class: Ll | Lm | Lo | M */
+{
+	return islowerrune(r) || ismarkrune(r) ||
+	       (isalpharune(r) && !isupperrune(r) && !istitlerune(r));
+}
+
+/*
+ * tekken branch: [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]* [\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+ * Greedy U* then L+; when U* swallows the entire letters/marks run (pure
+ * upper/title run) the regex backtracks U* to the last L-capable rune, so
+ * the match ends one rune early instead of failing outright.
+ */
+static int
+pretokuplow(char *s, int rem, int arg)
+{
+	Rune r;
+	int consumed = 0, n, rb = 0, ub = 0, lb = 0, b, lastl = 0;
+	char *t;
+
+	USED(arg);
+	n = chartorune(&r, s);
+	if(s[0] != '\r' && s[0] != '\n' && !isalpharune(r) && !isdigitrune(r))
+		advance(&consumed, &s, &rem, n);
+
+	t = s;
+	b = rem;
+	while(b > 0){
+		n = chartorune(&r, t);
+		if(!isalpharune(r) && !ismarkrune(r))
+			break;
+		rb += n;
+		t += n;
+		b -= n;
+	}
+	t = s;
+	b = rem;
+	while(b > 0){
+		n = chartorune(&r, t);
+		if(!isuplowrune(r))
+			break;
+		ub += n;
+		t += n;
+		b -= n;
+	}
+	if(ub < rb){
+		/* first non-U rune of the run is Ll, hence in L: L+ is non-empty */
+		b = 0;
+		t = s;
+		while(b < ub){
+			n = chartorune(&r, t);
+			b += n;
+			t += n;
+		}
+		while(t < s + rb){
+			n = chartorune(&r, t);
+			if(!islowlowrune(r))
+				break;
+			lb += n;
+			t += n;
+		}
+		return consumed + ub + lb;
+	}
+	t = s;
+	b = 0;
+	while(b < rb){
+		n = chartorune(&r, t);
+		if(islowlowrune(r))
+			lastl = b + n;
+		b += n;
+		t += n;
+	}
+	if(lastl == 0)
+		return 0;		/* pure upper/title run: branch fails */
+	return consumed + lastl;
+}
+
+/* tekken branch: [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+ [\p{Ll}\p{Lm}\p{Lo}\p{M}]* */
+static int
+pretoklowup(char *s, int rem, int arg)
+{
+	Rune r;
+	int consumed = 0, n, rb = 0, ub = 0, lb = 0, b;
+	char *t;
+
+	USED(arg);
+	n = chartorune(&r, s);
+	if(s[0] != '\r' && s[0] != '\n' && !isalpharune(r) && !isdigitrune(r))
+		advance(&consumed, &s, &rem, n);
+
+	t = s;
+	b = rem;
+	while(b > 0){
+		n = chartorune(&r, t);
+		if(!isalpharune(r) && !ismarkrune(r))
+			break;
+		rb += n;
+		t += n;
+		b -= n;
+	}
+	t = s;
+	b = rem;
+	while(b > 0){
+		n = chartorune(&r, t);
+		if(!isuplowrune(r))
+			break;
+		ub += n;
+		t += n;
+		b -= n;
+	}
+	if(ub == 0)
+		return 0;
+	b = 0;
+	t = s;
+	while(b < ub){
+		n = chartorune(&r, t);
+		b += n;
+		t += n;
+	}
+	while(t < s + rb){
+		n = chartorune(&r, t);
+		if(!islowlowrune(r))
+			break;
+		lb += n;
+		t += n;
+	}
+	return consumed + ub + lb;
+}
+
+/* tekken branch: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) — right-aligned 3-digit
+ * groups: take total%3 digits of a contiguous run (or 3 when total is a
+ * multiple of 3), so every chunk ends on a group boundary. */
+static int
+pretoknum3g(char *s, int rem, int arg)
+{
+	Rune r;
+	int n, total = 0, take, consumed = 0, r2;
+	char *t;
+
+	USED(arg);
+	t = s;
+	r2 = rem;
+	while(r2 > 0){
+		n = chartorune(&r, t);
+		if(!isdigitrune(r))
+			break;
+		total++;
+		t += n;
+		r2 -= n;
+	}
+	if(total == 0)
+		return 0;
+	take = (total % 3 == 0) ? 3 : (total % 3);
+	t = s;
+	r2 = rem;
+	while(take > 0 && r2 > 0){
+		n = chartorune(&r, t);
+		advance(&consumed, &t, &r2, n);
+		take--;
+	}
+	return consumed;
+}
+
+/* tekken branch:  ?[^\s\p{L}\p{N}]+[\r\n/]* — like PRETOK_PUNCT but the
+ * trailing run also swallows slashes. */
+static int
+pretoktkpunct(char *s, int rem, int arg)
+{
+	Rune r;
+	int consumed = 0, n, npunct = 0;
+
+	USED(arg);
+	if(rem > 0 && s[0] == ' ')
+		advance(&consumed, &s, &rem, 1);
+
+	while(rem > 0){
+		n = chartorune(&r, s);
+		if(isspacerune(r) || isalpharune(r) || isdigitrune(r))
+			break;
+		advance(&consumed, &s, &rem, n);
+		npunct++;
+	}
+	if(npunct == 0)
+		return 0;
+
+	while(rem > 0 && (s[0] == '\r' || s[0] == '\n' || s[0] == '/'))
+		advance(&consumed, &s, &rem, 1);
+
+	return consumed;
+}
+
 static PretokRule pretokrules[] = {
 	{ PRETOK_CONTRACT,   pretokcontract, 0 },
 	{ PRETOK_LETTERS,    pretokletters,  0 },
 	{ PRETOK_LETTERSM,   pretokletters,  1 },
+	{ PRETOK_TKUPLOW,    pretokuplow,    0 },
+	{ PRETOK_TKLOWUP,    pretoklowup,    0 },
 	{ PRETOK_NUM1,       pretoknum,      1 },
 	{ PRETOK_NUM3,       pretoknum,      3 },
+	{ PRETOK_TKNUM3G,    pretoknum3g,    0 },
+	{ PRETOK_TKNUM2,     pretoknum,      2 },
 	{ PRETOK_PUNCT,      pretokpunct,    0 },
 	{ PRETOK_PUNCTM,     pretokpunct,    1 },
+	{ PRETOK_TKPUNCT,    pretoktkpunct,  0 },
 	{ PRETOK_NEWLINE,    pretoknewline,  0 },
 	{ PRETOK_SPACETRAIL, pretokspace,    1 },
 	{ PRETOK_SPACE,      pretokspace,    0 },
@@ -481,6 +690,166 @@ vocablookup(AI *ai, char *s)
 	return (u32int)-1;
 }
 
+/*
+ * Tekken v15 (tiktoken) concat-lookup BPE merge.
+ * Exact reference semantics (audit/chonk-impl-notes.md Item 7):
+ *   - Hash map maps raw token bytes -> token id (only non-special tokens >= base).
+ *   - Special tokens (< base) are never merge inputs or targets.
+ *   - Whole-chunk fast path: emit directly if the entire chunk is in the vocab.
+ *   - Otherwise start with 1-byte spans and repeatedly merge the adjacent pair
+ *     whose concatenated bytes exist in the map with strictly smallest id
+ *     (leftmost tie-break), identical to tiktoken _byte_pair_merge.
+ */
+typedef struct TkEnt TkEnt;
+struct TkEnt {
+	char *s;
+	int len;
+	u32int id;
+};
+
+static TkEnt *tkhash;
+static u32int tkmask;
+static AI *tkhashai;
+
+static u32int
+tkfnv(char *s, int len)
+{
+	u32int h = 2166136261u;
+	int i;
+
+	for(i = 0; i < len; i++){
+		h ^= (uchar)s[i];
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static void
+tkhashbuild(AI *ai)
+{
+	u32int base, cap, i, slot;
+	char *s;
+	int len;
+
+	if(tkhashai == ai && tkhash != nil)
+		return;
+	free(tkhash);
+	tkhash = nil;
+	tkhashai = ai;
+
+	base = ai->bytetotok[0];
+	cap = 1;
+	while(cap < (ai->nvocab - base) * 2)
+		cap <<= 1;
+	tkhash = calloc(cap, sizeof(TkEnt));
+	if(tkhash == nil)
+		sysfatal("oom building tekken vocab hash");
+	tkmask = cap - 1;
+
+	for(i = base; i < ai->nvocab; i++){
+		s = ai->strpool + ai->tokoff[i];
+		len = (int)strlen(s);
+		if(len == 0)
+			continue;	/* single raw byte 0x00 handled via bytetotok[0] */
+		slot = tkfnv(s, len) & tkmask;
+		while(tkhash[slot].s != nil)
+			slot = (slot + 1) & tkmask;
+		tkhash[slot].s = s;
+		tkhash[slot].len = len;
+		tkhash[slot].id = i;
+	}
+}
+
+static int
+tklookup(char *s, int len, u32int *idout)
+{
+	u32int slot;
+
+	if(len == 1){
+		*idout = tkhashai->bytetotok[(uchar)s[0]];
+		return 1;
+	}
+	if(memchr(s, 0, len) != nil)
+		return 0;	/* only single-byte 0x00 exists in tekken.json */
+	slot = tkfnv(s, len) & tkmask;
+	while(tkhash[slot].s != nil){
+		if(tkhash[slot].len == len && memcmp(tkhash[slot].s, s, len) == 0){
+			*idout = tkhash[slot].id;
+			return 1;
+		}
+		slot = (slot + 1) & tkmask;
+	}
+	return 0;
+}
+
+static int
+tekkenchunk(AI *ai, Chunk *c, u32int *out, int maxout)
+{
+	int ststart[512], stlen[512];
+	u32int stid[512], id, bestid;
+	int *pstart, *plen, np, i, besti;
+	u32int *pid;
+	void *heap = nil;
+
+	tkhashbuild(ai);
+	if(c->len <= 0)
+		return 0;
+	if(tklookup(c->p, c->len, &id)){
+		out[0] = id;
+		return 1;
+	}
+	if(c->len > nelem(ststart)){
+		heap = malloc((ulong)c->len * (sizeof(int) * 2 + sizeof(u32int)));
+		if(heap == nil){
+			werrstr("out of memory for tekken chunk buffer");
+			return -1;
+		}
+		pstart = (int*)heap;
+		plen = pstart + c->len;
+		pid = (u32int*)(plen + c->len);
+	} else {
+		pstart = ststart;
+		plen = stlen;
+		pid = stid;
+	}
+
+	np = c->len;
+	for(i = 0; i < np; i++){
+		pstart[i] = i;
+		plen[i] = 1;
+		pid[i] = ai->bytetotok[(uchar)c->p[i]];
+	}
+	while(np > 1){
+		besti = -1;
+		bestid = 0xffffffffu;
+		for(i = 0; i < np - 1; i++){
+			if(tklookup(c->p + pstart[i], plen[i] + plen[i + 1], &id) && id < bestid){
+				bestid = id;
+				besti = i;
+			}
+		}
+		if(besti < 0)
+			break;
+		plen[besti] += plen[besti + 1];
+		pid[besti] = bestid;
+		for(i = besti + 1; i < np - 1; i++){
+			pstart[i] = pstart[i + 1];
+			plen[i] = plen[i + 1];
+			pid[i] = pid[i + 1];
+		}
+		np--;
+	}
+	if(np > maxout){
+		free(heap);
+		werrstr("output buffer overflow during tekken BPE merge");
+		return -1;
+	}
+	for(i = 0; i < np; i++)
+		out[i] = pid[i];
+	free(heap);
+	return np;
+}
+
 static int
 tbpechunk(AI *ai, Chunk *c, u32int *out, int maxout)
 {
@@ -491,6 +860,9 @@ tbpechunk(AI *ai, Chunk *c, u32int *out, int maxout)
 
 	assert(ai != nil && c != nil && out != nil);
 	assert(maxout > 0);
+
+	if(ai->pretokflags & PRETOK_RAWBYTE)
+		return tekkenchunk(ai, c, out, maxout);
 
 	src = (uchar*)c->p;
 
@@ -508,7 +880,7 @@ tbpechunk(AI *ai, Chunk *c, u32int *out, int maxout)
 	} else
 		tokbuf = stacktok;
 
-	if(ai->pretokflags & PRETOK_BYTE_LEVEL){
+	if(ai->pretokflags & (PRETOK_BYTE_LEVEL | PRETOK_RAWBYTE)){
 		if(ai->pretokflags & PRETOK_IGNORE_MERGES){
 			char stackenc[1025], *enc, *ep;
 			u32int wholeid;
@@ -615,13 +987,29 @@ aitokenize(AISession *s, char *text, u32int *tokbuf, int maxbuf)
 char*
 aidecode(AI *ai, u32int token)
 {
-	static char decbuf[1024];
+	/* 1088: tekken tokens run to 1024 raw bytes; leave room for the NUL. */
+	static char decbuf[1088];
 
 	if(ai == nil || token >= ai->nvocab || ai->strpool == nil || ai->tokoff == nil){
 		werrstr("invalid token or uninitialized vocabulary");
 		return nil;
 	}
 
+	if(ai->pretokflags & PRETOK_RAWBYTE){
+		/* Tekken: token bytes are the literal output bytes, no ByteLevel
+		 * inverse. The single empty token is raw byte 0x00; every caller
+		 * consumes this result as a NUL-terminated string, so it decodes
+		 * to nothing rather than an embedded NUL. */
+		char *s = ai->strpool + ai->tokoff[token];
+		int i = 0;
+
+		while(s[i] != '\0' && i < (int)sizeof(decbuf) - 1){
+			decbuf[i] = s[i];
+			i++;
+		}
+		decbuf[i] = '\0';
+		return decbuf;
+	}
 	bpedecode(decbuf, sizeof(decbuf), ai->strpool + ai->tokoff[token]);
 	return decbuf;
 }

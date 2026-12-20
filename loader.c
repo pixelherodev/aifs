@@ -2,6 +2,9 @@
 #include <libc.h>
 #include <fcall.h>
 #include <thread.h>
+#ifdef PLAN9PORT
+#include <sys/mman.h>
+#endif
 #include "dat.h"
 #include "fns.h"
 
@@ -46,6 +49,10 @@ struct LoadCtx {
 	int fd;
 	vlong fsz;
 	vlong foff;
+#ifdef PLAN9PORT
+	uchar *mmapbase;
+	int mmapfd;
+#endif
 
 	uchar *rbuf;
 	vlong rpos;
@@ -483,15 +490,32 @@ streamreadtensor(Tensor *out, int mode)
 	vlong nbytes;
 
 	memset(out, 0, sizeof(*out));
-	if(streamalign64() < 0 || streamensure(64) < 0)
-		return -1;
-
-	hdr = loadctx.rbuf + loadctx.rpos;
-	out->kind = GBIT32(hdr);
-	out->rows = GBIT32(hdr + 4);
-	out->cols = GBIT32(hdr + 8);
-	loadctx.rpos += 64;
-	loadctx.foff += 64;
+#ifdef PLAN9PORT
+	if(loadctx.mmapbase != nil && loadctx.fd == loadctx.mmapfd){
+		loadctx.foff = (loadctx.foff + 63) & ~63LL;
+		if(loadctx.foff + 64 > loadctx.fsz){
+			loadseterr("unexpected EOF reading tensor header at %lld", loadctx.foff);
+			return -1;
+		}
+		hdr = loadctx.mmapbase + loadctx.foff;
+		out->kind = GBIT32(hdr);
+		out->rows = GBIT32(hdr + 4);
+		out->cols = GBIT32(hdr + 8);
+		loadctx.foff += 64;
+		loadctx.rpos = 0;
+		loadctx.rlen = 0;
+	} else
+#endif
+	{
+		if(streamalign64() < 0 || streamensure(64) < 0)
+			return -1;
+		hdr = loadctx.rbuf + loadctx.rpos;
+		out->kind = GBIT32(hdr);
+		out->rows = GBIT32(hdr + 4);
+		out->cols = GBIT32(hdr + 8);
+		loadctx.rpos += 64;
+		loadctx.foff += 64;
+	}
 
 	nbytes = tensorbytes(out->kind, out->rows, out->cols);
 	if(loadctx.foff + nbytes > loadctx.fsz){
@@ -501,8 +525,19 @@ streamreadtensor(Tensor *out, int mode)
 	if((mode & SHARD_GPU) && gpu.supports != nil && gpu.supports(out->kind, out->rows, out->cols))
 		return streamreadgpu(out, nbytes);
 	mode &= ~SHARD_GPU;
-	if(mode == SHARD_NONE)
+	if(mode == SHARD_NONE){
+#ifdef PLAN9PORT
+		if(loadctx.mmapbase != nil && loadctx.fd == loadctx.mmapfd){
+			out->data = loadctx.mmapbase + loadctx.foff;
+			tensorsetd(out);
+			loadctx.foff += nbytes;
+			loadctx.rpos = 0;
+			loadctx.rlen = 0;
+			return 0;
+		}
+#endif
 		return streamreadunsharded(out, nbytes);
+	}
 	return streamreadsharded(out, mode, nbytes);
 }
 
@@ -560,9 +595,155 @@ hcread(HyperConn *hc, int hasinject)
 	return readspecs(sp, hasinject ? 4 : 3);
 }
 
+/*
+ * ACHONK wide-residual connection logits: reader.read_logit, writer.write_logit,
+ * writer.discount.retention_logit, each [nresiduals]. Emitted as three tensors
+ * per sublayer (attention_connection.* and ffn_connection.*); the runtime reads
+ * them per sublayer alongside the wide-residual streams.
+ */
+static int
+aichonkreadconn(Tensor *read, Tensor *write, Tensor *retain)
+{
+	TensorSpec sp[] = {
+		{ read,   SHARD_NONE },
+		{ write,  SHARD_NONE },
+		{ retain, SHARD_NONE },
+	};
+	return readspecs(sp, nelem(sp));
+}
+
+/*
+ * ACHONK per-sublayer stream order (the converter emits exactly this):
+ *   [attention block, absent on LAYER_DENSE_FFN]
+ *     attention_norm, then GDP (M) or full-attn+DSA (*) tensors,
+ *     then attention_connection.{reader,writer,writer.discount}
+ *   ffn_norm
+ *   E MoE (layer_moe set, tensors live on the preceding M/* index per
+ *   shortcut_moe_pos1) or dense w1/w2 (no w3: squared relu is single-leg)
+ *   ffn_connection.{reader,writer,writer.discount}
+ * Step 1 is CPU-only: every tensor reads unsharded (SHARD_NONE), no GPU upload.
+ */
+static int
+aichonklayerread(AI *ai, int layer, int is_moe, LayerWeights *lw)
+{
+	int e;
+
+	lw->type = ai->layer_types[layer];
+
+	if(lw->type != LAYER_DENSE_FFN){
+		if(streamreadtensor(&lw->rmsattweight, SHARD_NONE) < 0)
+			return -1;
+		if(lw->type == LAYER_LINEAR_ATTN){
+			TensorSpec gdp[] = {
+				{ &lw->gdp_qconv,  SHARD_NONE },
+				{ &lw->gdp_kconv,  SHARD_NONE },
+				{ &lw->gdp_vconv,  SHARD_NONE },
+				{ &lw->gdp_alog,   SHARD_NONE },
+				{ &lw->gdp_dtbias, SHARD_NONE },
+				{ &lw->gdp_wdecay, SHARD_NONE },
+				{ &lw->gdp_wbeta,  SHARD_NONE },
+				{ &lw->gdp_wq,     SHARD_NONE },
+				{ &lw->gdp_wk,     SHARD_NONE },
+				{ &lw->gdp_wv,     SHARD_NONE },
+				{ &lw->gdp_onorm,  SHARD_NONE },
+				{ &lw->gdp_wogate, SHARD_NONE },
+				{ &lw->gdp_wo,     SHARD_NONE },
+			};
+			if(readspecs(gdp, nelem(gdp)) < 0)
+				return -1;
+		} else {
+			TensorSpec attn[] = {
+				{ &lw->wq,         SHARD_NONE },
+				{ &lw->wk,         SHARD_NONE },
+				{ &lw->wv,         SHARD_NONE },
+				{ &lw->wo,         SHARD_NONE },
+				{ &lw->dsa_knormw, SHARD_NONE },
+				{ &lw->dsa_knormb, SHARD_NONE },
+				{ &lw->dsa_qinw,   SHARD_NONE },
+				{ &lw->dsa_qinb,   SHARD_NONE },
+				{ &lw->dsa_wproj,  SHARD_NONE },
+				{ &lw->dsa_wk,     SHARD_NONE },
+				{ &lw->dsa_wqb,    SHARD_NONE },
+			};
+			if(readspecs(attn, nelem(attn)) < 0)
+				return -1;
+		}
+		if(aichonkreadconn(&lw->wr_aread, &lw->wr_awrite, &lw->wr_aretain) < 0)
+			return -1;
+	}
+
+	lw->is_moe = is_moe;
+	if(!is_moe && lw->type != LAYER_DENSE_FFN)
+		return 0;
+
+	if(streamreadtensor(&lw->rmsffnweight, SHARD_NONE) < 0)
+		return -1;
+	if(is_moe){
+		TensorSpec pre[] = {
+			{ &lw->lat_prenorm, SHARD_NONE },
+			{ &lw->lat_reader,  SHARD_NONE },
+			{ &lw->gate,        SHARD_NONE },
+			{ &lw->lat_biases,  SHARD_NONE },
+			{ &lw->lat_down,    SHARD_NONE },
+			{ &lw->lat_norm,    SHARD_NONE },
+			{ &lw->lat_up,      SHARD_NONE },
+		};
+		if(readspecs(pre, nelem(pre)) < 0)
+			return -1;
+		lw->mxw1 = sbrk64((vlong)ai->nexperts * sizeof(Tensor));
+		lw->mxw2 = sbrk64((vlong)ai->nexperts * sizeof(Tensor));
+		if(lw->mxw1 == (void*)-1 || lw->mxw2 == (void*)-1){
+			werrstr("sbrk64 failed for MXFP4 expert tensors");
+			return -1;
+		}
+		for(e = 0; e < (int)ai->nexperts; e++){
+			TensorSpec exp[] = {
+				{ &lw->mxw1[e], SHARD_NONE },
+				{ &lw->mxw2[e], SHARD_NONE },
+			};
+			if(readspecs(exp, nelem(exp)) < 0)
+				return -1;
+		}
+		TensorSpec shr[] = {
+			{ &lw->shr_w1, SHARD_NONE },
+			{ &lw->shr_w2, SHARD_NONE },
+		};
+		if(readspecs(shr, nelem(shr)) < 0)
+			return -1;
+		/* Geometry gates at the boundary: the router is indexed by expert id
+		 * (moecoldord[512] caps nexperts), and MXFP4 decode divides cols by
+		 * 32 per scale block - a malformed file must die here, not mid-decode. */
+		if(lw->gate.rows < (int)ai->nexperts || lw->gate.cols != (int)ai->dmodel){
+			werrstr("ACHONK gate in layer %d does not match the model: rows %d cols %d, want rows >= %ud cols %ud",
+				layer, lw->gate.rows, lw->gate.cols, ai->nexperts, ai->dmodel);
+			return -1;
+		}
+		for(e = 0; e < (int)ai->nexperts; e++){
+			if(lw->mxw1[e].kind != MXFP4 || lw->mxw2[e].kind != MXFP4 ||
+			   (lw->mxw1[e].cols & 31) != 0 || (lw->mxw2[e].cols & 31) != 0){
+				werrstr("ACHONK expert %d in layer %d is not MXFP4 or has ragged cols: w1 %d %dx%d w2 %d %dx%d",
+					e, layer, lw->mxw1[e].kind, lw->mxw1[e].rows, lw->mxw1[e].cols,
+					lw->mxw2[e].kind, lw->mxw2[e].rows, lw->mxw2[e].cols);
+				return -1;
+			}
+		}
+	}else{
+		TensorSpec mlp[] = {
+			{ &lw->w1, SHARD_NONE },
+			{ &lw->w2, SHARD_NONE },
+		};
+		if(readspecs(mlp, nelem(mlp)) < 0)
+			return -1;
+	}
+
+	return aichonkreadconn(&lw->wr_fread, &lw->wr_fwrite, &lw->wr_fretain);
+}
+
 static int
 layerread(AI *ai, int layer, int ismtp, int type, int is_moe, int hasbias, int hasqknorm, LayerWeights *lw)
 {
+	if(ai->arch == ACHONK)
+		return aichonklayerread(ai, layer, is_moe, lw);
 	lw->type = type;
 	if(!ismtp && ai->arch == AQWEN4 && ai->layerple[layer]){
 		TensorSpec ple[] = {
@@ -878,8 +1059,8 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 		werrstr("invalid magic 0x%ux in %s", magic, aifile);
 		return -1;
 	}
-	if(ver != 3){
-		werrstr("invalid version %d in %s: only v3 is supported", ver, aifile);
+	if(ver != 3 && ver != 4){
+		werrstr("invalid version %d in %s: only v3 and v4 are supported", ver, aifile);
 		return -1;
 	}
 
@@ -961,12 +1142,14 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 		ai->ropedim = ai->dhead;
 	ai->attn_output_gate    = r32(&ptr);
 	ai->shared_dff          = r32(&ptr);
-	/* Two reserved header slots (were mtp_nlayers, mtp_dedicated_embed): MTP now
-	 * lives only in the -W sidecar and mtp_dedicated_embed was dropped. Read and
-	 * discard to keep the trailing header fields aligned; ai->mtp_nlayers stays 0
-	 * from the memset unless loadmtpsidecar sets it from the sidecar. */
-	r32(&ptr);
-	r32(&ptr);
+	/* v3 layout carries two reserved slots (were mtp_nlayers, mtp_dedicated_embed:
+	 * MTP lives only in the -W sidecar). v4 deleted them physically; read and
+	 * discard for v3 only so the trailing fields stay aligned. ai->mtp_nlayers
+	 * stays 0 from the memset unless loadmtpsidecar sets it from the sidecar. */
+	if(ver == 3){
+		r32(&ptr);
+		r32(&ptr);
+	}
 	if(ai->arch == AQWEN4){
 		ai->hccount      = r32(&ptr);
 		ai->hclowrank    = r32(&ptr);
@@ -982,6 +1165,36 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 		ai->plenshards   = r32(&ptr);
 		ai->pletotalrows = r32(&ptr);
 		ai->plerowdim    = r32(&ptr);
+	} else {
+		for(l = 0; l < 14; l++)
+			r32(&ptr);
+	}
+	/* v4 appends 16 achonk fields after the qwen4 block, ahead of layerple;
+	 * every v4 header carries them, so other readers must consume too. */
+	if(ver == 4){
+		if(ai->arch == ACHONK){
+			ai->nresiduals       = r32(&ptr);
+			ai->gdp_nqkheads     = r32(&ptr);
+			ai->gdp_nvheads      = r32(&ptr);
+			ai->gdp_dk           = r32(&ptr);
+			ai->gdp_dv           = r32(&ptr);
+			ai->gdp_convk        = r32(&ptr);
+			ai->gdp_nhouseholder = r32(&ptr);
+			ai->dsa_topk         = r32(&ptr);
+			ai->dsa_nheads       = r32(&ptr);
+			ai->dsa_dhead        = r32(&ptr);
+			ai->dsa_normeps      = rf32(&ptr);
+			ai->dsa_nope         = r32(&ptr);
+			ai->moe_latentdim    = r32(&ptr);
+			ai->moe_routedscale  = rf32(&ptr);
+			ai->sqreluclamp      = rf32(&ptr);
+			ai->moe_renorm       = r32(&ptr);
+		} else {
+			for(l = 0; l < 16; l++)
+				r32(&ptr);
+		}
+	}
+	if(ai->arch == AQWEN4){
 		for(l = 0; l < 128; l++){
 			ai->layerple[l] = *(ptr++);
 			if(ai->layerple[l] && l < (int)ai->nlayers && ai->plelayer < 0)
@@ -1008,6 +1221,30 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 			werrstr("unsupported qwen4_exp indexer geometry in %s: (idxnheads %ud + idxkvheads %ud) * idxheaddim %ud not a multiple of 16",
 				aifile, ai->idxnheads, ai->idxkvheads, ai->idxheaddim);
 			return -1;
+		}
+	}
+	if(ai->arch == ACHONK){
+		if(ver != 4 || ai->nresiduals != 3 || ai->nkvheads != 1 ||
+		   ai->gdp_nqkheads == 0 || ai->gdp_nvheads == 0 || ai->gdp_dk == 0 ||
+		   ai->gdp_dv == 0 || ai->gdp_convk == 0 || ai->gdp_nhouseholder == 0 ||
+		   ai->dsa_topk == 0 || ai->dsa_nheads == 0 || ai->dsa_dhead == 0 ||
+		   ai->moe_latentdim == 0 || ai->moe_renorm != MOERENORM_NSIGMOID){
+			werrstr("invalid ACHONK header in %s: ver %ud nresiduals %ud nkvheads %ud gdp(%ud %ud %ud %ud %ud %ud) dsa(%ud %ud %ud) moe(latent %ud renorm %ud)",
+				aifile, ver, ai->nresiduals, ai->nkvheads,
+				ai->gdp_nqkheads, ai->gdp_nvheads, ai->gdp_dk, ai->gdp_dv, ai->gdp_convk, ai->gdp_nhouseholder,
+				ai->dsa_topk, ai->dsa_nheads, ai->dsa_dhead,
+				ai->moe_latentdim, ai->moe_renorm);
+			return -1;
+		}
+		ai->ch_nfull = 0;
+		ai->ch_ngdp = 0;
+		for(l = 0; l < (int)ai->nlayers; l++){
+			ai->ch_fullidx[l] = -1;
+			ai->ch_gdpidx[l] = -1;
+			if(ai->layer_types[l] == LAYER_FULL_ATTN)
+				ai->ch_fullidx[l] = ai->ch_nfull++;
+			else if(ai->layer_types[l] == LAYER_LINEAR_ATTN)
+				ai->ch_gdpidx[l] = ai->ch_ngdp++;
 		}
 	}
 	return 0;
@@ -1105,6 +1342,10 @@ loadslabs(AI *ai, vlong fsz, vlong vsz)
 	boundsinitai(ai, nshards);
 
 	slabcap = (fsz / nshards) + (fsz / nshards) / 4 + 64 * 1024 * 1024;
+#ifdef PLAN9PORT
+	if(loadctx.mmapbase != nil && ai->arch == ACHONK)
+		slabcap = 64 * 1024 * 1024;
+#endif
 	slabcap = (slabcap + SLABALIGN - 1) & ~(vlong)(SLABALIGN - 1);
 	raw = (uintptr)sbrk((vlong)nshards * slabcap + SLABALIGN);
 	if((void*)raw == (void*)-1){
@@ -1374,8 +1615,20 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 		if(streamreadtensor(&ai->rmsfinalweight, SHARD_NONE) < 0)
 			return -1;
 	}
-	if(!ai->tiedembed && streamreadtensor(&ai->wclslo, SHARD_CLSA | SHARD_GPU) < 0)
+	/* ACHONK final wide-residual readout: [nresiduals] logits combining the
+	 * three streams before the final norm; emitted between norm and wcls. */
+	if(ai->arch == ACHONK){
+		if(streamreadtensor(&ai->wr_readout, SHARD_NONE) < 0)
+			return -1;
+	}
+	/* Step 1 ACHONK is CPU-only: wcls stays on the CPU cls split (SHARD_CLSA)
+	 * and is never uploaded; the GPU spine arrives in step 2. */
+	if(ai->arch == ACHONK){
+		if(!ai->tiedembed && streamreadtensor(&ai->wclslo, SHARD_NONE) < 0)
+			return -1;
+	} else if(!ai->tiedembed && streamreadtensor(&ai->wclslo, SHARD_CLSA | SHARD_GPU) < 0){
 		return -1;
+	}
 	ai->wcls = ai->wclslo;
 	/* The GPU cls gemm indexes nvocab rows into the wcls tensor (enqgemm
 	 * r1=nvocab). A wcls tensor with fewer rows than nvocab reads weights OOB
@@ -1504,6 +1757,15 @@ aiload(AI *ai, char *aifile, char *mtpfile)
 	loadctx.path = aifile;
 	loadctx.fd = fd;
 	loadctx.fsz = sz;
+#ifdef PLAN9PORT
+	{
+		void *mp = mmap(nil, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
+		if(mp != MAP_FAILED){
+			loadctx.mmapbase = (uchar*)mp;
+			loadctx.mmapfd = fd;
+		}
+	}
+#endif
 
 	if(loadheader(ai, fd, aifile, &hasbias, &hasqknorm) < 0
 	|| loadvocab(ai, fd, sz, &vsz) < 0){
@@ -1540,7 +1802,8 @@ aiload(AI *ai, char *aifile, char *mtpfile)
 	fixupqwen35(ai);
 	fixupdflash(ai);
 	initropecache(ai);
-	if(gpu.loadaux != nil)
+	/* ACHONK step 1 has no GPU spine; the GPU model registrar must not see it. */
+	if(gpu.loadaux != nil && ai->arch != ACHONK)
 		gpu.loadaux(ai);
 	return 0;
 }

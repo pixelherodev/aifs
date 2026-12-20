@@ -425,6 +425,7 @@ dispatchinitbase(void)
 	kernels.gemv[Q4_K128] = cgemvq4k128;
 	kernels.gemv[Z7_K128] = cgemvz7k128;
 	kernels.gemv[D2_5H_K64] = cgemvd25hk64;
+	kernels.gemv[MXFP4] = cgemvmxfp4;
 	kernels.rmsnorm[BF16] = crmsnormbf16;
 	kernels.vecadd[BF16] = cvecaddbf16;
 	kernels.vecsumsq[BF16] = cvecsumsqbf16;

@@ -30,6 +30,11 @@ static KindInfo kindinfo[Nkind] = {
 	[Q4_K128]   = { 0, 0, 128, 1, quantq4k128 },
 	[Z7_K128]   = { 0, 0, 128, 1, quantz7k128 },
 	[D2_5H_K64] = { 0, 0,  64, 1, quantd25hk64 },
+	/* 32 logical elements per block: 16 packed E2M1 nibble bytes + 1 UE8M0
+	 * scale byte (total 17/32 B/elem). Stored contiguously as
+	 * codes[rows * cols/2] | scales[rows * cols/32] so safetensors.c copies
+	 * both tensors directly with no interleave. Never quantized. */
+	[MXFP4]     = { 32, 17,  0, 0, nil },
 };
 
 void

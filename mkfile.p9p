@@ -26,6 +26,7 @@ ENGINE=\
 	ffn.o\
 	mtp.o\
 	dflash.o\
+	chonk.o\
 	transformer.o\
 	tensor.o\
 	util.o\
