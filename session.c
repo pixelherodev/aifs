@@ -86,7 +86,9 @@ sessioninitstate(AISession *s, int nfull, int nlinear, int usesbrk)
 	vlong ksize, vsize, statesz, convsz;
 	void *kptr, *vptr, *sptr, *cptr;
 
-	if(gpu.sessinit != nil)
+	if(ai->arch == ACHONK)
+		s->gpusessid = -1;
+	else if(gpu.sessinit != nil)
 		gpu.sessinit(s, nfull, nlinear);
 	/* Fail fast when GPU offload is active and session init failed: falling
 	 * through to s->gpusessid==0 silently allocates multi-GiB CPU KV and
@@ -225,7 +227,9 @@ void
 aisessionfree(AISession *s)
 {
 	chonkfree(s);
-	if(s->gpusessid > 0 && gpu.sessfree != nil)
+	if(s->ai != nil && s->ai->arch == ACHONK)
+		chonkfree(s);
+	else if(s->gpusessid > 0 && gpu.sessfree != nil)
 		gpu.sessfree(s);
 }
 
@@ -605,7 +609,9 @@ aisessioninitshared(AISession *s, AI *ai, AISessionConfig *cfg, AIRunState *scra
 void
 aisessionfreeshared(AISession *s)
 {
-	if(s->gpusessid > 0 && gpu.sessfree != nil)
+	if(s->ai != nil && s->ai->arch == ACHONK)
+		chonkfree(s);
+	else if(s->gpusessid > 0 && gpu.sessfree != nil)
 		gpu.sessfree(s);
 	free(s->kcache_raw);
 	free(s->vcache_raw);

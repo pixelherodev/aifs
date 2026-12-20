@@ -7487,6 +7487,26 @@ gpuchonkready(void)
 	return gpuenabled && chready;
 }
 
+int
+gpuchonksessionalloc(void)
+{
+	int i;
+
+	if(!chready)
+		return -1;
+	pthread_mutex_lock(&gpulock);
+	for(i = 0; i < MAXCHONKSESS; i++){
+		if(!chsess[i].used){
+			chsess[i].used = 1;
+			chsess[i].capseq = 0;
+			pthread_mutex_unlock(&gpulock);
+			return i;
+		}
+	}
+	pthread_mutex_unlock(&gpulock);
+	return -1;
+}
+
 void
 gpuchonksessionfree(int sessid)
 {

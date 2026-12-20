@@ -211,6 +211,7 @@ int gpuchonkupload(int isf32, long long nbytes, void *src);
 int gpuchonkinit(GpuChonkCfg *cfg);
 void gpuchonklayerreg(int layer, GpuChonkLayerCfg *lc);
 int gpuchonkready(void);
+int gpuchonksessionalloc(void);
 void gpuchonksessionfree(int sessid);
 void gpuchonkstepstart(int sessid, float *embed, int needpos);
 void gpuchonkattn(int sessid, int layer, int pos);

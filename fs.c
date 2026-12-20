@@ -677,7 +677,7 @@ closesession(Session *s)
 	if(s->inqueue)
 		rwakeup(&srvstate.saveqrendez);
 #ifdef USE_GPU
-	if(!s->generating && !s->saving && s->session.gpusessid > 0){
+	if(!s->generating && !s->saving && s->session.gpusessid > 0 && srvstate.model.arch != ACHONK){
 		gpusessionfree(s->session.gpusessid);
 		s->session.gpusessid = 0;
 	}
@@ -1756,7 +1756,7 @@ saveproc(void *arg)
 		}
 		s->saving = 0;
 #ifdef USE_GPU
-		if(s->closing && !s->generating && s->session.gpusessid > 0){
+		if(s->closing && !s->generating && s->session.gpusessid > 0 && srvstate.model.arch != ACHONK){
 			gpusessionfree(s->session.gpusessid);
 			s->session.gpusessid = 0;
 		}
@@ -1796,7 +1796,7 @@ turnabortprefill(ActiveTurn *at, int ret)
 	s->generating = 0;
 	drainwaiters(s);
 #ifdef USE_GPU
-	if(s->session.gpusessid > 0)
+	if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
 		gpusessionpin(s->session.gpusessid, 0);
 #endif
 	decrefsess(s);
@@ -1922,7 +1922,7 @@ turnprefillstep(ActiveTurn *at, int hasdecoders, int interleave)
 
 	maxchunk = PREFILL_CHUNK;
 #ifdef USE_GPU
-	if(s->session.ai->arch == ACHONK && s->session.gpusessid >= 0){
+	if(s->session.ai->arch == ACHONK && usegpu){
 		char *pe = getenv("AIGPU_PFB");
 		maxchunk = 8192;
 		if(pe != nil && atoi(pe) >= 256)
@@ -2109,7 +2109,7 @@ turnfinish(ActiveTurn *at)
 	}
 
 #ifdef USE_GPU
-	if(s->session.gpusessid > 0)
+	if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
 		gpusessionpin(s->session.gpusessid, 0);
 #endif
 	qlock(&srvstate.lk);
@@ -2122,7 +2122,7 @@ turnfinish(ActiveTurn *at)
 		savequeueaddlocked(s);
 	drainwaiters(s);
 #ifdef USE_GPU
-	if(s->closing && !s->saving && s->session.gpusessid > 0){
+	if(s->closing && !s->saving && s->session.gpusessid > 0 && srvstate.model.arch != ACHONK){
 		gpusessionfree(s->session.gpusessid);
 		s->session.gpusessid = 0;
 	}
@@ -2156,7 +2156,7 @@ turnfailbatch(ActiveTurn *at)
 	s->generating = 0;
 	drainwaiters(s);
 #ifdef USE_GPU
-	if(s->session.gpusessid > 0)
+	if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
 		gpusessionpin(s->session.gpusessid, 0);
 #endif
 	decrefsess(s);
@@ -2230,7 +2230,7 @@ schedadmit(ActiveTurn *slots, int *nactive, int maxslots)
 		}
 		if(turnbegin(&slots[*nactive], s, pbuf) == 0){
 #ifdef USE_GPU
-			if(s->session.gpusessid > 0)
+			if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
 				gpusessionpin(s->session.gpusessid, 1);
 #endif
 			(*nactive)++;

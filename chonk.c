@@ -399,6 +399,7 @@ chonkfree(AISession *s)
 #ifdef USE_GPU
 	if(s->gpusessid >= 0 && gpuchonkready())
 		gpuchonksessionfree(s->gpusessid);
+	s->gpusessid = -1;
 #endif
 	free(s->ch_kcache); s->ch_kcache = nil;
 	free(s->ch_vcache); s->ch_vcache = nil;
@@ -1552,6 +1553,18 @@ chonkparcopy(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long
 }
 
 static int
+chonkgpusess(AISession *s)
+{
+	if(s->gpusessid < 0){
+		int id = gpuchonksessionalloc();
+		if(id < 0)
+			sysfatal("chonk: no GPU session slots available");
+		s->gpusessid = id;
+	}
+	return s->gpusessid;
+}
+
+static int
 chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 {
 	enum { CHPFB_MAX = 8192 };
@@ -1560,7 +1573,7 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 	int d = (int)ai->dmodel, ne = (int)ai->nexperts;
 	int topk = (int)ai->nexperts_used;
 	int nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
-	int sid = (s->gpusessid >= 0) ? s->gpusessid : 0;
+	int sid = chonkgpusess(s);
 	int pos, l, t, i, sense;
 	int usegpumoe, slotbuf = 0;
 	void *w1ptrs[512], *w2ptrs[512];
@@ -1811,7 +1824,7 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 {
 	AI *ai = s->ai;
 	int d = (int)ai->dmodel, nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
-	int sid = (s->gpusessid >= 0) ? s->gpusessid : 0;
+	int sid = chonkgpusess(s);
 	int t, l, i, sense;
 	u32int targetgen;
 	vlong w0;
