@@ -195,16 +195,22 @@ static void
 toppdist(AISession *s, const SampleCand *heap, int k, float temp, SampleDist *out)
 {
 	float invtemp = 1.0f / temp, maxv = heap[0].v, sum = 0.0f;
+	float minp = (s->ai->arch == ACHONK) ? 0.005f : 0.0f;
 	float topp, cum = 0.0f, inv;
-	int i, keep = k;
+	int i, keep;
 
 	effsampling(s, nil, &topp);
 	assert(k > 0 && k <= TOPKMAX);
 	for(i = 0; i < k; i++){
+		float p = (float)exp((double)((heap[i].v - maxv) * invtemp));
+		if(i > 0 && p < minp)
+			break;
 		out->c[i].id = heap[i].id;
-		out->c[i].v = (float)exp((double)((heap[i].v - maxv) * invtemp));
-		sum += out->c[i].v;
+		out->c[i].v = p;
+		sum += p;
 	}
+	k = i;
+	keep = k;
 	if(topp <= 0.0f || topp > 1.0f)
 		topp = 1.0f;
 	if(topp < 1.0f){
