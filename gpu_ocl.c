@@ -8254,7 +8254,7 @@ gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1pt
 		}
 		clFlush(gpuq);
 	}
-	/* Warm initial slots fast, then stop decode-time PCIe churn. */
+	/* Warm initial slots fast, then do bounded O(1) LFU eviction without PCIe thrash. */
 	for(i = 0; i < topk && chmoeused < chmoecap && nprom < 10; i++){
 		if((cpumask & (1u << i)) == 0)
 			continue;
@@ -8268,6 +8268,42 @@ gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1pt
 		chmoeslot[key] = ns;
 		chmoeslotkey[ns] = key;
 		nprom++;
+	}
+	if(chmoeused >= chmoecap && chmoecap > 0 && nprom == 0){
+		static int evhand;
+		int besti = -1, bestkey = -1, besth = 0;
+		for(i = 0; i < topk; i++){
+			if((cpumask & (1u << i)) == 0)
+				continue;
+			int key = layer * chmoene + sel[i];
+			if(chmoehits[key] > besth){
+				besth = chmoehits[key];
+				besti = i;
+				bestkey = key;
+			}
+		}
+		if(besti >= 0 && besth >= 3){
+			int vslot = -1, vh = 0x7fffffff, k;
+			for(k = 0; k < 24; k++){
+				int sidx = (evhand + k) % chmoecap;
+				int vk = chmoeslotkey[sidx];
+				if(vk >= 0 && chmoehits[vk] < vh){
+					vh = chmoehits[vk];
+					vslot = sidx;
+				}
+			}
+			evhand = (evhand + 24) % chmoecap;
+			if(vslot >= 0 && besth >= vh + 2){
+				int vkey = chmoeslotkey[vslot];
+				int s = vslot / chmoeperslab, so = vslot % chmoeperslab;
+				cl_ulong base = (cl_ulong)so * (cl_ulong)chmoestride;
+				chmoeslot[vkey] = -1;
+				chmoeslot[bestkey] = vslot;
+				chmoeslotkey[vslot] = bestkey;
+				clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)chmoew1b, w1ptrs[besti], "ch moe ev w1");
+				clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)chmoew2b, w2ptrs[besti], "ch moe ev w2");
+			}
+		}
 	}
 	pthread_mutex_unlock(&gpulock);
 	return cpumask;
