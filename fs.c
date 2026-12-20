@@ -2020,17 +2020,20 @@ turnemittok(ActiveTurn *at, vlong tok)
 		at->gentokens[at->ngen] = (u32int)tok;
 	at->lasttokns = nsec();
 	at->ngen++;
-	/* Emit think boundary tokens as private-use sentinels (U+E000 ends
-	 * thought, U+E001 starts it) instead of their decoded text. The
-	 * bridge parser detects boundaries on these markers; literal tag
-	 * text is ambiguous, because the model can generate the tag
-	 * characters inside thoughts or answers while reasoning about them. */
+	/* Emit structural boundary tokens as private-use sentinels instead of
+	 * decoded text: U+E000 thinkend, U+E001 thinkstart, and (for ACHONK
+	 * outside think phase) U+E002 [TOOL_CALLS], U+E003 [ARGS]. Literal tag
+	 * text is ambiguous because the model can quote it while reasoning. */
 	if((u32int)tok == srvstate.model.thinkend && srvstate.model.thinkend > 0){
 		str = "\xEE\x80\x80";
 		at->thinkphase = 0;
 	} else if((u32int)tok == srvstate.model.thinkstart && srvstate.model.thinkstart > 0){
 		str = "\xEE\x80\x81";
 		at->thinkphase = 1;
+	} else if(srvstate.model.arch == ACHONK && !at->thinkphase && (u32int)tok == 9){
+		str = "\xEE\x80\x82";
+	} else if(srvstate.model.arch == ACHONK && !at->thinkphase && (u32int)tok == 32){
+		str = "\xEE\x80\x83";
 	} else {
 		str = aidecode(&srvstate.model, (u32int)tok);
 		if(at->thinkphase)

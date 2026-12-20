@@ -68,9 +68,11 @@ enum {
 	STTHINK      = 0,
 	STTEXT       = 1,
 	STTOOL       = 2,
+	STCHONKTOOL  = 3,
 	EVTHOUGHT    = 0,
 	EVTEXT       = 1,
 	EVTOOL       = 2,
+	EVCHONKTOOL  = 3,
 };
 
 /* --- Growable String Buffer --- */
@@ -1455,6 +1457,110 @@ findholdback(StreamParser *sp)
 	return hold;
 }
 
+static char tccallmark[] = "\xEE\x80\x82"; /* U+E002 [TOOL_CALLS] */
+static char tcargsmark[] = "\xEE\x80\x83"; /* U+E003 [ARGS] */
+
+/* Returns pointer just past matching '}', nil if incomplete, or (char*)-1 if not an object. */
+static char*
+jsonobjend(char *s, char *end)
+{
+	int depth = 0, instr = 0, esc = 0;
+	char *p;
+
+	while(s < end && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r'))
+		s++;
+	if(s >= end)
+		return nil;
+	if(*s != '{')
+		return (char*)-1;
+	for(p = s; p < end; p++){
+		char c = *p;
+		if(instr){
+			if(esc){
+				esc = 0;
+			} else if(c == '\\'){
+				esc = 1;
+			} else if(c == '"'){
+				instr = 0;
+			}
+			continue;
+		}
+		if(c == '"'){
+			instr = 1;
+		} else if(c == '{'){
+			depth++;
+		} else if(c == '}'){
+			depth--;
+			if(depth == 0)
+				return p + 1;
+		}
+	}
+	return nil;
+}
+
+static int
+chonktoolparseparts(Buf *partsjson, int *nparts, char *block)
+{
+	char *argp, *ns, *ne, *as, *fname;
+	long nlen;
+	JSON *j;
+
+	argp = strstr(block, tcargsmark);
+	if(argp == nil)
+		goto bad;
+	ns = block;
+	ne = argp;
+	while(ns < ne && (*ns == ' ' || *ns == '\t' || *ns == '\n' || *ns == '\r'))
+		ns++;
+	while(ne > ns && (ne[-1] == ' ' || ne[-1] == '\t' || ne[-1] == '\n' || ne[-1] == '\r'))
+		ne--;
+	nlen = ne - ns;
+	if(nlen <= 0 || nlen >= 256)
+		goto bad;
+
+	fname = malloc(nlen + 1);
+	if(fname == nil)
+		sysfatal("chonktoolparseparts: oom");
+	memmove(fname, ns, nlen);
+	fname[nlen] = '\0';
+
+	as = argp + 3;
+	while(*as == ' ' || *as == '\t' || *as == '\n' || *as == '\r')
+		as++;
+	j = jsonparse(as);
+	if(j == nil || j->t != JSONObject){
+		jsonfree(j);
+		free(fname);
+		goto bad;
+	}
+	if(*nparts > 0)
+		bufputc(partsjson, ',');
+	if(toolallowed(fname)){
+		bufputs(partsjson, "{\"functionCall\":{\"name\":");
+		bufjsoncstr(partsjson, fname);
+		bufputs(partsjson, ",\"args\":");
+		bufjsonval(partsjson, j);
+		bufputs(partsjson, "}}");
+	} else {
+		char msg[320];
+		snprint(msg, sizeof(msg), "[Blocked disallowed tool call: %s]", fname);
+		bufputs(partsjson, "{\"text\":");
+		bufjsoncstr(partsjson, msg);
+		bufputc(partsjson, '}');
+	}
+	(*nparts)++;
+	jsonfree(j);
+	free(fname);
+	return 1;
+
+bad:
+	if(*nparts > 0)
+		bufputc(partsjson, ',');
+	bufputs(partsjson, "{\"text\":\"[Blocked unparseable tool call]\"}");
+	(*nparts)++;
+	return 1;
+}
+
 static void
 streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ctx)
 {
@@ -1542,6 +1648,7 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 				char *sh = findshorthand(sp, &shname, &shopen);
 				char *ts = strstr(sp->buf.p, thinkstartmark);
 				char *te = strstr(sp->buf.p, thinkendmark);
+				char *ct = strstr(sp->buf.p, tccallmark);
 				char *best = nil;
 				int kind = 0;
 
@@ -1550,6 +1657,7 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 				if(sh != nil && (best == nil || sh < best)){ best = sh; kind = 3; }
 				if(ts != nil && (best == nil || ts < best)){ best = ts; kind = 4; }
 				if(te != nil && (best == nil || te < best)){ best = te; kind = 5; }
+				if(ct != nil && (best == nil || ct < best)){ best = ct; kind = 6; }
 
 				if(best != nil){
 					long pos = best - sp->buf.p;
@@ -1584,9 +1692,13 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 						bufconsume(&sp->buf, drop);
 						sp->state = STTHINK;
 						continue;
-					} else {
+					} else if(kind == 5){
 						/* Stray thinkend marker in text state: drop it. */
 						bufconsume(&sp->buf, pos + 3);
+						continue;
+					} else {
+						bufconsume(&sp->buf, pos + 3);
+						sp->state = STCHONKTOOL;
 						continue;
 					}
 					sp->state = STTOOL;
@@ -1606,6 +1718,36 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 				bufconsume(&sp->buf, sp->buf.len);
 				break;
 			}
+		} else if(sp->state == STCHONKTOOL){
+			char *argp = strstr(sp->buf.p, tcargsmark);
+			char *nexttc = strstr(sp->buf.p, tccallmark);
+			char *jend;
+
+			if(nexttc != nil && (argp == nil || nexttc < argp)){
+				emit(ctx, EVCHONKTOOL, sp->buf.p, nexttc - sp->buf.p);
+				bufconsume(&sp->buf, nexttc - sp->buf.p);
+				sp->state = STTEXT;
+				continue;
+			}
+			if(argp == nil)
+				break;
+			jend = jsonobjend(argp + 3, sp->buf.p + sp->buf.len);
+			if(jend == (char*)-1){
+				char *nxt = strstr(argp + 3, tccallmark);
+				if(nxt != nil){
+					emit(ctx, EVCHONKTOOL, sp->buf.p, nxt - sp->buf.p);
+					bufconsume(&sp->buf, nxt - sp->buf.p);
+					sp->state = STTEXT;
+					continue;
+				}
+				break;
+			}
+			if(jend == nil)
+				break;
+			emit(ctx, EVCHONKTOOL, sp->buf.p, jend - sp->buf.p);
+			bufconsume(&sp->buf, jend - sp->buf.p);
+			sp->state = STTEXT;
+			continue;
 		} else {
 			char *end = strstr(sp->buf.p, "</tool_call>");
 			if(end != nil){
@@ -1655,6 +1797,8 @@ streamfinish(StreamParser *sp, StreamEmitFn emit, void *ctx)
 		return;
 	if(sp->state == STTHINK){
 		emit(ctx, EVTHOUGHT, sp->buf.p, sp->buf.len);
+	} else if(sp->state == STCHONKTOOL){
+		emit(ctx, EVCHONKTOOL, sp->buf.p, sp->buf.len);
 	} else if(sp->state == STTOOL && strstr(sp->buf.p, "</function>") != nil){
 		bufputs(&sp->buf, "</tool_call>");
 		emit(ctx, EVTOOL, sp->buf.p, sp->buf.len);
@@ -2458,6 +2602,15 @@ emititem(void *vctx, int kind, char *data, long len)
 		blk[len] = '\0';
 		bufappend(&ec->modeltxt, data, len);
 		toolparseparts(&parts, &nparts, blk, ec->ss);
+		free(blk);
+	} else if(kind == EVCHONKTOOL){
+		char *blk = malloc(len + 1);
+		if(blk == nil)
+			sysfatal("emititem: oom");
+		memmove(blk, data, len);
+		blk[len] = '\0';
+		bufappend(&ec->modeltxt, data, len);
+		chonktoolparseparts(&parts, &nparts, blk);
 		free(blk);
 	}
 	if(nparts == 0){
