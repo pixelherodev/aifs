@@ -7220,7 +7220,7 @@ static cl_kernel chk_moe_pf_w1_relu2, chk_moe_pf_w2, chk_moe_pf_reduce, chk_quan
 static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn, chk_attn_split, chk_attn_merge;
 static cl_mem ch_aopart, ch_ampart, ch_alpart;
 static int ch_ansplit = 64;
-static cl_kernel chk_rht32_q8_b, chk_gemm_q8k64, chk_gemm_bf16, chk_gemm_f32;
+static cl_kernel chk_rht32_q8_b, chk_gemm_q8k64, chk_gemm_q8k64_s, chk_gemm_bf16, chk_gemm_bf16_s, chk_gemm_f32;
 static cl_kernel chk_wr_init_b, chk_wr_read_rms_b, chk_wr_write_b, chk_rmsnorm_b;
 static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_chunk_prep, chk_gdp_chunk_state, chk_gdp_onorm_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
 static cl_kernel chk_dsa_score_pf, chk_dsa_topk_pf, chk_attn_sparse_pf;
@@ -7355,7 +7355,9 @@ chbuildprog(void)
 	CHK(chk_attn_merge, "ch_attn_merge");
 	CHK(chk_rht32_q8_b, "ch_rht32_q8_b");
 	CHK(chk_gemm_q8k64, "ch_gemm_q8k64");
+	CHK(chk_gemm_q8k64_s, "ch_gemm_q8k64_s");
 	CHK(chk_gemm_bf16, "ch_gemm_bf16");
+	CHK(chk_gemm_bf16_s, "ch_gemm_bf16_s");
 	CHK(chk_gemm_f32, "ch_gemm_f32");
 	CHK(chk_wr_init_b, "ch_wr_init_b");
 	CHK(chk_wr_read_rms_b, "ch_wr_read_rms_b");
@@ -8258,19 +8260,28 @@ gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1pt
 		clFlush(gpuq);
 	}
 	/* Warm initial slots fast, then do bounded O(1) LFU eviction without PCIe thrash. */
-	for(i = 0; i < topk && chmoeused < chmoecap && nprom < 10; i++){
-		if((cpumask & (1u << i)) == 0)
-			continue;
-		int eid = sel[i];
-		int key = layer * chmoene + eid;
-		int ns = chmoeused++;
-		int s = ns / chmoeperslab, so = ns % chmoeperslab;
-		cl_ulong base = (cl_ulong)so * (cl_ulong)chmoestride;
-		clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)chmoew1b, w1ptrs[i], "ch moe w1");
-		clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)chmoew2b, w2ptrs[i], "ch moe w2");
-		chmoeslot[key] = ns;
-		chmoeslotkey[ns] = key;
-		nprom++;
+	{
+		static int vernoprom = -1;
+		int maxprom;
+		if(vernoprom < 0){
+			char *ve = getenv("AIGPU_VERNOPROM");
+			vernoprom = (ve != NULL && atoi(ve) != 0);
+		}
+		maxprom = ch_ver_active ? (vernoprom ? 0 : 1) : 10;
+		for(i = 0; i < topk && chmoeused < chmoecap && nprom < maxprom; i++){
+			if((cpumask & (1u << i)) == 0)
+				continue;
+			int eid = sel[i];
+			int key = layer * chmoene + eid;
+			int ns = chmoeused++;
+			int s = ns / chmoeperslab, so = ns % chmoeperslab;
+			cl_ulong base = (cl_ulong)so * (cl_ulong)chmoestride;
+			clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)chmoew1b, w1ptrs[i], "ch moe w1");
+			clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)chmoew2b, w2ptrs[i], "ch moe w2");
+			chmoeslot[key] = ns;
+			chmoeslotkey[ns] = key;
+			nprom++;
+		}
 	}
 	if(chmoeused >= chmoecap && chmoecap > 0 && nprom == 0){
 		static int evhand;
@@ -8479,7 +8490,20 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 			chp_xsrc = x;
 			chp_xcols = cols;
 		}
-		{
+		if(nt <= 8){
+			size_t sl = 64, sg = (size_t)((nrg + 3) >> 2) * 64;
+			err = clSetKernelArg(chk_gemm_q8k64_s, 0, sizeof(cl_mem), &out);
+			err |= clSetKernelArg(chk_gemm_q8k64_s, 1, sizeof(cl_mem), &w);
+			err |= clSetKernelArg(chk_gemm_q8k64_s, 2, sizeof(cl_mem), &chp_xqs);
+			err |= clSetKernelArg(chk_gemm_q8k64_s, 3, sizeof(cl_mem), &chp_xds);
+			err |= clSetKernelArg(chk_gemm_q8k64_s, 4, sizeof(cl_mem), &chp_xxsums);
+			err |= clSetKernelArg(chk_gemm_q8k64_s, 5, sizeof(int), &rows);
+			err |= clSetKernelArg(chk_gemm_q8k64_s, 6, sizeof(int), &cols);
+			err |= clSetKernelArg(chk_gemm_q8k64_s, 7, sizeof(int), &nt);
+			if(err == CL_SUCCESS)
+				err = chenqprof(CHP_GEMM_Q8, chk_gemm_q8k64_s, 1, &sg, &sl);
+			if(err != CL_SUCCESS) gpuwarn("chk_gemm_q8k64_s", err);
+		} else {
 			size_t bl[2] = { 256, 1 }, bg[2] = { (size_t)((nt + 31) >> 5) * 256, (size_t)((nrg + 15) >> 4) };
 			err = clSetKernelArg(chk_gemm_q8k64, 0, sizeof(cl_mem), &out);
 			err |= clSetKernelArg(chk_gemm_q8k64, 1, sizeof(cl_mem), &w);
@@ -8497,18 +8521,31 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 		return;
 	}
 	if(kd == 0){
-		size_t bl[2] = { 64, 1 };
-		gsz[0] = (size_t)((nt + 15) >> 4) * 64;
-		gsz[1] = (size_t)((rows + 63) >> 6);
-		err = clSetKernelArg(chk_gemm_bf16, 0, sizeof(cl_mem), &out);
-		err |= clSetKernelArg(chk_gemm_bf16, 1, sizeof(cl_mem), &w);
-		err |= clSetKernelArg(chk_gemm_bf16, 2, sizeof(cl_mem), &x);
-		err |= clSetKernelArg(chk_gemm_bf16, 3, sizeof(int), &rows);
-		err |= clSetKernelArg(chk_gemm_bf16, 4, sizeof(int), &cols);
-		err |= clSetKernelArg(chk_gemm_bf16, 5, sizeof(int), &nt);
-		if(err == CL_SUCCESS)
-			err = chenqprof(CHP_GEMM_BF16, chk_gemm_bf16, 2, gsz, bl);
-		if(err != CL_SUCCESS) gpuwarn("chk_gemm_bf16", err);
+		if(nt <= 4){
+			size_t sl = 64, sg = (size_t)((rows + 3) >> 2) * 64;
+			err = clSetKernelArg(chk_gemm_bf16_s, 0, sizeof(cl_mem), &out);
+			err |= clSetKernelArg(chk_gemm_bf16_s, 1, sizeof(cl_mem), &w);
+			err |= clSetKernelArg(chk_gemm_bf16_s, 2, sizeof(cl_mem), &x);
+			err |= clSetKernelArg(chk_gemm_bf16_s, 3, sizeof(int), &rows);
+			err |= clSetKernelArg(chk_gemm_bf16_s, 4, sizeof(int), &cols);
+			err |= clSetKernelArg(chk_gemm_bf16_s, 5, sizeof(int), &nt);
+			if(err == CL_SUCCESS)
+				err = chenqprof(CHP_GEMM_BF16, chk_gemm_bf16_s, 1, &sg, &sl);
+			if(err != CL_SUCCESS) gpuwarn("chk_gemm_bf16_s", err);
+		} else {
+			size_t bl[2] = { 64, 1 };
+			gsz[0] = (size_t)((nt + 15) >> 4) * 64;
+			gsz[1] = (size_t)((rows + 63) >> 6);
+			err = clSetKernelArg(chk_gemm_bf16, 0, sizeof(cl_mem), &out);
+			err |= clSetKernelArg(chk_gemm_bf16, 1, sizeof(cl_mem), &w);
+			err |= clSetKernelArg(chk_gemm_bf16, 2, sizeof(cl_mem), &x);
+			err |= clSetKernelArg(chk_gemm_bf16, 3, sizeof(int), &rows);
+			err |= clSetKernelArg(chk_gemm_bf16, 4, sizeof(int), &cols);
+			err |= clSetKernelArg(chk_gemm_bf16, 5, sizeof(int), &nt);
+			if(err == CL_SUCCESS)
+				err = chenqprof(CHP_GEMM_BF16, chk_gemm_bf16, 2, gsz, bl);
+			if(err != CL_SUCCESS) gpuwarn("chk_gemm_bf16", err);
+		}
 		if(out == chp_xsrc) chp_xsrc = NULL;
 		return;
 	}
