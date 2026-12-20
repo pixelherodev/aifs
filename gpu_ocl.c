@@ -7973,8 +7973,8 @@ gpuchonkattn(int sessid, int layer, int pos)
 		chlayernorm(ip, ip, lc->dsa_knormw, lc->dsa_knormb, idxd, chcfg.dsa_normeps);
 		if(usesel){
 			size_t sgsz = (size_t)npos;
-			float *h_sc = malloc((size_t)npos * 4);
-			int *h_sel = malloc((size_t)topk * 4);
+			size_t tg[2] = { 256, 1 }, tl[2] = { 256, 1 };
+			int tbase = 0, pos0 = npos - 1;
 			err = clSetKernelArg(chk_dsa_score, 0, sizeof(cl_mem), &ch_asc);
 			err |= clSetKernelArg(chk_dsa_score, 1, sizeof(cl_mem), &ch_aiq);
 			err |= clSetKernelArg(chk_dsa_score, 2, sizeof(cl_mem), &ch_aiw);
@@ -7986,15 +7986,16 @@ gpuchonkattn(int sessid, int layer, int pos)
 			if(err == CL_SUCCESS)
 				err = clEnqueueNDRangeKernel(gpuq, chk_dsa_score, 1, NULL, &sgsz, NULL, 0, NULL, NULL);
 			if(err != CL_SUCCESS) gpuwarn("chk_dsa_score", err);
-			clread(ch_asc, CL_TRUE, 0, (size_t)npos * 4, h_sc, "ch dsa read sc");
-			for(int ih = 0; ih < topk; ih++){
-				int bi = 0; float bv = -1e30f;
-				for(int j = 0; j < npos; j++)
-					if(h_sc[j] > bv){ bv = h_sc[j]; bi = j; }
-				h_sel[ih] = bi; h_sc[bi] = -1e30f;
-			}
-			clwrite(ch_asel, CL_FALSE, 0, (size_t)topk * 4, h_sel, "ch dsa write sel");
-			free(h_sc); free(h_sel);
+
+			err = clSetKernelArg(chk_dsa_topk_pf, 0, sizeof(cl_mem), &ch_asel);
+			err |= clSetKernelArg(chk_dsa_topk_pf, 1, sizeof(cl_mem), &ch_asc);
+			err |= clSetKernelArg(chk_dsa_topk_pf, 2, sizeof(int), &tbase);
+			err |= clSetKernelArg(chk_dsa_topk_pf, 3, sizeof(int), &pos0);
+			err |= clSetKernelArg(chk_dsa_topk_pf, 4, sizeof(int), &npos);
+			err |= clSetKernelArg(chk_dsa_topk_pf, 5, sizeof(int), &topk);
+			if(err == CL_SUCCESS)
+				err = clEnqueueNDRangeKernel(gpuq, chk_dsa_topk_pf, 2, NULL, tg, tl, 0, NULL, NULL);
+			if(err != CL_SUCCESS) gpuwarn("chk_dsa_topk_pf decode", err);
 		}
 		err = clSetKernelArg(chk_attn, 0, sizeof(cl_mem), &ch_aattno);
 		err |= clSetKernelArg(chk_attn, 1, sizeof(cl_mem), &ch_aq);
