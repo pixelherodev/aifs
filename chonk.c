@@ -825,6 +825,7 @@ chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, in
 extern void mxfp4gemv_avx2(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
 extern void mxfp4gemv_avx512(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
 extern void mxfp4vnni_avx512(float *out, uchar *codes, uchar *scales, schar *xq, int *xsum, float *xs, int rows, int cols);
+extern void mxfp4vnni4_avx512(float *out, int outstride, uchar *codes, uchar *scales, schar **xq4, int **xsum4, float **xs4, int rows, int cols);
 #endif
 
 static void
@@ -898,6 +899,21 @@ chmxfp4vnnirows(float *out, Tensor *w, schar *xq, int *xsum, float *xs, int r0, 
 }
 
 static void
+chmxfp4vnni4rows(float *out, int outstride, Tensor *w, schar **xq4, int **xsum4, float **xs4, int r0, int r1)
+{
+	int rows = w->rows, cols = w->cols, nb = cols >> 5, cbytes = nb << 4;
+	uchar *codes = (uchar*)w->data + (vlong)r0 * cbytes;
+	uchar *scales = (uchar*)w->data + (vlong)rows * cbytes + (vlong)r0 * nb;
+
+#ifdef ARCH6
+	mxfp4vnni4_avx512(out, outstride, codes, scales, xq4, xsum4, xs4, r1 - r0, cols);
+#else
+	USED(out); USED(outstride); USED(codes); USED(scales); USED(xq4); USED(xsum4); USED(xs4); USED(r1);
+	sysfatal("chmxfp4vnni4rows: requires AVX-512 VNNI");
+#endif
+}
+
+static void
 chmxfp4rows(float *out, Tensor *w, float *x, int r0, int r1)
 {
 	int rows = w->rows, cols = w->cols, nb = cols >> 5, cbytes = nb << 4;
@@ -946,17 +962,65 @@ chonksteppar(int tid, int nactive, int *sense)
 		int xq1s = ((lat + 31) >> 5) * 32;
 		int xs1s = (lat + 31) >> 5;
 		int xsum1s = xs1s * 8;
+		int xq2s = ((edff + 31) >> 5) * 32;
+		int xs2s = (edff + 31) >> 5;
+		int xsum2s = xs2s * 8;
+		float *eh4 = nil, *eo4 = nil;
+		schar *xq2b = nil;
+		int *xsum2b = nil;
+		float *xs2b = nil;
 
+		if(usevnni){
+			eh4 = malloc((ulong)4 * (ulong)edff * sizeof(float));
+			eo4 = malloc((ulong)4 * (ulong)lat * sizeof(float));
+			xq2b = malloc((ulong)4 * (ulong)xq2s);
+			xsum2b = malloc((ulong)4 * (ulong)xsum2s * sizeof(int));
+			xs2b = malloc((ulong)4 * (ulong)xs2s * sizeof(float));
+			if(eh4 == nil || eo4 == nil || xq2b == nil || xsum2b == nil || xs2b == nil)
+				sysfatal("chonksteppar: out of memory");
+		}
 		memset(ls, 0, (ulong)nt * (ulong)lat * sizeof(float));
 		for(;;){
 			int ai0 = (int)ainc(&cw.gpujob1) - 1;
-			int eid, off, cnt, p, j;
+			int eid, off, cnt, p, j, q;
 			if(ai0 >= nact)
 				break;
 			eid = cw.pf_act[ai0];
 			off = cw.pf_eoff[eid];
 			cnt = cw.pf_ecnt[eid];
-			for(p = 0; p < cnt; p++){
+			p = 0;
+			if(usevnni){
+				for(; p + 4 <= cnt; p += 4){
+					schar *xq1p[4], *xq2p[4];
+					int *xsum1p[4], *xsum2p[4];
+					float *xs1p[4], *xs2p[4];
+					for(q = 0; q < 4; q++){
+						int t = cw.pf_etok[off + p + q];
+						xq1p[q] = cw.pf_xq1 + (vlong)t * xq1s;
+						xsum1p[q] = cw.pf_xsum1 + (vlong)t * xsum1s;
+						xs1p[q] = cw.pf_xs1 + (vlong)t * xs1s;
+						xq2p[q] = xq2b + (vlong)q * xq2s;
+						xsum2p[q] = xsum2b + (vlong)q * xsum2s;
+						xs2p[q] = xs2b + (vlong)q * xs2s;
+					}
+					chmxfp4vnni4rows(eh4, edff, &lw->mxw1[eid], xq1p, xsum1p, xs1p, 0, edff);
+					for(q = 0; q < 4; q++){
+						float *ehq = eh4 + (vlong)q * edff;
+						chclampedrelu2(ehq, edff, ai->sqreluclamp);
+						chmxfp4quantx(xq2p[q], xsum2p[q], xs2p[q], ehq, edff);
+					}
+					chmxfp4vnni4rows(eo4, lat, &lw->mxw2[eid], xq2p, xsum2p, xs2p, 0, lat);
+					for(q = 0; q < 4; q++){
+						int t = cw.pf_etok[off + p + q];
+						float wi = cw.pf_ewt[off + p + q];
+						float *dst = ls + (vlong)t * lat;
+						float *eoq = eo4 + (vlong)q * lat;
+						for(j = 0; j < lat; j++)
+							dst[j] += wi * eoq[j];
+					}
+				}
+			}
+			for(; p < cnt; p++){
 				int t = cw.pf_etok[off + p];
 				float wi = cw.pf_ewt[off + p];
 				float *dst = ls + (vlong)t * lat;
@@ -976,6 +1040,10 @@ chonksteppar(int tid, int nactive, int *sense)
 				for(j = 0; j < lat; j++)
 					dst[j] += wi * eo[j];
 			}
+		}
+		if(usevnni){
+			free(eh4); free(eo4);
+			free(xq2b); free(xsum2b); free(xs2b);
 		}
 		return;
 	}
@@ -1356,7 +1424,7 @@ chonkpfbufinit(AI *ai, int maxb, int nactive)
 static int
 chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 {
-	enum { CHPFB = 64 };
+	enum { CHPFB = 1024 };
 	AI *ai = s->ai;
 	int d = (int)ai->dmodel, ne = (int)ai->nexperts;
 	int lat = (int)ai->moe_latentdim, topk = (int)ai->nexperts_used;
@@ -1407,8 +1475,8 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 			if(lw->is_moe){
 				int nact = 0, run = 0;
 				vlong ebytes = 0;
-				int sel[CHPFB][32];
-				float wt[CHPFB][32];
+				static int sel[CHPFB][32];
+				static float wt[CHPFB][32];
 
 				w0 = nsec();
 				gpuchonkpfmoepre(sid, l, nt, cw.pf_mglog, cw.pf_mlatx);
