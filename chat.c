@@ -215,6 +215,12 @@ aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nh
 			ntok = appendtok(tokbuf, ntok, maxbuf, 3);	/* [INST] */
 			ntok = appendstr(s, tokbuf, ntok, maxbuf, usertext);
 			ntok = appendtok(tokbuf, ntok, maxbuf, 4);	/* [/INST] */
+			/* Tekken v15: no newline after [THINK]; fs.c assumes decode starts in think phase. */
+			ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->thinkstart);
+			if(s->config.nothink)
+				ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->thinkend);
+			else
+				s->inthink = 1;
 		}
 		if(ntok < 0){
 			free(tokbuf);
