@@ -7254,6 +7254,7 @@ static int ch_xrht_cols;
 enum { MAXCHSLABS = 8 };
 static cl_mem chmoeslabs[MAXCHSLABS];
 static int chmoenslabs, chmoeperslab;
+static int chmoeinitnslabs, chmoeinitcap;
 static int chmoecap, chmoeused, chmoenl, chmoene, chmoelat, chmoedff;
 static long long chmoew1b, chmoew2b, chmoestride;
 static int *chmoeslot, *chmoehits, *chmoeslotkey;
@@ -8113,6 +8114,8 @@ gpuchonkmoecacheinit(int nlayers, int nexperts, int moe_lat, int moe_dff, long l
 	chmoenslabs = nslabs;
 	chmoeperslab = perslab;
 	chmoecap = total;
+	chmoeinitnslabs = nslabs;
+	chmoeinitcap = total;
 	chmoeused = 0;
 	chmoenl = nlayers;
 	chmoene = nexperts;
@@ -9474,9 +9477,22 @@ gpuchonkpfend(int sessid, int nt)
 void
 gpuchonkpffree(void)
 {
-	if(!chready || chpf_maxb <= 0)
+	if(!chready)
 		return;
 	pthread_mutex_lock(&gpulock);
-	chpffree_locked();
+	if(chpf_maxb > 0)
+		chpffree_locked();
+	/* Restore decode MoE slabs reclaimed during large prefill. */
+	if(chmoenslabs < chmoeinitnslabs && chmoeperslab > 0 && chmoestride > 0){
+		int si;
+		for(si = chmoenslabs; si < chmoeinitnslabs; si++){
+			int cnt = (si == chmoeinitnslabs - 1) ? (chmoeinitcap - si * chmoeperslab) : chmoeperslab;
+			chmoeslabs[si] = clbufnew(CL_MEM_READ_WRITE, (size_t)cnt * (size_t)chmoestride, NULL, "ch moe slab");
+		}
+		chmoenslabs = chmoeinitnslabs;
+		chmoecap = chmoeinitcap;
+		fprintf(stderr, "gpu_ocl: restored MoE slabs for decode (%d slots = %.2f GiB ring)\n",
+			chmoecap, (double)chmoecap * (double)chmoestride / (1024.0 * 1024.0 * 1024.0));
+	}
 	pthread_mutex_unlock(&gpulock);
 }
