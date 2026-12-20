@@ -7215,7 +7215,7 @@ static int nchtensors;
 static ChonkSess chsess[MAXCHONKSESS];
 static cl_program chprog;
 static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32, chk_rht32_q8, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
-static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum, chk_moe_w1_relu2_b, chk_moe_w2_sum_b;
+static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum, chk_moe_w1_relu2_b, chk_moe_w2_sum_b, chk_moe_w1_relu2_d, chk_moe_w2_sum_d;
 static cl_kernel chk_moe_pf_w1_relu2, chk_moe_pf_w2, chk_moe_pf_reduce, chk_quant32_i8;
 static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn, chk_attn_split, chk_attn_merge;
 static cl_mem ch_aopart, ch_ampart, ch_alpart;
@@ -7254,7 +7254,7 @@ static cl_mem ch_xqs, ch_xds, ch_xxsums;
 static int ch_xrht_cols;
 enum { CHVER_MAX = 4 };
 static int ch_ver_active, ch_ver_nt;
-static cl_mem ch_ver_st[CHVER_MAX - 1], ch_ver_cv[CHVER_MAX - 1], ch_ver_logits, ch_ver_hotsum;
+static cl_mem ch_ver_st[CHVER_MAX - 1], ch_ver_cv[CHVER_MAX - 1], ch_ver_logits, ch_ver_hotsum, ch_ver_meh;
 
 enum { MAXCHSLABS = 8 };
 static cl_mem chmoeslabs[MAXCHSLABS];
@@ -7344,6 +7344,8 @@ chbuildprog(void)
 	CHK(chk_moe_w2_sum, "ch_moe_w2_sum");
 	CHK(chk_moe_w1_relu2_b, "ch_moe_w1_relu2_b");
 	CHK(chk_moe_w2_sum_b, "ch_moe_w2_sum_b");
+	CHK(chk_moe_w1_relu2_d, "ch_moe_w1_relu2_d");
+	CHK(chk_moe_w2_sum_d, "ch_moe_w2_sum_d");
 	CHK(chk_moe_pf_w1_relu2, "ch_moe_pf_w1_relu2");
 	CHK(chk_moe_pf_w2, "ch_moe_pf_w2");
 	CHK(chk_moe_pf_reduce, "ch_moe_pf_reduce");
@@ -9733,7 +9735,8 @@ gpuchonkverifybegin(int sessid, int nt)
 		}
 		ch_ver_logits = clbufnew(CL_MEM_READ_WRITE, lsz, NULL, "ch ver logits");
 		ch_ver_hotsum = clbufnew(CL_MEM_READ_WRITE, (size_t)CHVER_MAX * (size_t)chcfg.moe_lat * 4, NULL, "ch ver hotsum");
-		if(ch_ver_logits == NULL || ch_ver_hotsum == NULL){
+		ch_ver_meh = clbufnew(CL_MEM_READ_WRITE, (size_t)16 * (size_t)CHVER_MAX * (size_t)chmoedff * 4, NULL, "ch ver meh");
+		if(ch_ver_logits == NULL || ch_ver_hotsum == NULL || ch_ver_meh == NULL){
 			pthread_mutex_unlock(&gpulock);
 			return -1;
 		}
@@ -9776,7 +9779,6 @@ gpuchonkverifyend(int sessid, int nt, float *logitsout)
 void
 gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void **allw1, void **allw2, unsigned int *cmasks, float *hotsums)
 {
-	typedef struct { cl_ulong o[16]; float w[16]; int t[16]; } ChMoeVBatch;
 	static cl_ulong offs[MAXCHSLABS][128];
 	static float wts[MAXCHSLABS][128];
 	static int toks[MAXCHSLABS][128];
@@ -9826,10 +9828,14 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 	}
 	clEnqueueFillBuffer(gpuq, ch_ver_hotsum, &z, 4, 0, nb, 0, NULL, NULL);
 	if(anyhot){
+		typedef struct { cl_ulong o[16]; float w0[16], w1[16], w2[16], w3[16]; cl_uint m[16]; } ChMoeDBatch;
 		cl_ulong w1b = (cl_ulong)chmoew1b;
 		for(si = 0; si < chmoenslabs; si++){
-			int n = cnt[si], a, b, off0 = 0;
-			/* Group identical expert offsets together for L2 cache reuse across tokens. */
+			int n = cnt[si], a, b, nu = 0, off0 = 0;
+			static cl_ulong uoffs[128];
+			static float uw[128][4];
+			static cl_uint um[128];
+			/* Sort by expert offset, then collapse duplicates across tokens into bitmasks. */
 			for(a = 1; a < n; a++){
 				cl_ulong ko = offs[si][a];
 				float kw = wts[si][a];
@@ -9845,9 +9851,22 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 				wts[si][b + 1] = kw;
 				toks[si][b + 1] = kt;
 			}
-			while(off0 < n){
-				int nh = n - off0;
-				ChMoeVBatch mb;
+			for(a = 0; a < n; a++){
+				int ti = toks[si][a];
+				if(nu > 0 && uoffs[nu - 1] == offs[si][a]){
+					uw[nu - 1][ti] += wts[si][a];
+					um[nu - 1] |= (1u << ti);
+				} else {
+					uoffs[nu] = offs[si][a];
+					uw[nu][0] = uw[nu][1] = uw[nu][2] = uw[nu][3] = 0.0f;
+					uw[nu][ti] = wts[si][a];
+					um[nu] = (1u << ti);
+					nu++;
+				}
+			}
+			while(off0 < nu){
+				int nh = nu - off0;
+				ChMoeDBatch mb;
 				size_t l1[2] = { 128, 1 }, g1[2];
 				size_t l2 = 128, g2 = (size_t)((chmoelat + 7) >> 3) * 128;
 				cl_int err;
@@ -9855,34 +9874,37 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 				if(nh > 16) nh = 16;
 				memset(&mb, 0, sizeof(mb));
 				for(k = 0; k < nh; k++){
-					mb.o[k] = offs[si][off0 + k];
-					mb.w[k] = wts[si][off0 + k];
-					mb.t[k] = toks[si][off0 + k];
+					mb.o[k] = uoffs[off0 + k];
+					mb.w0[k] = uw[off0 + k][0];
+					mb.w1[k] = uw[off0 + k][1];
+					mb.w2[k] = uw[off0 + k][2];
+					mb.w3[k] = uw[off0 + k][3];
+					mb.m[k] = um[off0 + k];
 				}
 				g1[0] = (size_t)((chmoedff + 7) >> 3) * 128;
 				g1[1] = (size_t)nh;
-				err = clSetKernelArg(chk_moe_w1_relu2_b, 0, sizeof(cl_mem), &ch_meh);
-				err |= clSetKernelArg(chk_moe_w1_relu2_b, 1, sizeof(cl_mem), &chmoeslabs[si]);
-				err |= clSetKernelArg(chk_moe_w1_relu2_b, 2, sizeof(mb), &mb);
-				err |= clSetKernelArg(chk_moe_w1_relu2_b, 3, sizeof(cl_mem), &chp_mlatx);
-				err |= clSetKernelArg(chk_moe_w1_relu2_b, 4, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_moe_w1_relu2_b, 5, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_w1_relu2_b, 6, sizeof(float), &chcfg.sqreluclamp);
+				err = clSetKernelArg(chk_moe_w1_relu2_d, 0, sizeof(cl_mem), &ch_ver_meh);
+				err |= clSetKernelArg(chk_moe_w1_relu2_d, 1, sizeof(cl_mem), &chmoeslabs[si]);
+				err |= clSetKernelArg(chk_moe_w1_relu2_d, 2, sizeof(mb), &mb);
+				err |= clSetKernelArg(chk_moe_w1_relu2_d, 3, sizeof(cl_mem), &chp_mlatx);
+				err |= clSetKernelArg(chk_moe_w1_relu2_d, 4, sizeof(int), &chmoedff);
+				err |= clSetKernelArg(chk_moe_w1_relu2_d, 5, sizeof(int), &chmoelat);
+				err |= clSetKernelArg(chk_moe_w1_relu2_d, 6, sizeof(float), &chcfg.sqreluclamp);
 				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_MOE_W1, chk_moe_w1_relu2_b, 2, g1, l1);
-				if(err != CL_SUCCESS) gpuwarn("chk_moe_w1_relu2_b", err);
-				err = clSetKernelArg(chk_moe_w2_sum_b, 0, sizeof(cl_mem), &ch_ver_hotsum);
-				err |= clSetKernelArg(chk_moe_w2_sum_b, 1, sizeof(cl_mem), &chmoeslabs[si]);
-				err |= clSetKernelArg(chk_moe_w2_sum_b, 2, sizeof(mb), &mb);
-				err |= clSetKernelArg(chk_moe_w2_sum_b, 3, sizeof(cl_mem), &ch_meh);
-				err |= clSetKernelArg(chk_moe_w2_sum_b, 4, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_w2_sum_b, 5, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_moe_w2_sum_b, 6, sizeof(int), &nh);
-				err |= clSetKernelArg(chk_moe_w2_sum_b, 7, sizeof(int), &nt);
-				err |= clSetKernelArg(chk_moe_w2_sum_b, 8, sizeof(cl_ulong), &w1b);
+					err = chenqprof(CHP_MOE_W1, chk_moe_w1_relu2_d, 2, g1, l1);
+				if(err != CL_SUCCESS) gpuwarn("chk_moe_w1_relu2_d", err);
+				err = clSetKernelArg(chk_moe_w2_sum_d, 0, sizeof(cl_mem), &ch_ver_hotsum);
+				err |= clSetKernelArg(chk_moe_w2_sum_d, 1, sizeof(cl_mem), &chmoeslabs[si]);
+				err |= clSetKernelArg(chk_moe_w2_sum_d, 2, sizeof(mb), &mb);
+				err |= clSetKernelArg(chk_moe_w2_sum_d, 3, sizeof(cl_mem), &ch_ver_meh);
+				err |= clSetKernelArg(chk_moe_w2_sum_d, 4, sizeof(int), &chmoelat);
+				err |= clSetKernelArg(chk_moe_w2_sum_d, 5, sizeof(int), &chmoedff);
+				err |= clSetKernelArg(chk_moe_w2_sum_d, 6, sizeof(int), &nh);
+				err |= clSetKernelArg(chk_moe_w2_sum_d, 7, sizeof(int), &nt);
+				err |= clSetKernelArg(chk_moe_w2_sum_d, 8, sizeof(cl_ulong), &w1b);
 				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_MOE_W2, chk_moe_w2_sum_b, 1, &g2, &l2);
-				if(err != CL_SUCCESS) gpuwarn("chk_moe_w2_sum_b", err);
+					err = chenqprof(CHP_MOE_W2, chk_moe_w2_sum_d, 1, &g2, &l2);
+				if(err != CL_SUCCESS) gpuwarn("chk_moe_w2_sum_d", err);
 				off0 += nh;
 			}
 		}
