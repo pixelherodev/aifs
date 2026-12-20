@@ -58,7 +58,7 @@ avx_p9p.o: avx_p9p.c .p9p/dat.h .p9p/fns.h port_p9p.h
 	cp avx_p9p.c .p9p/avx_p9p.c
 	$CC $CFLAGS -o $target .p9p/avx_p9p.c
 
-gpu_ocl.o: gpu_ocl.c gpu.h gpu_kernels.h
+gpu_ocl.o: gpu_ocl.c gpu.h gpu_kernels.h chonk_ocl.h
 	cc -O3 -Wall -c gpu_ocl.c -o $target
 
 gputransformer.o: gputransformer.c .p9p/dat.h .p9p/fns.h gpu.h port_p9p.h

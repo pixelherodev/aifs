@@ -181,3 +181,40 @@ void gpudflashctx(int sessid, int startpos, int ntok);
 void gpudflashctxbatch(int *sessids, int *startpos, int *ntoks, int *tokoffs, int nbatch, int tot);
 void gpudflashdraft(int sessid, float *xembed, int ctxpos, int blk, float *predhout, float *topkv, int *topki);
 void gpudflashdraftbatch(int *sessids, float *xembed, int *ctxpos, int *blks, int nbatch, float *predhout, float *topkv, int *topki);
+
+typedef struct GpuChonkCfg GpuChonkCfg;
+struct GpuChonkCfg {
+	int nlayers, ngdp, nfull, dmodel, nvocab, nres;
+	int nheads, dhead;
+	int gdp_nqk, gdp_nv, gdp_dk, gdp_dv, gdp_convk, gdp_nh;
+	int dsa_nheads, dsa_dhead, dsa_topk;
+	int dff, nexperts, moe_lat, shared_dff;
+	int rmsfinal, wr_readout, wcls;
+	float rmsnormeps, dsa_normeps, sqreluclamp;
+};
+
+typedef struct GpuChonkLayerCfg GpuChonkLayerCfg;
+struct GpuChonkLayerCfg {
+	int type, is_moe, gidx, fidx;
+	int wr_aread, wr_awrite, wr_aretain, rmsatt;
+	int gdp_wq, gdp_wk, gdp_wv, gdp_wogate, gdp_wdecay, gdp_wbeta, gdp_wo;
+	int gdp_qconv, gdp_kconv, gdp_vconv, gdp_alog, gdp_dtbias, gdp_onorm;
+	int wq, wk, wv, wo;
+	int dsa_qinw, dsa_qinb, dsa_wqb, dsa_wproj, dsa_wk, dsa_knormw, dsa_knormb;
+	int wr_fread, wr_fwrite, wr_fretain, rmsffn;
+	int lat_reader, lat_prenorm, gate, lat_biases, lat_down, lat_norm, lat_up;
+	int shr_w1, shr_w2;
+	int w1, w2;
+};
+
+int gpuchonkupload(int isf32, long long nbytes, void *src);
+int gpuchonkinit(GpuChonkCfg *cfg);
+void gpuchonklayerreg(int layer, GpuChonkLayerCfg *lc);
+int gpuchonkready(void);
+void gpuchonksessionfree(int sessid);
+void gpuchonkstepstart(int sessid, float *embed, int needpos);
+void gpuchonkattn(int sessid, int layer, int pos);
+void gpuchonkdense(int sessid, int layer);
+void gpuchonkmoepre(int sessid, int layer, float *mglog, float *latx, float *shtmp);
+void gpuchonkmoepost(int sessid, int layer, float *latsum);
+void gpuchonkcls(int sessid, float *logitsout);

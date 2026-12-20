@@ -3,6 +3,9 @@
 #include <fcall.h>
 #include "dat.h"
 #include "fns.h"
+#ifdef USE_GPU
+#include "gpu.h"
+#endif
 
 /*
  * CPU forward pass for ACHONK (NemoChonk-Nano-95B-A7B-Preview).
@@ -210,6 +213,10 @@ struct ChonkWork {
 	int msel[32];
 	float mw[32];
 	AI *bufai;
+#ifdef USE_GPU
+	int gpumoe;
+	LayerWeights *gpulw;
+#endif
 };
 
 static ChonkWork cw;
@@ -326,6 +333,10 @@ chonkfree(AISession *s)
 {
 	if(s == nil)
 		return;
+#ifdef USE_GPU
+	if(s->gpusessid >= 0 && gpuchonkready())
+		gpuchonksessionfree(s->gpusessid);
+#endif
 	free(s->ch_kcache); s->ch_kcache = nil;
 	free(s->ch_vcache); s->ch_vcache = nil;
 	free(s->ch_idxcache); s->ch_idxcache = nil;
@@ -774,6 +785,35 @@ chonksteppar(int tid, int nactive, int *sense)
 	vlong w0;
 	uvlong tc;
 
+#ifdef USE_GPU
+	if(cw.gpumoe){
+		LayerWeights *lw = cw.gpulw;
+		int topk = (int)ai->nexperts_used, lat = (int)ai->moe_latentdim, edff = (int)ai->moe_dff;
+		float *tl = cw.mlat_t[tid], *eh = cw.meh_t[tid], *eout = cw.meout_t[tid];
+		int i, j;
+		memset(tl, 0, (ulong)lat * sizeof(float));
+		for(i = tid; i < topk; i += nactive){
+			int eid = cw.msel[i];
+			float wi = cw.mw[i];
+			chgemv(eh, &lw->mxw1[eid], cw.mlatx);
+			chclampedrelu2(eh, edff, ai->sqreluclamp);
+			chgemv(eout, &lw->mxw2[eid], eh);
+			for(j = 0; j < lat; j++)
+				tl[j] += wi * eout[j];
+		}
+		barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+		if(tid == 0){
+			memset(cw.mlatsum, 0, (ulong)lat * sizeof(float));
+			for(i = 0; i < nactive; i++){
+				float *ti = cw.mlat_t[i];
+				for(j = 0; j < lat; j++)
+					cw.mlatsum[j] += ti[j];
+			}
+		}
+		return;
+	}
+#endif
+
 	for(t = 0; t < cw.ntokens; t++){
 		u32int tok = cw.tokens[t];
 		u32int pos = cw.startpos + (u32int)t;
@@ -868,6 +908,250 @@ chonksteppar(int tid, int nactive, int *sense)
 	}
 }
 
+#ifdef USE_GPU
+static int chgpu_inited;
+static AI *chgpu_ai;
+
+static int
+chtup(Tensor *t)
+{
+	int kind = 0;
+
+	if(t == nil || t->data == nil || t->rows <= 0 || t->cols <= 0)
+		return 0;
+	if(t->kind == BF16)
+		kind = 0;
+	else if(t->kind == F32)
+		kind = 1;
+	else if(t->kind == Q8_K64)
+		kind = 2;
+	else
+		sysfatal("chonk gpu: unsupported tensor kind %d (%dx%d)", t->kind, t->rows, t->cols);
+	return gpuchonkupload(kind, tbytes(t), t->data);
+}
+
+static int
+chonkgpuinit(AI *ai)
+{
+	GpuChonkCfg cfg;
+	GpuChonkLayerCfg lc;
+	int l;
+
+	if(chgpu_inited)
+		return (chgpu_ai == ai && gpuchonkready()) ? 0 : -1;
+	if(!gpuactive())
+		return -1;
+	chgpu_inited = 1;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.nlayers = (int)ai->nlayers;
+	cfg.ngdp = ai->ch_ngdp;
+	cfg.nfull = ai->ch_nfull;
+	cfg.dmodel = (int)ai->dmodel;
+	cfg.nvocab = (int)ai->nvocab;
+	cfg.nres = (int)ai->nresiduals;
+	cfg.nheads = (int)ai->nheads;
+	cfg.dhead = (int)ai->dhead;
+	cfg.gdp_nqk = (int)ai->gdp_nqkheads;
+	cfg.gdp_nv = (int)ai->gdp_nvheads;
+	cfg.gdp_dk = (int)ai->gdp_dk;
+	cfg.gdp_dv = (int)ai->gdp_dv;
+	cfg.gdp_convk = (int)ai->gdp_convk;
+	cfg.gdp_nh = (int)ai->gdp_nhouseholder;
+	cfg.dsa_nheads = (int)ai->dsa_nheads;
+	cfg.dsa_dhead = (int)ai->dsa_dhead;
+	cfg.dsa_topk = (int)ai->dsa_topk;
+	cfg.dff = (int)ai->dff;
+	cfg.nexperts = (int)ai->nexperts;
+	cfg.moe_lat = (int)ai->moe_latentdim;
+	cfg.shared_dff = (int)ai->shared_dff;
+	cfg.rmsnormeps = ai->rmsnormε;
+	cfg.dsa_normeps = ai->dsa_normeps;
+	cfg.sqreluclamp = ai->sqreluclamp;
+	cfg.rmsfinal = chtup(&ai->rmsfinalweight);
+	cfg.wr_readout = chtup(&ai->wr_readout);
+	cfg.wcls = chtup(&ai->wcls);
+	if(gpuchonkinit(&cfg) < 0)
+		return -1;
+	for(l = 0; l < (int)ai->nlayers; l++){
+		LayerWeights *lw = &ai->layers[l];
+		memset(&lc, 0, sizeof(lc));
+		lc.type = (lw->type == LAYER_LINEAR_ATTN) ? 1 : ((lw->type == LAYER_DENSE_FFN) ? 2 : 0);
+		lc.is_moe = lw->is_moe;
+		lc.gidx = ai->ch_gdpidx[l];
+		lc.fidx = ai->ch_fullidx[l];
+		if(lw->type != LAYER_DENSE_FFN){
+			lc.wr_aread = chtup(&lw->wr_aread);
+			lc.wr_awrite = chtup(&lw->wr_awrite);
+			lc.wr_aretain = chtup(&lw->wr_aretain);
+			lc.rmsatt = chtup(&lw->rmsattweight);
+			if(lw->type == LAYER_LINEAR_ATTN){
+				lc.gdp_wq = chtup(&lw->gdp_wq);
+				lc.gdp_wk = chtup(&lw->gdp_wk);
+				lc.gdp_wv = chtup(&lw->gdp_wv);
+				lc.gdp_wogate = chtup(&lw->gdp_wogate);
+				lc.gdp_wdecay = chtup(&lw->gdp_wdecay);
+				lc.gdp_wbeta = chtup(&lw->gdp_wbeta);
+				lc.gdp_wo = chtup(&lw->gdp_wo);
+				lc.gdp_qconv = chtup(&lw->gdp_qconv);
+				lc.gdp_kconv = chtup(&lw->gdp_kconv);
+				lc.gdp_vconv = chtup(&lw->gdp_vconv);
+				lc.gdp_alog = chtup(&lw->gdp_alog);
+				lc.gdp_dtbias = chtup(&lw->gdp_dtbias);
+				lc.gdp_onorm = chtup(&lw->gdp_onorm);
+			} else {
+				lc.wq = chtup(&lw->wq);
+				lc.wk = chtup(&lw->wk);
+				lc.wv = chtup(&lw->wv);
+				lc.wo = chtup(&lw->wo);
+				lc.dsa_qinw = chtup(&lw->dsa_qinw);
+				lc.dsa_qinb = chtup(&lw->dsa_qinb);
+				lc.dsa_wqb = chtup(&lw->dsa_wqb);
+				lc.dsa_wproj = chtup(&lw->dsa_wproj);
+				lc.dsa_wk = chtup(&lw->dsa_wk);
+				lc.dsa_knormw = chtup(&lw->dsa_knormw);
+				lc.dsa_knormb = chtup(&lw->dsa_knormb);
+			}
+		}
+		if(lw->is_moe || lw->type == LAYER_DENSE_FFN){
+			lc.wr_fread = chtup(&lw->wr_fread);
+			lc.wr_fwrite = chtup(&lw->wr_fwrite);
+			lc.wr_fretain = chtup(&lw->wr_fretain);
+			lc.rmsffn = chtup(&lw->rmsffnweight);
+			if(lw->is_moe){
+				lc.lat_reader = chtup(&lw->lat_reader);
+				lc.lat_prenorm = chtup(&lw->lat_prenorm);
+				lc.gate = chtup(&lw->gate);
+				lc.lat_biases = chtup(&lw->lat_biases);
+				lc.lat_down = chtup(&lw->lat_down);
+				lc.lat_norm = chtup(&lw->lat_norm);
+				lc.lat_up = chtup(&lw->lat_up);
+				lc.shr_w1 = chtup(&lw->shr_w1);
+				lc.shr_w2 = chtup(&lw->shr_w2);
+			} else {
+				lc.w1 = chtup(&lw->w1);
+				lc.w2 = chtup(&lw->w2);
+			}
+		}
+		gpuchonklayerreg(l, &lc);
+	}
+	chgpu_ai = ai;
+	return 0;
+}
+
+static void
+chmoeroute(AI *ai, LayerWeights *lw)
+{
+	int ne = (int)ai->nexperts, topk = (int)ai->nexperts_used;
+	int i, j, bi;
+	float wsum = 0.0f;
+
+	for(i = 0; i < ne; i++)
+		cw.msig[i] = chsig(cw.mglog[i]);
+	for(i = 0; i < topk; i++){
+		float bv = -1e30f;
+		bi = 0;
+		for(j = 0; j < ne; j++){
+			float key = cw.msig[j] + chload1(&lw->lat_biases, j);
+			int k, used = 0;
+			for(k = 0; k < i; k++){
+				if(cw.msel[k] == j){
+					used = 1;
+					break;
+				}
+			}
+			if(!used && key > bv){
+				bv = key;
+				bi = j;
+			}
+		}
+		cw.msel[i] = bi;
+		cw.mw[i] = cw.msig[bi];
+		wsum += cw.mw[i];
+	}
+	for(i = 0; i < topk; i++)
+		cw.mw[i] = (cw.mw[i] / wsum) * ai->moe_routedscale;
+}
+
+static int
+chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout)
+{
+	AI *ai = s->ai;
+	int d = (int)ai->dmodel, nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
+	int sid = (s->gpusessid >= 0) ? s->gpusessid : 0;
+	int t, l, i, sense;
+	u32int targetgen;
+	vlong w0;
+
+	for(t = 0; t < ntokens; t++){
+		u32int tok = tokens[t];
+		int pos = (int)(startpos + (u32int)t);
+		Tensor erow = tensorsliceoffset(&ai->tokenembeddingtable, (vlong)tok * d, d);
+		w0 = nsec();
+		tensorcopyf32(cw.u, erow.data, erow.kind, d);
+		gpuchonkstepstart(sid, cw.u, pos + 1);
+		pool.wall.embed += nsec() - w0;
+		pool.wall.bytes_embed += tensorbytes(ai->tokenembeddingtable.kind, 1, d);
+
+		for(l = 0; l < (int)ai->nlayers; l++){
+			LayerWeights *lw = &ai->layers[l];
+			if(lw->type != LAYER_DENSE_FFN){
+				w0 = nsec();
+				gpuchonkattn(sid, l, pos);
+				if(lw->type == LAYER_LINEAR_ATTN)
+					pool.wall.gpugdn += nsec() - w0;
+				else
+					pool.wall.gpuattn += nsec() - w0;
+			}
+			if(lw->is_moe){
+				vlong ebytes = 0;
+				w0 = nsec();
+				gpuchonkmoepre(sid, l, cw.mglog, cw.mlatx, cw.mtmp);
+				pool.wall.router += nsec() - w0;
+				pool.wall.bytes_router += tbytes(&lw->gate) + tbytes(&lw->lat_down) + tbytes(&lw->shr_w1) + tbytes(&lw->shr_w2);
+
+				w0 = nsec();
+				chmoeroute(ai, lw);
+				cw.gpumoe = 1;
+				cw.gpulw = lw;
+				cw.s = s;
+				pool.taskmode = TASK_CHONK;
+				pool.nactive = nactive;
+				coherence();
+				targetgen = pool.taskgen + 1;
+				pool.taskgen = targetgen;
+				sense = pool.bar.releasesense;
+				chonksteppar(0, nactive, &sense);
+				for(i = 1; i < nactive; i++)
+					mwait(&pool.donegen[i], targetgen);
+				pool.taskmode = TASK_FORWARD;
+				cw.gpumoe = 0;
+				for(i = 0; i < (int)ai->nexperts_used; i++)
+					ebytes += tbytes(&lw->mxw1[cw.msel[i]]) + tbytes(&lw->mxw2[cw.msel[i]]);
+				pool.wall.w13 += nsec() - w0;
+				pool.wall.bytes_w13 += ebytes;
+
+				w0 = nsec();
+				gpuchonkmoepost(sid, l, cw.mlatsum);
+				pool.wall.w2 += nsec() - w0;
+				pool.wall.bytes_w2 += tbytes(&lw->lat_up) + tbytes(&lw->lat_norm);
+			} else if(lw->type == LAYER_DENSE_FFN){
+				w0 = nsec();
+				gpuchonkdense(sid, l);
+				pool.wall.w13 += nsec() - w0;
+				pool.wall.bytes_w13 += tbytes(&lw->w1) + tbytes(&lw->w2);
+			}
+		}
+		if(t == ntokens - 1 && logitsout != nil){
+			w0 = nsec();
+			gpuchonkcls(sid, logitsout);
+			pool.wall.gpucls += nsec() - w0;
+			pool.wall.bytesgpucls += tbytes(&ai->wcls);
+		}
+	}
+	return 0;
+}
+#endif
+
 int
 chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout)
 {
@@ -878,6 +1162,10 @@ chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *
 	if(ntokens <= 0)
 		return 0;
 	chonkbufinit(s->ai, nactive);
+#ifdef USE_GPU
+	if(chonkgpuinit(s->ai) == 0 && gpuchonkready())
+		return chonkgpuforward(s, tokens, ntokens, startpos, logitsout);
+#endif
 	chonkstateinit(s, (int)startpos + ntokens);
 
 	cw.s = s;
