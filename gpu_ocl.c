@@ -8258,9 +8258,9 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 		return;
 	}
 	if(kd == 0){
-		size_t bl[2] = { 128, 1 };
-		gsz[0] = (size_t)((nt + 31) >> 5) * 128;
-		gsz[1] = (size_t)((rows + 127) >> 7);
+		size_t bl[2] = { 64, 1 };
+		gsz[0] = (size_t)((nt + 15) >> 4) * 64;
+		gsz[1] = (size_t)((rows + 63) >> 6);
 		err = clSetKernelArg(chk_gemm_bf16, 0, sizeof(cl_mem), &out);
 		err |= clSetKernelArg(chk_gemm_bf16, 1, sizeof(cl_mem), &w);
 		err |= clSetKernelArg(chk_gemm_bf16, 2, sizeof(cl_mem), &x);
