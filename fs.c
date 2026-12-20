@@ -753,7 +753,7 @@ createsession(Srv *srv)
 			return nil;
 		}
 #ifdef USE_GPU
-		if(usegpu && s->session.gpusessid <= 0){
+		if(usegpu && srvstate.model.arch != ACHONK && s->session.gpusessid <= 0){
 			aisessionfreeshared(&s->session);
 			if(evictidlesession())
 				continue;

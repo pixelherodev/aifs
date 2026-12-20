@@ -227,6 +227,13 @@ struct ChonkWork {
 	uchar _pad1[64 - sizeof(long)];
 	long gpujob2;
 	uchar _pad2[64 - sizeof(long)];
+	schar *mxq1;
+	int *mxsum1;
+	float *mxs1;
+	schar *mxq2_t[MAXTHREADS];
+	int *mxsum2_t[MAXTHREADS];
+	float *mxs2_t[MAXTHREADS];
+	int mxq2_stride, mxsum2_stride, mxs2_stride;
 #endif
 };
 
@@ -278,6 +285,25 @@ chonkbufinit(AI *ai, int nactive)
 	cw.mlatsum = cw.mlatx + lat;
 	cw.msh = cw.mlatsum + lat;
 	cw.mtmp = cw.msh + sdff;
+#ifdef USE_GPU
+	if(lat > 0 && edff > 0){
+		int nb1 = (lat + 31) >> 5;
+		int nb2 = (edff + 31) >> 5;
+		int topk = (int)ai->nexperts_used;
+		if(topk <= 0 || topk > 32) topk = 32;
+		cw.mxq1 = calloc((ulong)((nb1 + 3) & ~3) * 32, 1);
+		cw.mxsum1 = calloc((ulong)((nb1 + 3) & ~3) * 8, sizeof(int));
+		cw.mxs1 = calloc((ulong)((nb1 + 3) & ~3), sizeof(float));
+		cw.mxq2_stride = ((nb2 + 3) & ~3) * 32;
+		cw.mxsum2_stride = ((nb2 + 3) & ~3) * 8;
+		cw.mxs2_stride = (nb2 + 3) & ~3;
+		for(i = 0; i < MAXTHREADS; i++){
+			cw.mxq2_t[i] = calloc((ulong)topk * cw.mxq2_stride, 1);
+			cw.mxsum2_t[i] = calloc((ulong)topk * cw.mxsum2_stride, sizeof(int));
+			cw.mxs2_t[i] = calloc((ulong)topk * cw.mxs2_stride, sizeof(float));
+		}
+	}
+#endif
 
 	cw.scnorm = cw.xnorm + d;
 	cw.u = cw.scnorm + d;
@@ -788,7 +814,78 @@ chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, in
 #ifdef ARCH6
 extern void mxfp4gemv_avx2(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
 extern void mxfp4gemv_avx512(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
+extern void mxfp4vnni_avx512(float *out, uchar *codes, uchar *scales, schar *xq, int *xsum, float *xs, int rows, int cols);
 #endif
+
+static void
+chmxfp4quantx_off(schar *xq, int *xsum, float *xs, float *x, int r0, int n)
+{
+	int b0 = r0 >> 5, nb = n >> 5;
+	int b, i, j, m;
+
+	assert((r0 & 127) == 0 && (n & 127) == 0);
+	for(b = b0; b < b0 + nb; b++){
+		float *xb = x + (b << 5);
+		float amax = 0.0f, d, invd;
+		int g = b >> 2, lane = b & 3;
+		schar *xa = xq + (g << 7) + (lane << 4);
+		schar *xbp = xa + 64;
+		int *sa = xsum + (g << 5) + (lane << 2);
+		int *sb = sa + 16;
+
+		for(i = 0; i < 32; i++){
+			float v = fabsf(xb[i]);
+			if(v > amax)
+				amax = v;
+		}
+		d = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+		invd = (d > 1e-18f) ? (1.0f / d) : 0.0f;
+		xs[b] = d * 0.5f;
+		for(j = 0; j < 4; j++){
+			int sm = 0;
+			for(m = 0; m < 4; m++){
+				int q = (int)lrintf(xb[j * 4 + m] * invd);
+				if(q > 127) q = 127;
+				if(q < -127) q = -127;
+				xa[j * 4 + m] = (schar)q;
+				sm += q;
+			}
+			sa[j] = -12 * sm;
+		}
+		for(j = 0; j < 4; j++){
+			int sm = 0;
+			for(m = 0; m < 4; m++){
+				int q = (int)lrintf(xb[16 + j * 4 + m] * invd);
+				if(q > 127) q = 127;
+				if(q < -127) q = -127;
+				xbp[j * 4 + m] = (schar)q;
+				sm += q;
+			}
+			sb[j] = -12 * sm;
+		}
+	}
+}
+
+static void
+chmxfp4quantx(schar *xq, int *xsum, float *xs, float *x, int cols)
+{
+	chmxfp4quantx_off(xq, xsum, xs, x, 0, cols);
+}
+
+static void
+chmxfp4vnnirows(float *out, Tensor *w, schar *xq, int *xsum, float *xs, int r0, int r1)
+{
+	int rows = w->rows, cols = w->cols, nb = cols >> 5, cbytes = nb << 4;
+	uchar *codes = (uchar*)w->data + (vlong)r0 * cbytes;
+	uchar *scales = (uchar*)w->data + (vlong)rows * cbytes + (vlong)r0 * nb;
+
+#ifdef ARCH6
+	mxfp4vnni_avx512(out, codes, scales, xq, xsum, xs, r1 - r0, cols);
+#else
+	USED(out); USED(codes); USED(scales); USED(xq); USED(xsum); USED(xs); USED(r1);
+	sysfatal("chmxfp4vnnirows: requires AVX-512 VNNI");
+#endif
+}
 
 static void
 chmxfp4rows(float *out, Tensor *w, float *x, int r0, int r1)
@@ -829,12 +926,13 @@ chonksteppar(int tid, int nactive, int *sense)
 
 #ifdef USE_GPU
 	if(cw.gpumoe){
-		enum { CHW1BLK = 64, CHW2BLK = 16 };
+		enum { CHW1BLK = 128, CHW2BLK = 16 };
 		LayerWeights *lw = cw.gpulw;
 		int nm = cw.gpunmiss, lat = (int)ai->moe_latentdim, edff = (int)ai->moe_dff;
 		int tot1 = nm * edff;
 		int p0, p1, p;
 
+		int usevnni = kernels.avx512vnni && (lat & 127) == 0 && (edff & 127) == 0;
 		for(;;){
 			int j = (int)ainc(&cw.gpujob1) - 1;
 			p0 = j * CHW1BLK;
@@ -850,8 +948,17 @@ chonksteppar(int tid, int nactive, int *sense)
 				int eid = cw.gpumiss[mi];
 				if(p1 - p < r1 - r0)
 					r1 = r0 + (p1 - p);
-				chmxfp4rows(cw.meh_t[mi] + r0, &lw->mxw1[eid], cw.mlatx, r0, r1);
-				chclampedrelu2(cw.meh_t[mi] + r0, r1 - r0, ai->sqreluclamp);
+				if(usevnni){
+					chmxfp4vnnirows(cw.meh_t[mi] + r0, &lw->mxw1[eid], cw.mxq1, cw.mxsum1, cw.mxs1, r0, r1);
+					chclampedrelu2(cw.meh_t[mi] + r0, r1 - r0, ai->sqreluclamp);
+					chmxfp4quantx_off(cw.mxq2_t[0] + (vlong)mi * cw.mxq2_stride,
+						cw.mxsum2_t[0] + (vlong)mi * cw.mxsum2_stride,
+						cw.mxs2_t[0] + (vlong)mi * cw.mxs2_stride,
+						cw.meh_t[mi], r0, r1 - r0);
+				} else {
+					chmxfp4rows(cw.meh_t[mi] + r0, &lw->mxw1[eid], cw.mlatx, r0, r1);
+					chclampedrelu2(cw.meh_t[mi] + r0, r1 - r0, ai->sqreluclamp);
+				}
 				p += r1 - r0;
 			}
 		}
@@ -872,7 +979,14 @@ chonksteppar(int tid, int nactive, int *sense)
 				int eid = cw.gpumiss[mi];
 				float wi = cw.gpumissw[mi];
 				float *eo = cw.meout_t[tid];
-				chmxfp4rows(eo, &lw->mxw2[eid], cw.meh_t[mi], p0, p1);
+				if(usevnni)
+					chmxfp4vnnirows(eo, &lw->mxw2[eid],
+						cw.mxq2_t[0] + (vlong)mi * cw.mxq2_stride,
+						cw.mxsum2_t[0] + (vlong)mi * cw.mxsum2_stride,
+						cw.mxs2_t[0] + (vlong)mi * cw.mxs2_stride,
+						p0, p1);
+				else
+					chmxfp4rows(eo, &lw->mxw2[eid], cw.meh_t[mi], p0, p1);
 				for(j = p0; j < p1; j++)
 					cw.mlatsum[j] += wi * eo[j - p0];
 			}
@@ -1224,6 +1338,8 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 				pool.wall.bytesgpuhotmoe += hbytes;
 				w0 = nsec();
 				if(cw.gpunmiss > 0){
+					if(kernels.avx512vnni && ((int)ai->moe_latentdim & 127) == 0 && ((int)ai->moe_dff & 127) == 0)
+						chmxfp4quantx(cw.mxq1, cw.mxsum1, cw.mxs1, cw.mlatx, (int)ai->moe_latentdim);
 					cw.gpumoe = 1;
 					cw.gpulw = lw;
 					cw.gpujob1 = 0;

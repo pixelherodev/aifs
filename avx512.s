@@ -1507,3 +1507,211 @@ mxa5_done2:
 mxa5_done:
 	VZEROUPPER
 	RET
+
+#define MXV5STEP(ACC, CP, SP) \
+	VMOVDQU64_ZLD0(4, CP); \
+	VPANDD_Z(5, 4, 25); \
+	VPSRLW_Z(4, 4, 4); \
+	VPANDD_Z(4, 4, 25); \
+	VPSHUFB_Z(5, 24, 5); \
+	VPSHUFB_Z(4, 24, 4); \
+	VPUNPCKLBW_Z(7, 5, 4); \
+	VPUNPCKHBW_Z(8, 5, 4); \
+	VMOVDQU64_ZLD0(9, R_DI); \
+	VPDPBUSD_Z(9, 7, 16); \
+	VMOVDQU64_ZLD8(10, R_DI, 64); \
+	VPDPBUSD_Z(10, 8, 17); \
+	VPADDD_Z(9, 9, 10); \
+	MOVL	(SP), AX; \
+	MOVL	AX, X10; \
+	VPMOVZXBD_ZX(10, 10); \
+	VPSLLD_Z(10, 10, 23); \
+	VPERMPS_Z(10, 26, 10); \
+	VMULPS_Z(10, 10, 12); \
+	VCVTDQ2PS_Z(9, 9); \
+	VFMADD231PS_Z(ACC, 9, 10)
+
+/* void mxfp4vnni_avx512(float *out, uchar *codes, uchar *scales, schar *xq, int *xsum, float *xs, int rows, int cols) */
+TEXT mxfp4vnni_avx512(SB), 0, $160
+	MOVQ	BP, 112(SP)		/* out */
+	MOVQ	codes+8(FP), AX
+	MOVQ	AX, 120(SP)		/* codes */
+	MOVQ	scales+16(FP), AX
+	MOVQ	AX, 96(SP)		/* sp */
+	MOVQ	xq+24(FP), AX
+	MOVQ	AX, 136(SP)		/* xq */
+	MOVQ	xsum+32(FP), AX
+	MOVQ	AX, 144(SP)		/* xsum */
+	MOVQ	xs+40(FP), AX
+	MOVQ	AX, 152(SP)		/* xs */
+	MOVL	rows+48(FP), R9
+	TESTL	R9, R9
+	JLE	mxv5_done
+	MOVL	cols+56(FP), R10
+	SHRL	$5, R10			/* nb = cols / 32 */
+	TESTL	R10, R10
+	JLE	mxv5_done
+	MOVQ	R10, R11
+	SHLQ	$4, R11			/* cbytes = nb * 16 */
+	MOVQ	BX, 104(SP)
+	MOVL	R9, 128(SP)
+
+	/* lut2x_u12 = {12,13,14,15,16,18,20,24, 12,11,10,9,8,6,4,0} */
+	MOVQ	$0x181412100f0e0d0c, AX
+	MOVQ	AX, 0(SP)
+	MOVQ	$0x00040608090a0b0c, AX
+	MOVQ	AX, 8(SP)
+	/* 0x0f mask */
+	MOVQ	$0x0f0f0f0f0f0f0f0f, AX
+	MOVQ	AX, 16(SP)
+	MOVQ	AX, 24(SP)
+	/* idx = {0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3} */
+	XORL	AX, AX
+	MOVL	AX, 32(SP)
+	MOVL	AX, 36(SP)
+	MOVL	AX, 40(SP)
+	MOVL	AX, 44(SP)
+	MOVL	$1, AX
+	MOVL	AX, 48(SP)
+	MOVL	AX, 52(SP)
+	MOVL	AX, 56(SP)
+	MOVL	AX, 60(SP)
+	MOVL	$2, AX
+	MOVL	AX, 64(SP)
+	MOVL	AX, 68(SP)
+	MOVL	AX, 72(SP)
+	MOVL	AX, 76(SP)
+	MOVL	$3, AX
+	MOVL	AX, 80(SP)
+	MOVL	AX, 84(SP)
+	MOVL	AX, 88(SP)
+	MOVL	AX, 92(SP)
+
+	LEAQ	0(SP), AX
+	VBROADCASTI32X4_ZM0(24, R_AX)
+	LEAQ	16(SP), AX
+	VBROADCASTI32X4_ZM0(25, R_AX)
+	LEAQ	32(SP), AX
+	VMOVDQU64_ZLD0(26, R_AX)
+
+	CMPL	R9, $2
+	JL	mxv5_row1
+
+mxv5_row2:
+	VXORPS_Z(0, 0, 0)
+	VXORPS_Z(1, 1, 1)
+	MOVQ	120(SP), CX		/* codes0 */
+	LEAQ	(CX)(R11*1), BX		/* codes1 */
+	MOVQ	96(SP), R15		/* sp0 */
+	LEAQ	(R15)(R10*1), R14	/* sp1 */
+	LEAQ	(R14)(R10*1), AX
+	MOVQ	AX, 96(SP)
+	MOVQ	136(SP), SI		/* xq */
+	MOVQ	144(SP), DI		/* xsum */
+	MOVQ	152(SP), DX		/* xs */
+	MOVQ	R10, R12
+
+mxv5_blk2:
+	PREFETCHNTA_M32(R_CX, 1024)
+	PREFETCHNTA_M32(R_BX, 1024)
+	VMOVDQU64_ZLD0(16, R_SI)
+	VMOVDQU64_ZLD8(17, R_SI, 64)
+	VMOVDQU_XLD0(12, R_DX)
+	VPERMPS_Z(12, 26, 12)
+
+	MXV5STEP(0, R_CX, R15)
+	MXV5STEP(1, R_BX, R14)
+
+	ADDQ	$64, CX
+	ADDQ	$64, BX
+	ADDQ	$4, R15
+	ADDQ	$4, R14
+	ADDQ	$128, SI
+	ADDQ	$128, DI
+	ADDQ	$16, DX
+	SUBQ	$4, R12
+	JNZ	mxv5_blk2
+
+	MOVQ	112(SP), DI
+	VEXTRACTF32X8(2, 0, 1)
+	VADDPS_Y(0, 0, 2)
+	VEXTRACTF128(2, 0, 1)
+	VADDPS_X(0, 0, 2)
+	VMOVHLPS_X(2, 0, 0)
+	VADDPS_X(0, 0, 2)
+	VSHUFPS_X(2, 0, 0, 0x55)
+	VADDSS_X(0, 0, 2)
+	MOVSS	X0, 0(DI)
+
+	VEXTRACTF32X8(2, 1, 1)
+	VADDPS_Y(1, 1, 2)
+	VEXTRACTF128(2, 1, 1)
+	VADDPS_X(1, 1, 2)
+	VMOVHLPS_X(2, 1, 1)
+	VADDPS_X(1, 1, 2)
+	VSHUFPS_X(2, 1, 1, 0x55)
+	VADDSS_X(1, 1, 2)
+	MOVSS	X1, 4(DI)
+
+	ADDQ	$8, DI
+	MOVQ	DI, 112(SP)
+	MOVQ	120(SP), AX
+	LEAQ	(AX)(R11*2), AX
+	MOVQ	AX, 120(SP)
+	MOVL	128(SP), R9
+	SUBL	$2, R9
+	MOVL	R9, 128(SP)
+	CMPL	R9, $2
+	JGE	mxv5_row2
+	TESTL	R9, R9
+	JLE	mxv5_done2
+
+mxv5_row1:
+	VXORPS_Z(0, 0, 0)
+	MOVQ	120(SP), CX		/* codes0 */
+	MOVQ	96(SP), R15		/* sp0 */
+	ADDQ	R10, 96(SP)
+	MOVQ	136(SP), SI		/* xq */
+	MOVQ	144(SP), DI		/* xsum */
+	MOVQ	152(SP), DX		/* xs */
+	MOVQ	R10, R12
+
+mxv5_blk1:
+	PREFETCHNTA_M32(R_CX, 1024)
+	VMOVDQU64_ZLD0(16, R_SI)
+	VMOVDQU64_ZLD8(17, R_SI, 64)
+	VMOVDQU_XLD0(12, R_DX)
+	VPERMPS_Z(12, 26, 12)
+
+	MXV5STEP(0, R_CX, R15)
+
+	ADDQ	$64, CX
+	ADDQ	$4, R15
+	ADDQ	$128, SI
+	ADDQ	$128, DI
+	ADDQ	$16, DX
+	SUBQ	$4, R12
+	JNZ	mxv5_blk1
+
+	MOVQ	112(SP), DI
+	VEXTRACTF32X8(2, 0, 1)
+	VADDPS_Y(0, 0, 2)
+	VEXTRACTF128(2, 0, 1)
+	VADDPS_X(0, 0, 2)
+	VMOVHLPS_X(2, 0, 0)
+	VADDPS_X(0, 0, 2)
+	VSHUFPS_X(2, 0, 0, 0x55)
+	VADDSS_X(0, 0, 2)
+	MOVSS	X0, 0(DI)
+
+	ADDQ	$4, DI
+	MOVQ	DI, 112(SP)
+	ADDQ	R11, 120(SP)
+	DECL	128(SP)
+	JNZ	mxv5_row1
+
+mxv5_done2:
+	MOVQ	104(SP), BX
+mxv5_done:
+	VZEROUPPER
+	RET

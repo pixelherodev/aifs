@@ -74,6 +74,14 @@
 #define VPMOVSXBD_ZX(d,s)        ERR(2,0,2,1,0x21, d, 0, s)
 #define VPMOVZXBD_ZM0(d,b)       EM0(2,0,2,1,0,0x31, d, 0, b)
 #define VPMOVZXBD_ZM8(d,b,o)     EM8(2,0,2,1,0,0x31, d, 0, b, (o)>>4)
+#define VPMOVZXBD_ZX(d,s)        ERR(2,0,2,1,0x31, d, 0, s)
+#define VBROADCASTI32X4_ZM0(d,b) EM0(2,0,2,1,0,0x5a, d, 0, b)
+#define VPSHUFB_Z(d,a,b)         ERR(2,0,2,1,0x00, d, a, b)
+#define VPUNPCKLBW_Z(d,a,b)      ERR(1,0,2,1,0x60, d, a, b)
+#define VPUNPCKHBW_Z(d,a,b)      ERR(1,0,2,1,0x68, d, a, b)
+#define VPADDD_Z(d,a,b)          ERR(1,0,2,1,0xfe, d, a, b)
+#define VPDPBUSD_Z(d,a,b)        ERR(2,0,2,1,0x50, d, a, b)
+#define VMOVDQU64_ZLD8(d,b,o)    EM8(1,1,2,2,0,0x6f, d, 0, b, (o)>>6)
 #define VPMOVZXBW_ZY(d,s)        ERR(2,0,2,1,0x30, d, 0, s)
 
 /* ZMM integer, VNNI, permutes & extracts */

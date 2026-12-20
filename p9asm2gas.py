@@ -42,6 +42,7 @@ SIGS = {
     "v3z7k128_avx512":       "iiiiiiiii",
     "v3d25h_avx512":         "iiiiiiiii",
     "mxfp4gemv_avx512":      "iiiiii",
+    "mxfp4vnni_avx512":      "iiiiiiii",
 }
 
 REG64 = {
