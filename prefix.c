@@ -140,6 +140,13 @@ prefixcachepath(u64int h1, u64int h2, int makedir)
 static void
 prefixkvdims(AI *ai, u32int pos, u32int mtppos, vlong *kvbytes, vlong *mtpkvbytes)
 {
+	if(ai->arch == ACHONK){
+		vlong wr, st, cv, kv, idx;
+		chonksnapdims(ai, (int)pos, &wr, &st, &cv, &kv, &idx);
+		*kvbytes = wr + st + cv + 2 * kv + idx;
+		*mtpkvbytes = 0;
+		return;
+	}
 	vlong pairrow = ai->krowb + ai->vrowb;
 	vlong idxrow = (ai->arch == AQWEN4 && ai->idxnheads > 0 && ai->idxcompress > 0) ? (vlong)ai->idxheaddim * sizeof(u16int) : 0;
 	vlong nblk = (idxrow > 0) ? (vlong)(pos / ai->idxcompress) : 0;
@@ -147,6 +154,18 @@ prefixkvdims(AI *ai, u32int pos, u32int mtppos, vlong *kvbytes, vlong *mtpkvbyte
 
 	*kvbytes = (vlong)pstore.nfull * ai->nkvheads * pos * pairrow + (vlong)pstore.nfull * nblk * idxrow;
 	*mtpkvbytes = (vlong)ai->mtp_nlayers * ai->nkvheads * mtppos * pairrow + (vlong)ai->mtp_nlayers * mnblk * idxrow;
+}
+
+static int
+prefixchonkcopy(AISession *s, uchar *buf, int pos, int save)
+{
+	vlong wr, st, cv, kv, idx;
+	uchar *p = buf;
+
+	chonksnapdims(s->ai, pos, &wr, &st, &cv, &kv, &idx);
+	if(save)
+		return chonksnapsave(s, pos, p, p + wr, p + wr + st, p + wr + st + cv, p + wr + st + cv + kv, p + wr + st + cv + 2 * kv);
+	return chonksnaprestore(s, pos, p, p + wr, p + wr + st, p + wr + st + cv, p + wr + st + cv + kv, p + wr + st + cv + 2 * kv);
 }
 
 static void
@@ -366,6 +385,18 @@ prefixslotfill(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *syspro
 		prefixcacheclear(pc);
 		return -1;
 	}
+	if(s->ai->arch == ACHONK){
+		if(prefixchonkcopy(s, pc->kv, (int)s->pos, 1) < 0){
+			prefixcacheclear(pc);
+			return -1;
+		}
+		pc->snap.pos = s->pos;
+		pc->snap.rep_len = s->rep_len;
+		pc->snap.rep_pos = s->rep_pos;
+		memmove(pc->snap.rep_hist, s->rep_hist, sizeof(pc->snap.rep_hist));
+		pc->valid = 1;
+		return 0;
+	}
 	if(aisnapsave(s, &pc->snap) < 0){
 		prefixcacheclear(pc);
 		return -1;
@@ -388,7 +419,9 @@ prefixslotfill(PrefixCache *pc, AISession *s, u64int h1, u64int h2, char *syspro
 static int
 prefixcheckhdr(PrefixDiskHdr *hdr, AI *ai, int maxseq, u64int h1, u64int h2, ulong keylen)
 {
-	return memcmp(hdr->magic, "AISNAP05", 8) == 0 && hdr->h1 == h1 && hdr->h2 == h2
+	char *wantmagic = (ai->arch == ACHONK) ? "AISNAPCH" : "AISNAP05";
+
+	return memcmp(hdr->magic, wantmagic, 8) == 0 && hdr->h1 == h1 && hdr->h2 == h2
 		&& hdr->syslen == keylen && hdr->pos > 0 && hdr->pos <= maxseq
 		&& hdr->mtppos <= maxseq
 		&& hdr->nfull == (u32int)pstore.nfull && hdr->nkvheads == ai->nkvheads
@@ -405,6 +438,17 @@ prefixcheckhdr(PrefixDiskHdr *hdr, AI *ai, int maxseq, u64int h1, u64int h2, ulo
 static int
 prefixreadpayload(int fd, AISession *s, PrefixDiskHdr *hdr, vlong kvbytes, vlong mtpkvbytes)
 {
+	if(s->ai->arch == ACHONK){
+		uchar *kvbuf = malloc((ulong)kvbytes);
+		int rc;
+		if(kvbuf == nil)
+			return -1;
+		rc = readnbytes(fd, kvbuf, kvbytes);
+		if(rc == 0)
+			rc = prefixchonkcopy(s, kvbuf, (int)hdr->pos, 0);
+		free(kvbuf);
+		return rc;
+	}
 	if(s->gpusessid > 0){
 		uchar *kvbuf, *mtpkvbuf;
 		int ok;
@@ -581,7 +625,16 @@ prefixloadhashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 				return 0;
 			}
 			pc->lastused = ++pstore.gen;
-			if(s->gpusessid > 0){
+			if(s->ai->arch == ACHONK){
+				if(prefixchonkcopy(s, pc->kv, (int)pc->snap.pos, 0) < 0){
+					fprint(2, "aifs: prefix load %016llux%016llux hit: chonk restore failed\n", h1, h2);
+					return 0;
+				}
+				s->pos = pc->snap.pos;
+				s->rep_len = pc->snap.rep_len;
+				s->rep_pos = pc->snap.rep_pos;
+				memmove(s->rep_hist, pc->snap.rep_hist, sizeof(s->rep_hist));
+			} else if(s->gpusessid > 0){
 				if(gpu.snapkvrestore(s, pc->kv, pc->mtpkv, (int)pc->snap.pos, pc->snap.mtp_pos) < 0
 				|| aisnaprestore(s, &pc->snap) < 0){
 					fprint(2, "aifs: prefix load %016llux%016llux hit: gpu kv restore failed\n", h1, h2);
@@ -683,7 +736,9 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 
 	if(writenbytes(fd, &hdr, sizeof(hdr)) < 0
 	|| ioif(fd, key, keylen, 1) < 0
-	|| (s->gpusessid > 0 ? (
+	|| (ai->arch == ACHONK ? (
+		ioif(fd, kvpacked, kvbytes, 1) < 0
+	) : s->gpusessid > 0 ? (
 		ioif(fd, kvpacked, kvbytes, 1) < 0
 		|| ioif(fd, mtpkvpacked, mtpkvbytes, 1) < 0
 		|| ioif(fd, snap->gdnconv, hdr.convsize, 1) < 0
@@ -699,9 +754,9 @@ prefixwritedisk(AISession *s, u64int h1, u64int h2, char *key, ulong keylen, AIS
 		|| ioif(fd, s->idxkraw, hdr.idxkrawsize, 1) < 0
 		|| ioif(fd, s->mtpidxkraw, hdr.mtpidxkrawsize, 1) < 0
 	))
-	|| ioif(fd, s->mtp_h, hdr.mtphsize, 1) < 0
+	|| (ai->arch != ACHONK && ioif(fd, s->mtp_h, hdr.mtphsize, 1) < 0)
 	|| seek(fd, 0, 0) < 0
-	|| write(fd, "AISNAP05", 8) != 8){
+	|| write(fd, (ai->arch == ACHONK) ? "AISNAPCH" : "AISNAP05", 8) != 8){
 		fprint(2, "aifs: prefix cache write %s failed: %r\n", path);
 		close(fd);
 		remove(path);
@@ -728,6 +783,19 @@ prefixsavehashbody(AISession *s, u64int h1, u64int h2, char *key, ulong keylen)
 
 	prefixkvdims(ai, s->pos, (u32int)s->mtp_pos, &kvbytes, &mtpkvbytes);
 	if(key == nil){
+		if(ai->arch == ACHONK){
+			uchar *kvbuf = malloc((ulong)kvbytes);
+			if(kvbuf == nil)
+				return nil;
+			if(prefixchonkcopy(s, kvbuf, (int)s->pos, 1) < 0){
+				fprint(2, "aifs: prefix save %016llux%016llux: chonk save failed\n", h1, h2);
+				free(kvbuf);
+				return nil;
+			}
+			path = prefixwritedisk(s, h1, h2, nil, 0, nil, kvbuf, nil);
+			free(kvbuf);
+			return path;
+		}
 		if(s->gpusessid > 0){
 			uchar *kvbuf, *mtpkvbuf;
 			kvbuf = malloc((ulong)kvbytes);

@@ -213,6 +213,8 @@ void gpuchonklayerreg(int layer, GpuChonkLayerCfg *lc);
 int gpuchonkready(void);
 int gpuchonksessionalloc(void);
 void gpuchonksessionfree(int sessid);
+int gpuchonksnapsave(int sessid, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf);
+int gpuchonksnaprestore(int sessid, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf);
 void gpuchonkstepstart(int sessid, float *embed, int needpos);
 void gpuchonkattn(int sessid, int layer, int pos);
 void gpuchonkdense(int sessid, int layer);

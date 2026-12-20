@@ -313,6 +313,8 @@ static int debuglog;
 static int allowall;
 static char **allowlist;
 static int nallow;
+static int ischonk;
+static int archprobed;
 
 static char *defallow[] = { "read_file", "ask_question", "search_web" };
 
@@ -887,34 +889,47 @@ syspromptbuild(JSON *req, char *effort)
 		bufputs(&out, "\n\n");
 	}
 	buffree(&sys);
-	bufputs(&out, "# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
-	for(te = tools->first; te != nil; te = te->next){
-		fds = jsonget(te->val, "functionDeclarations");
-		if(fds == nil || fds->t != JSONArray)
-			continue;
-		for(fe = fds->first; fe != nil; fe = fe->next){
-			char *name = jstr(fe->val, "name", "");
-			char *desc = jstr(fe->val, "description", "");
-
-			if(!toolallowed(name))
+	if(ischonk)
+		bufputs(&out, "[AVAILABLE_TOOLS] [");
+	else
+		bufputs(&out, "# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+	{
+		int firsttool = 1;
+		for(te = tools->first; te != nil; te = te->next){
+			fds = jsonget(te->val, "functionDeclarations");
+			if(fds == nil || fds->t != JSONArray)
 				continue;
-			params = jsonget(fe->val, "parametersJsonSchema");
-			if(params == nil)
-				params = jsonget(fe->val, "parameters");
-			bufputs(&out, "{\"type\":\"function\",\"function\":{\"name\":");
-			bufjsoncstr(&out, name);
-			bufputs(&out, ",\"description\":");
-			bufjsoncstr(&out, desc);
-			bufputs(&out, ",\"parameters\":");
-			if(params != nil)
-				bufjsonval(&out, params);
-			else
-				bufputs(&out, "{\"type\":\"object\",\"properties\":{}}");
-			bufputs(&out, "}}\n");
+			for(fe = fds->first; fe != nil; fe = fe->next){
+				char *name = jstr(fe->val, "name", "");
+				char *desc = jstr(fe->val, "description", "");
+
+				if(!toolallowed(name))
+					continue;
+				params = jsonget(fe->val, "parametersJsonSchema");
+				if(params == nil)
+					params = jsonget(fe->val, "parameters");
+				if(ischonk && !firsttool)
+					bufputs(&out, ", ");
+				firsttool = 0;
+				bufputs(&out, "{\"type\":\"function\",\"function\":{\"name\":");
+				bufjsoncstr(&out, name);
+				bufputs(&out, ",\"description\":");
+				bufjsoncstr(&out, desc);
+				bufputs(&out, ",\"parameters\":");
+				if(params != nil)
+					bufjsonval(&out, params);
+				else
+					bufputs(&out, "{\"type\":\"object\",\"properties\":{}}");
+				bufputs(&out, ischonk ? "}}" : "}}\n");
+			}
 		}
 	}
-	bufputs(&out, "</tools>\n\n");
-	bufputs(&out, qwentoolinst);
+	if(ischonk){
+		bufputs(&out, "] [/AVAILABLE_TOOLS]");
+	} else {
+		bufputs(&out, "</tools>\n\n");
+		bufputs(&out, qwentoolinst);
+	}
 
 	if(!allowall){
 		bufputs(&out, "\n\n<TOOL_ACCESS_POLICY>\n"
@@ -1029,31 +1044,50 @@ turnformat(JSON *cturn, Turn *out)
 			} else if((fc = jsonget(p, "functionCall")) != nil){
 				char *name = jstr(fc, "name", "");
 				JSON *args = jsonget(fc, "args");
-				if(chunks.len > 0)
-					bufputc(&chunks, '\n');
-				buffmt(&chunks, "<tool_call>\n<function=%s>\n", name);
-				if(args != nil && args->t == JSONObject){
-					for(ae = args->first; ae != nil; ae = ae->next){
-						buffmt(&chunks, "<parameter=%s>\n", ae->name);
-						if(ae->val != nil && ae->val->t == JSONString)
-							bufputs(&chunks, ae->val->s);
-						else
-							bufjsonval(&chunks, ae->val);
-						bufputs(&chunks, "\n</parameter>\n");
+				if(ischonk){
+					if(chunks.len > 0)
+						bufputc(&chunks, '\n');
+					buffmt(&chunks, "[TOOL_CALLS]%s[ARGS]", name);
+					if(args != nil)
+						bufjsonval(&chunks, args);
+					else
+						bufputs(&chunks, "{}");
+				} else {
+					if(chunks.len > 0)
+						bufputc(&chunks, '\n');
+					buffmt(&chunks, "<tool_call>\n<function=%s>\n", name);
+					if(args != nil && args->t == JSONObject){
+						for(ae = args->first; ae != nil; ae = ae->next){
+							buffmt(&chunks, "<parameter=%s>\n", ae->name);
+							if(ae->val != nil && ae->val->t == JSONString)
+								bufputs(&chunks, ae->val->s);
+							else
+								bufjsonval(&chunks, ae->val);
+							bufputs(&chunks, "\n</parameter>\n");
+						}
 					}
+					bufputs(&chunks, "</function>\n</tool_call>");
 				}
-				bufputs(&chunks, "</function>\n</tool_call>");
 			} else if((fr = jsonget(p, "functionResponse")) != nil){
 				JSON *resp = jsonget(fr, "response");
 				hasresp = 1;
 				if(resps.len > 0)
 					bufputc(&resps, '\n');
-				bufputs(&resps, "<tool_response>\n");
-				if(resp != nil && resp->t == JSONString)
-					bufputs(&resps, resp->s);
-				else
-					bufjsonval(&resps, resp);
-				bufputs(&resps, "\n</tool_response>");
+				if(ischonk){
+					bufputs(&resps, "[TOOL_RESULTS]");
+					if(resp != nil && resp->t == JSONString)
+						bufputs(&resps, resp->s);
+					else
+						bufjsonval(&resps, resp);
+					bufputs(&resps, "[/TOOL_RESULTS]");
+				} else {
+					bufputs(&resps, "<tool_response>\n");
+					if(resp != nil && resp->t == JSONString)
+						bufputs(&resps, resp->s);
+					else
+						bufjsonval(&resps, resp);
+					bufputs(&resps, "\n</tool_response>");
+				}
 			}
 		}
 	}
@@ -2234,6 +2268,14 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 	p9 = c9dial(aifsaddr);
 	if(p9 == nil)
 		return nil;
+	{
+		char *rctl = p9readall(p9, "ctl");
+		if(rctl != nil){
+			ischonk = (strstr(rctl, "arch chonk") != nil);
+			archprobed = 1;
+			free(rctl);
+		}
+	}
 
 	if(!ephemeral){
 		qlock(&pool.lk);
@@ -2639,6 +2681,26 @@ emititem(void *vctx, int kind, char *data, long len)
 }
 
 static void
+archprobe(void)
+{
+	P9Conn *p9;
+	char *rctl;
+
+	if(archprobed)
+		return;
+	p9 = c9dial(aifsaddr);
+	if(p9 == nil)
+		return;
+	rctl = p9readall(p9, "ctl");
+	if(rctl != nil){
+		ischonk = (strstr(rctl, "arch chonk") != nil);
+		archprobed = 1;
+		free(rctl);
+	}
+	c9close(p9);
+}
+
+static void
 handlegenerate(int fd, HttpReq *req)
 {
 	vlong t0 = nsec();
@@ -2685,6 +2747,7 @@ handlegenerate(int fd, HttpReq *req)
 		&& cistrcmp(tlevel, "off") != 0
 		&& cistrcmp(tlevel, "minimal") != 0;
 
+	archprobe();
 	effort = thinkon ? effortprefix(tlevel) : nil;
 	rawsys = syspromptbuild(j, effort);
 	syssplitvolatile(rawsys, &systxt, &sysvol);

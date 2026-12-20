@@ -64,6 +64,9 @@ void gdnchunk(float *S, float *q, float *k, float *v, float *y, vlong dk, vlong 
 void copynt(void *dst, void *src, int nbytes);
 void cgemvmxfp4(Tensor *out, Tensor *w, Tensor *x);
 void chonkfree(AISession *s);
+void chonksnapdims(AI *ai, int pos, vlong *wrbytes, vlong *stbytes, vlong *cvbytes, vlong *kvbytes, vlong *idxbytes);
+int chonksnapsave(AISession *s, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf);
+int chonksnaprestore(AISession *s, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf);
 int chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout);
 void chonksteppar(int tid, int nactive, int *localsense);
 

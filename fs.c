@@ -1000,8 +1000,10 @@ fsread(Req *r)
 	switch(ft->kind){
 	case Qrootctl:
 		qlock(&srvstate.lk);
-		snprint(buf, sizeof(buf), "model %s\nsessions %d\nmaxseq %ud\nmtp %d\n",
-			config.model, srvstate.nsessions, srvstate.model.maxseq, mtpk >= 0 ? mtpk : 7);
+		snprint(buf, sizeof(buf), "model %s\narch %s\nsessions %d\nmaxseq %ud\nmtp %d\n",
+			config.model,
+			srvstate.model.arch == ACHONK ? "chonk" : srvstate.model.arch == AQWEN4 ? "qwen4" : "xformer",
+			srvstate.nsessions, srvstate.model.maxseq, mtpk >= 0 ? mtpk : 7);
 		qunlock(&srvstate.lk);
 		readstr(r, buf);
 		respond(r, nil);

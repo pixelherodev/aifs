@@ -7526,6 +7526,101 @@ gpuchonksessionfree(int sessid)
 	pthread_mutex_unlock(&gpulock);
 }
 
+static void chsessensure(ChonkSess *cs, int needpos);
+
+int
+gpuchonksnapsave(int sessid, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf)
+{
+	ChonkSess *cs;
+	int qdim, kdim, vdim, cdim, f;
+	size_t wrsz, stsz, cvsz, krow, kcaprow, irow, icaprow;
+
+	if(sessid < 0 || sessid >= MAXCHONKSESS || pos < 0)
+		return -1;
+	pthread_mutex_lock(&gpulock);
+	cs = &chsess[sessid];
+	if(!cs->used || cs->wrstreams == NULL || pos > cs->capseq){
+		pthread_mutex_unlock(&gpulock);
+		return -1;
+	}
+	qdim = chcfg.gdp_nqk * chcfg.gdp_dk;
+	kdim = qdim * chcfg.gdp_nh;
+	vdim = chcfg.gdp_nv * chcfg.gdp_dv * chcfg.gdp_nh;
+	cdim = qdim + kdim + vdim;
+	wrsz = (size_t)chcfg.nres * chcfg.dmodel * 4;
+	stsz = (size_t)chcfg.ngdp * chcfg.gdp_nv * chcfg.gdp_dv * chcfg.gdp_dk * 4;
+	cvsz = (size_t)chcfg.ngdp * cdim * (chcfg.gdp_convk - 1) * 4;
+
+	gpufinish("gpuchonksnapsave");
+	if(clread(cs->wrstreams, CL_TRUE, 0, wrsz, wr, "chsnap wr") < 0
+	|| clread(cs->gdpstate, CL_TRUE, 0, stsz, st, "chsnap st") < 0
+	|| clread(cs->gdpconv, CL_TRUE, 0, cvsz, cv, "chsnap cv") < 0){
+		pthread_mutex_unlock(&gpulock);
+		return -1;
+	}
+	if(pos > 0){
+		krow = (size_t)pos * chcfg.dhead * 4;
+		kcaprow = (size_t)cs->capseq * chcfg.dhead * 4;
+		irow = (size_t)pos * chcfg.dsa_dhead * 4;
+		icaprow = (size_t)cs->capseq * chcfg.dsa_dhead * 4;
+		for(f = 0; f < chcfg.nfull; f++){
+			if(clread(cs->kcache, CL_TRUE, (size_t)f * kcaprow, krow, (unsigned char*)kbuf + (size_t)f * krow, "chsnap k") < 0
+			|| clread(cs->vcache, CL_TRUE, (size_t)f * kcaprow, krow, (unsigned char*)vbuf + (size_t)f * krow, "chsnap v") < 0
+			|| clread(cs->idxcache, CL_TRUE, (size_t)f * icaprow, irow, (unsigned char*)idxbuf + (size_t)f * irow, "chsnap idx") < 0){
+				pthread_mutex_unlock(&gpulock);
+				return -1;
+			}
+		}
+	}
+	pthread_mutex_unlock(&gpulock);
+	return 0;
+}
+
+int
+gpuchonksnaprestore(int sessid, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf)
+{
+	ChonkSess *cs;
+	int qdim, kdim, vdim, cdim, f;
+	size_t wrsz, stsz, cvsz, krow, kcaprow, irow, icaprow;
+
+	if(sessid < 0 || sessid >= MAXCHONKSESS || pos < 0)
+		return -1;
+	pthread_mutex_lock(&gpulock);
+	cs = &chsess[sessid];
+	chsessensure(cs, pos > 0 ? pos : 1);
+	qdim = chcfg.gdp_nqk * chcfg.gdp_dk;
+	kdim = qdim * chcfg.gdp_nh;
+	vdim = chcfg.gdp_nv * chcfg.gdp_dv * chcfg.gdp_nh;
+	cdim = qdim + kdim + vdim;
+	wrsz = (size_t)chcfg.nres * chcfg.dmodel * 4;
+	stsz = (size_t)chcfg.ngdp * chcfg.gdp_nv * chcfg.gdp_dv * chcfg.gdp_dk * 4;
+	cvsz = (size_t)chcfg.ngdp * cdim * (chcfg.gdp_convk - 1) * 4;
+
+	gpufinish("gpuchonksnaprestore");
+	if(clwrite(cs->wrstreams, CL_TRUE, 0, wrsz, wr, "chrest wr") < 0
+	|| clwrite(cs->gdpstate, CL_TRUE, 0, stsz, st, "chrest st") < 0
+	|| clwrite(cs->gdpconv, CL_TRUE, 0, cvsz, cv, "chrest cv") < 0){
+		pthread_mutex_unlock(&gpulock);
+		return -1;
+	}
+	if(pos > 0){
+		krow = (size_t)pos * chcfg.dhead * 4;
+		kcaprow = (size_t)cs->capseq * chcfg.dhead * 4;
+		irow = (size_t)pos * chcfg.dsa_dhead * 4;
+		icaprow = (size_t)cs->capseq * chcfg.dsa_dhead * 4;
+		for(f = 0; f < chcfg.nfull; f++){
+			if(clwrite(cs->kcache, CL_TRUE, (size_t)f * kcaprow, krow, (unsigned char*)kbuf + (size_t)f * krow, "chrest k") < 0
+			|| clwrite(cs->vcache, CL_TRUE, (size_t)f * kcaprow, krow, (unsigned char*)vbuf + (size_t)f * krow, "chrest v") < 0
+			|| clwrite(cs->idxcache, CL_TRUE, (size_t)f * icaprow, irow, (unsigned char*)idxbuf + (size_t)f * irow, "chrest idx") < 0){
+				pthread_mutex_unlock(&gpulock);
+				return -1;
+			}
+		}
+	}
+	pthread_mutex_unlock(&gpulock);
+	return 0;
+}
+
 static void
 chgemv(cl_mem out, int tid, cl_mem x, int rows, int cols)
 {

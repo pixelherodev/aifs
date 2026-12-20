@@ -1998,3 +1998,90 @@ chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *
 	pool.taskmode = TASK_FORWARD;
 	return 0;
 }
+
+void
+chonksnapdims(AI *ai, int pos, vlong *wrbytes, vlong *stbytes, vlong *cvbytes, vlong *kvbytes, vlong *idxbytes)
+{
+	int ngdp = ai->ch_ngdp;
+	int nfull = ai->ch_nfull;
+	int qdim = (int)(ai->gdp_nqkheads * ai->gdp_dk);
+	int kdim = qdim * (int)ai->gdp_nhouseholder;
+	int vdim = (int)(ai->gdp_nvheads * ai->gdp_dv * ai->gdp_nhouseholder);
+	int cdim = qdim + kdim + vdim;
+
+	if(wrbytes != nil)
+		*wrbytes = (vlong)ai->nresiduals * ai->dmodel * sizeof(float);
+	if(stbytes != nil)
+		*stbytes = (vlong)ngdp * ai->gdp_nvheads * ai->gdp_dv * ai->gdp_dk * sizeof(float);
+	if(cvbytes != nil)
+		*cvbytes = (vlong)ngdp * cdim * (ai->gdp_convk - 1) * sizeof(float);
+	if(kvbytes != nil)
+		*kvbytes = (vlong)nfull * pos * ai->dhead * sizeof(float);
+	if(idxbytes != nil)
+		*idxbytes = (vlong)nfull * pos * ai->dsa_dhead * sizeof(float);
+}
+
+int
+chonksnapsave(AISession *s, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf)
+{
+	AI *ai = s->ai;
+	vlong wrsz, stsz, cvsz;
+	int f;
+
+#ifdef USE_GPU
+	if(s->gpusessid >= 0 && gpuchonkready())
+		return gpuchonksnapsave(s->gpusessid, pos, wr, st, cv, kbuf, vbuf, idxbuf);
+#endif
+	if(s->ch_wrstreams == nil || s->ch_gdpstate == nil || s->ch_gdpconv == nil || pos > s->ch_capseq)
+		return -1;
+	chonksnapdims(ai, pos, &wrsz, &stsz, &cvsz, nil, nil);
+	memmove(wr, s->ch_wrstreams, (ulong)wrsz);
+	memmove(st, s->ch_gdpstate, (ulong)stsz);
+	memmove(cv, s->ch_gdpconv, (ulong)cvsz);
+	if(pos > 0){
+		vlong krow = (vlong)pos * ai->dhead * sizeof(float);
+		vlong kcap = (vlong)s->ch_capseq * ai->dhead * sizeof(float);
+		vlong irow = (vlong)pos * ai->dsa_dhead * sizeof(float);
+		vlong icap = (vlong)s->ch_capseq * ai->dsa_dhead * sizeof(float);
+		for(f = 0; f < ai->ch_nfull; f++){
+			memmove((uchar*)kbuf + f * krow, (uchar*)s->ch_kcache + f * kcap, (ulong)krow);
+			memmove((uchar*)vbuf + f * krow, (uchar*)s->ch_vcache + f * kcap, (ulong)krow);
+			memmove((uchar*)idxbuf + f * irow, (uchar*)s->ch_idxcache + f * icap, (ulong)irow);
+		}
+	}
+	return 0;
+}
+
+int
+chonksnaprestore(AISession *s, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf)
+{
+	AI *ai = s->ai;
+	vlong wrsz, stsz, cvsz;
+	int f;
+
+#ifdef USE_GPU
+	if(chonkgpuinit(ai) == 0 && gpuchonkready()){
+		int sid = chonkgpusess(s);
+		if(sid < 0)
+			return -1;
+		return gpuchonksnaprestore(sid, pos, wr, st, cv, kbuf, vbuf, idxbuf);
+	}
+#endif
+	chonkstateinit(s, pos > 0 ? pos : 1);
+	chonksnapdims(ai, pos, &wrsz, &stsz, &cvsz, nil, nil);
+	memmove(s->ch_wrstreams, wr, (ulong)wrsz);
+	memmove(s->ch_gdpstate, st, (ulong)stsz);
+	memmove(s->ch_gdpconv, cv, (ulong)cvsz);
+	if(pos > 0){
+		vlong krow = (vlong)pos * ai->dhead * sizeof(float);
+		vlong kcap = (vlong)s->ch_capseq * ai->dhead * sizeof(float);
+		vlong irow = (vlong)pos * ai->dsa_dhead * sizeof(float);
+		vlong icap = (vlong)s->ch_capseq * ai->dsa_dhead * sizeof(float);
+		for(f = 0; f < ai->ch_nfull; f++){
+			memmove((uchar*)s->ch_kcache + f * kcap, (uchar*)kbuf + f * krow, (ulong)krow);
+			memmove((uchar*)s->ch_vcache + f * kcap, (uchar*)vbuf + f * krow, (ulong)krow);
+			memmove((uchar*)s->ch_idxcache + f * icap, (uchar*)idxbuf + f * irow, (ulong)irow);
+		}
+	}
+	return 0;
+}
