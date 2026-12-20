@@ -1301,7 +1301,7 @@ v3d2a5_done:
 	RET
 
 /* void mxfp4gemv_avx512(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols) */
-TEXT mxfp4gemv_avx512(SB), 0, $48
+TEXT mxfp4gemv_avx512(SB), 0, $56
 	MOVQ	BP, DI
 	MOVQ	codes+8(FP), SI
 	MOVQ	scales+16(FP), AX
@@ -1316,6 +1316,7 @@ TEXT mxfp4gemv_avx512(SB), 0, $48
 	JLE	mxa5_done
 	MOVQ	R10, R11
 	SHLQ	$4, R11			/* cbytes = nb * 16 */
+	MOVQ	BX, 48(SP)
 
 	/* lut2x = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12} */
 	MOVQ	$0x0c08060403020100, AX
@@ -1331,6 +1332,113 @@ TEXT mxfp4gemv_avx512(SB), 0, $48
 	LEAQ	16(SP), AX
 	VMOVDQU_XLD0(15, R_AX)
 	MOVSS	32(SP), X13
+
+	CMPL	R9, $2
+	JL	mxa5_row
+
+mxa5_row2:
+	VXORPS_Z(0, 0, 0)
+	VXORPS_Z(1, 1, 1)
+	VXORPS_Z(2, 2, 2)
+	VXORPS_Z(3, 3, 3)
+	MOVQ	SI, CX			/* codes0 */
+	LEAQ	(SI)(R11*1), BX		/* codes1 */
+	MOVQ	40(SP), R15		/* sp0 */
+	LEAQ	(R15)(R10*1), R14	/* sp1 */
+	LEAQ	(R14)(R10*1), AX
+	MOVQ	AX, 40(SP)
+	MOVQ	R8, DX
+	MOVQ	R10, R12
+
+mxa5_blk2:
+	VMOVUPS_ZLD0(11, R_DX)
+	VMOVUPS_ZLD8(12, R_DX, 64)
+
+	/* row 0 */
+	MOVBLZX	(R15), AX
+	SHLL	$23, AX
+	MOVL	AX, X5
+	VBROADCASTSS_ZX(5, 5)
+	VMOVDQU_XLD0(6, R_CX)
+	VPAND_X(7, 6, 15)
+	VPSRLW_X(6, 6, 4)
+	VPAND_X(6, 6, 15)
+	VPSHUFB_X(7, 14, 7)
+	VPSHUFB_X(6, 14, 6)
+	VPUNPCKLBW_X(8, 7, 6)
+	VPUNPCKHBW_X(9, 7, 6)
+	VPMOVSXBD_ZX(10, 8)
+	VCVTDQ2PS_Z(10, 10)
+	VMULPS_Z(10, 10, 5)
+	VFMADD231PS_Z(0, 10, 11)
+	VPMOVSXBD_ZX(10, 9)
+	VCVTDQ2PS_Z(10, 10)
+	VMULPS_Z(10, 10, 5)
+	VFMADD231PS_Z(1, 10, 12)
+
+	/* row 1 */
+	MOVBLZX	(R14), AX
+	SHLL	$23, AX
+	MOVL	AX, X5
+	VBROADCASTSS_ZX(5, 5)
+	VMOVDQU_XLD0(6, R_BX)
+	VPAND_X(7, 6, 15)
+	VPSRLW_X(6, 6, 4)
+	VPAND_X(6, 6, 15)
+	VPSHUFB_X(7, 14, 7)
+	VPSHUFB_X(6, 14, 6)
+	VPUNPCKLBW_X(8, 7, 6)
+	VPUNPCKHBW_X(9, 7, 6)
+	VPMOVSXBD_ZX(10, 8)
+	VCVTDQ2PS_Z(10, 10)
+	VMULPS_Z(10, 10, 5)
+	VFMADD231PS_Z(2, 10, 11)
+	VPMOVSXBD_ZX(10, 9)
+	VCVTDQ2PS_Z(10, 10)
+	VMULPS_Z(10, 10, 5)
+	VFMADD231PS_Z(3, 10, 12)
+
+	INCQ	R15
+	INCQ	R14
+	ADDQ	$16, CX
+	ADDQ	$16, BX
+	ADDQ	$128, DX
+	DECQ	R12
+	JNZ	mxa5_blk2
+
+	/* reduce row 0 */
+	VADDPS_Z(0, 0, 1)
+	VEXTRACTF32X8(1, 0, 1)
+	VADDPS_Y(0, 0, 1)
+	VEXTRACTF128(1, 0, 1)
+	VADDPS_X(0, 0, 1)
+	VMOVHLPS_X(1, 0, 0)
+	VADDPS_X(0, 0, 1)
+	VSHUFPS_X(1, 0, 0, 0x55)
+	VADDSS_X(0, 0, 1)
+	MULSS	X13, X0
+	MOVSS	X0, 0(DI)
+
+	/* reduce row 1 */
+	VADDPS_Z(2, 2, 3)
+	VEXTRACTF32X8(3, 2, 1)
+	VADDPS_Y(2, 2, 3)
+	VEXTRACTF128(3, 2, 1)
+	VADDPS_X(2, 2, 3)
+	VMOVHLPS_X(3, 2, 2)
+	VADDPS_X(2, 2, 3)
+	VSHUFPS_X(3, 2, 2, 0x55)
+	VADDSS_X(2, 2, 3)
+	MULSS	X13, X2
+	MOVSS	X2, 4(DI)
+
+	ADDQ	$8, DI
+	LEAQ	(SI)(R11*2), SI
+	SUBL	$2, R9
+	CMPL	R9, $2
+	JGE	mxa5_row2
+	TESTL	R9, R9
+	JLE	mxa5_done2
 
 mxa5_row:
 	VXORPS_Z(0, 0, 0)
@@ -1391,6 +1499,8 @@ mxa5_blk:
 	DECL	R9
 	JNZ	mxa5_row
 
+mxa5_done2:
+	MOVQ	48(SP), BX
 mxa5_done:
 	VZEROUPPER
 	RET

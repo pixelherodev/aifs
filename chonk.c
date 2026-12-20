@@ -156,7 +156,12 @@ chclampedrelu2(float *x, int n, float clamp)
 	int i;
 
 	for(i = 0; i < n; i++){
-		float c = clamp * tanhf(x[i] / clamp);
+		float v = x[i];
+		if(v <= 0.0f){
+			x[i] = 0.0f;
+			continue;
+		}
+		float c = clamp * tanhf(v / clamp);
 		c = bf16f(f16bf(c));
 		x[i] = (c > 0.0f) ? c * c : 0.0f;
 	}
@@ -218,6 +223,10 @@ struct ChonkWork {
 	int gpumiss[32], gpunmiss;
 	float gpumissw[32];
 	LayerWeights *gpulw;
+	long gpujob1;
+	uchar _pad1[64 - sizeof(long)];
+	long gpujob2;
+	uchar _pad2[64 - sizeof(long)];
 #endif
 };
 
@@ -820,28 +829,43 @@ chonksteppar(int tid, int nactive, int *sense)
 
 #ifdef USE_GPU
 	if(cw.gpumoe){
+		enum { CHW1BLK = 64, CHW2BLK = 16 };
 		LayerWeights *lw = cw.gpulw;
 		int nm = cw.gpunmiss, lat = (int)ai->moe_latentdim, edff = (int)ai->moe_dff;
 		int tot1 = nm * edff;
 		int p0, p1, p;
 
-		chrowslice(tot1, 1, tid, nactive, &p0, &p1);
-		for(p = p0; p < p1; ){
-			int mi = p / edff;
-			int r0 = p - mi * edff;
-			int r1 = edff;
-			int eid = cw.gpumiss[mi];
-			if(p1 - p < r1 - r0)
-				r1 = r0 + (p1 - p);
-			chmxfp4rows(cw.meh_t[mi] + r0, &lw->mxw1[eid], cw.mlatx, r0, r1);
-			chclampedrelu2(cw.meh_t[mi] + r0, r1 - r0, ai->sqreluclamp);
-			p += r1 - r0;
+		for(;;){
+			int j = (int)ainc(&cw.gpujob1) - 1;
+			p0 = j * CHW1BLK;
+			if(p0 >= tot1)
+				break;
+			p1 = p0 + CHW1BLK;
+			if(p1 > tot1)
+				p1 = tot1;
+			for(p = p0; p < p1; ){
+				int mi = p / edff;
+				int r0 = p - mi * edff;
+				int r1 = edff;
+				int eid = cw.gpumiss[mi];
+				if(p1 - p < r1 - r0)
+					r1 = r0 + (p1 - p);
+				chmxfp4rows(cw.meh_t[mi] + r0, &lw->mxw1[eid], cw.mlatx, r0, r1);
+				chclampedrelu2(cw.meh_t[mi] + r0, r1 - r0, ai->sqreluclamp);
+				p += r1 - r0;
+			}
 		}
 		barriersync(tid, nactive, sense, nil, &m->syncswiglu);
 
-		chrowslice(lat, 1, tid, nactive, &p0, &p1);
-		if(p0 < p1){
+		for(;;){
+			int k = (int)ainc(&cw.gpujob2) - 1;
 			int j, mi;
+			p0 = k * CHW2BLK;
+			if(p0 >= lat)
+				break;
+			p1 = p0 + CHW2BLK;
+			if(p1 > lat)
+				p1 = lat;
 			for(j = p0; j < p1; j++)
 				cw.mlatsum[j] = 0.0f;
 			for(mi = 0; mi < nm; mi++){
@@ -1198,6 +1222,8 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 				if(cw.gpunmiss > 0){
 					cw.gpumoe = 1;
 					cw.gpulw = lw;
+					cw.gpujob1 = 0;
+					cw.gpujob2 = 0;
 					cw.s = s;
 					pool.taskmode = TASK_CHONK;
 					pool.nactive = nactive;

@@ -7880,8 +7880,8 @@ gpuchonkmoecacheinit(int nlayers, int nexperts, int moe_lat, int moe_dff, long l
 	for(i = 0; i < nchtensors; i++)
 		spinebytes += chtensors[i].bytes;
 	clGetDeviceInfo(gpudev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(maxalloc), &maxalloc, NULL);
-	/* Keep ~1.0 GiB headroom for KV/state/driver (Chonk state <300 MiB). */
-	budget = gpuvramtotal - spinebytes - (1024LL << 20);
+	/* Keep ~1.5 GiB headroom for KV/state/driver (1.0 GiB hung B580). */
+	budget = gpuvramtotal - spinebytes - (1536LL << 20);
 	if(budget <= 0){
 		pthread_mutex_unlock(&gpulock);
 		return;
@@ -7935,8 +7935,8 @@ unsigned int
 gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs)
 {
 	unsigned int cpumask = 0;
-	cl_ulong offs[MAXCHSLABS][32];
-	float wts[MAXCHSLABS][32];
+	static cl_ulong offs[MAXCHSLABS][32];
+	static float wts[MAXCHSLABS][32];
 	int cnt[MAXCHSLABS];
 	float z = 0.0f;
 	int i, si, anyhot = 0, nprom = 0;
