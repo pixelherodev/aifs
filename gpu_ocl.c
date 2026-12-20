@@ -8172,37 +8172,48 @@ gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1pt
 	}
 	clEnqueueFillBuffer(gpuq, ch_mlatsum_gpu, &z, 4, 0, (size_t)chmoelat * 4, 0, NULL, NULL);
 	if(anyhot){
+		typedef struct { cl_ulong o[16]; float w[16]; } ChMoeBatch;
 		cl_ulong w1b = (cl_ulong)chmoew1b;
 		for(si = 0; si < chmoenslabs; si++){
-			int nh = cnt[si];
-			size_t l1[2] = { 128, 1 }, g1[2] = { (size_t)((chmoedff + 7) >> 3) * 128, (size_t)nh };
-			size_t l2 = 128, g2 = (size_t)((chmoelat + 7) >> 3) * 128;
-			cl_int err;
-			if(nh <= 0) continue;
-			clwrite(ch_moe_offs, CL_FALSE, 0, (size_t)nh * sizeof(cl_ulong), offs[si], "ch moe offs");
-			clwrite(ch_moe_wts, CL_FALSE, 0, (size_t)nh * sizeof(float), wts[si], "ch moe wts");
-			err = clSetKernelArg(chk_moe_w1_relu2, 0, sizeof(cl_mem), &ch_meh);
-			err |= clSetKernelArg(chk_moe_w1_relu2, 1, sizeof(cl_mem), &chmoeslabs[si]);
-			err |= clSetKernelArg(chk_moe_w1_relu2, 2, sizeof(cl_mem), &ch_moe_offs);
-			err |= clSetKernelArg(chk_moe_w1_relu2, 3, sizeof(cl_mem), &ch_mlatx);
-			err |= clSetKernelArg(chk_moe_w1_relu2, 4, sizeof(int), &chmoedff);
-			err |= clSetKernelArg(chk_moe_w1_relu2, 5, sizeof(int), &chmoelat);
-			err |= clSetKernelArg(chk_moe_w1_relu2, 6, sizeof(float), &chcfg.sqreluclamp);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_MOE_W1, chk_moe_w1_relu2, 2, g1, l1);
-			if(err != CL_SUCCESS) gpuwarn("chk_moe_w1_relu2", err);
-			err = clSetKernelArg(chk_moe_w2_sum, 0, sizeof(cl_mem), &ch_mlatsum_gpu);
-			err |= clSetKernelArg(chk_moe_w2_sum, 1, sizeof(cl_mem), &chmoeslabs[si]);
-			err |= clSetKernelArg(chk_moe_w2_sum, 2, sizeof(cl_mem), &ch_moe_offs);
-			err |= clSetKernelArg(chk_moe_w2_sum, 3, sizeof(cl_mem), &ch_moe_wts);
-			err |= clSetKernelArg(chk_moe_w2_sum, 4, sizeof(cl_mem), &ch_meh);
-			err |= clSetKernelArg(chk_moe_w2_sum, 5, sizeof(int), &chmoelat);
-			err |= clSetKernelArg(chk_moe_w2_sum, 6, sizeof(int), &chmoedff);
-			err |= clSetKernelArg(chk_moe_w2_sum, 7, sizeof(int), &nh);
-			err |= clSetKernelArg(chk_moe_w2_sum, 8, sizeof(cl_ulong), &w1b);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_MOE_W2, chk_moe_w2_sum, 1, &g2, &l2);
-			if(err != CL_SUCCESS) gpuwarn("chk_moe_w2_sum", err);
+			int off0 = 0;
+			while(off0 < cnt[si]){
+				int nh = cnt[si] - off0;
+				ChMoeBatch mb;
+				size_t l1[2] = { 128, 1 }, g1[2];
+				size_t l2 = 128, g2 = (size_t)((chmoelat + 7) >> 3) * 128;
+				cl_int err;
+				int k;
+				if(nh > 16) nh = 16;
+				memset(&mb, 0, sizeof(mb));
+				for(k = 0; k < nh; k++){
+					mb.o[k] = offs[si][off0 + k];
+					mb.w[k] = wts[si][off0 + k];
+				}
+				g1[0] = (size_t)((chmoedff + 7) >> 3) * 128;
+				g1[1] = (size_t)nh;
+				err = clSetKernelArg(chk_moe_w1_relu2, 0, sizeof(cl_mem), &ch_meh);
+				err |= clSetKernelArg(chk_moe_w1_relu2, 1, sizeof(cl_mem), &chmoeslabs[si]);
+				err |= clSetKernelArg(chk_moe_w1_relu2, 2, sizeof(mb), &mb);
+				err |= clSetKernelArg(chk_moe_w1_relu2, 3, sizeof(cl_mem), &ch_mlatx);
+				err |= clSetKernelArg(chk_moe_w1_relu2, 4, sizeof(int), &chmoedff);
+				err |= clSetKernelArg(chk_moe_w1_relu2, 5, sizeof(int), &chmoelat);
+				err |= clSetKernelArg(chk_moe_w1_relu2, 6, sizeof(float), &chcfg.sqreluclamp);
+				if(err == CL_SUCCESS)
+					err = chenqprof(CHP_MOE_W1, chk_moe_w1_relu2, 2, g1, l1);
+				if(err != CL_SUCCESS) gpuwarn("chk_moe_w1_relu2", err);
+				err = clSetKernelArg(chk_moe_w2_sum, 0, sizeof(cl_mem), &ch_mlatsum_gpu);
+				err |= clSetKernelArg(chk_moe_w2_sum, 1, sizeof(cl_mem), &chmoeslabs[si]);
+				err |= clSetKernelArg(chk_moe_w2_sum, 2, sizeof(mb), &mb);
+				err |= clSetKernelArg(chk_moe_w2_sum, 3, sizeof(cl_mem), &ch_meh);
+				err |= clSetKernelArg(chk_moe_w2_sum, 4, sizeof(int), &chmoelat);
+				err |= clSetKernelArg(chk_moe_w2_sum, 5, sizeof(int), &chmoedff);
+				err |= clSetKernelArg(chk_moe_w2_sum, 6, sizeof(int), &nh);
+				err |= clSetKernelArg(chk_moe_w2_sum, 7, sizeof(cl_ulong), &w1b);
+				if(err == CL_SUCCESS)
+					err = chenqprof(CHP_MOE_W2, chk_moe_w2_sum, 1, &g2, &l2);
+				if(err != CL_SUCCESS) gpuwarn("chk_moe_w2_sum", err);
+				off0 += nh;
+			}
 		}
 		clFlush(gpuq);
 	}
