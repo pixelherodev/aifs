@@ -7213,7 +7213,7 @@ static ChonkBuf chtensors[MAXCHONKTENSORS];
 static int nchtensors;
 static ChonkSess chsess[MAXCHONKSESS];
 static cl_program chprog;
-static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
+static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32, chk_rht32_q8, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
 static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum;
 static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn;
 static int chready;
@@ -7221,6 +7221,7 @@ static int chready;
 static cl_mem ch_u, ch_xnorm, ch_scnorm, ch_gq, ch_gk, ch_gv, ch_ggate, ch_gdecay, ch_gbeta, ch_gy;
 static cl_mem ch_aq, ch_aattno, ch_aqin, ch_aiq, ch_aiw, ch_asc, ch_asel, ch_dfh;
 static cl_mem ch_mglog, ch_mlatx, ch_mlatsum, ch_mlatsum_gpu, ch_meh, ch_moe_offs, ch_moe_wts, ch_msh, ch_mtmp, ch_logits, ch_xrht, ch_xrht_src;
+static cl_mem ch_xqs, ch_xds, ch_xxsums;
 static int ch_xrht_cols;
 
 enum { MAXCHSLABS = 8 };
@@ -7243,9 +7244,7 @@ chbuildprog(void)
 	chprog = clCreateProgramWithSource(gpuctx, 1, &src, NULL, &err);
 	if(err != CL_SUCCESS)
 		cldie("chonk clCreateProgramWithSource", err);
-	err = clBuildProgram(chprog, 1, &gpudev, "-cl-std=CL3.0 -cl-intel-128-GRF-per-thread", NULL, NULL);
-	if(err != CL_SUCCESS)
-		err = clBuildProgram(chprog, 1, &gpudev, "-cl-std=CL3.0", NULL, NULL);
+	err = clBuildProgram(chprog, 1, &gpudev, "-cl-std=CL3.0", NULL, NULL);
 	if(err != CL_SUCCESS){
 		size_t logsz = 0;
 		char *log;
@@ -7263,6 +7262,7 @@ chbuildprog(void)
 	CHK(chk_gemv_bf16, "ch_gemv_bf16");
 	CHK(chk_gemv_f32, "ch_gemv_f32");
 	CHK(chk_rht32, "ch_rht32");
+	CHK(chk_rht32_q8, "ch_rht32_q8");
 	CHK(chk_gemv_q8k64, "ch_gemv_q8k64");
 	CHK(chk_wr_init, "ch_wr_init");
 	CHK(chk_wr_read_rms, "ch_wr_read_rms");
@@ -7375,6 +7375,9 @@ gpuchonkinit(GpuChonkCfg *cfg)
 		if(cfg->nheads * cfg->dhead > maxc) maxc = cfg->nheads * cfg->dhead;
 		if(cfg->moe_lat > maxc) maxc = cfg->moe_lat;
 		ch_xrht = clbufnew(CL_MEM_READ_WRITE, (size_t)maxc * 4, NULL, "ch_xrht");
+		ch_xqs = clbufnew(CL_MEM_READ_WRITE, (size_t)maxc, NULL, "ch_xqs");
+		ch_xds = clbufnew(CL_MEM_READ_WRITE, (size_t)((maxc + 63) >> 6) * 4, NULL, "ch_xds");
+		ch_xxsums = clbufnew(CL_MEM_READ_WRITE, (size_t)((maxc + 63) >> 6) * 4, NULL, "ch_xxsums");
 	}
 	chready = 1;
 	pthread_mutex_unlock(&gpulock);
@@ -7427,21 +7430,35 @@ chgemv(cl_mem out, int tid, cl_mem x, int rows, int cols)
 	cl_int err;
 
 	if(kd == 2){
+		int nrg = (rows + 15) >> 4;
 		if(x != ch_xrht_src || cols != ch_xrht_cols){
-			int nb32 = cols >> 5;
-			size_t rl = 32, rg = (size_t)nb32 * 32;
-			err = clSetKernelArg(chk_rht32, 0, sizeof(cl_mem), &ch_xrht);
-			err |= clSetKernelArg(chk_rht32, 1, sizeof(cl_mem), &x);
-			err |= clSetKernelArg(chk_rht32, 2, sizeof(int), &nb32);
+			int nb64 = cols >> 6;
+			size_t rl = 64, rg = (size_t)nb64 * 64;
+			err = clSetKernelArg(chk_rht32_q8, 0, sizeof(cl_mem), &ch_xqs);
+			err |= clSetKernelArg(chk_rht32_q8, 1, sizeof(cl_mem), &ch_xds);
+			err |= clSetKernelArg(chk_rht32_q8, 2, sizeof(cl_mem), &ch_xxsums);
+			err |= clSetKernelArg(chk_rht32_q8, 3, sizeof(cl_mem), &x);
+			err |= clSetKernelArg(chk_rht32_q8, 4, sizeof(int), &nb64);
 			if(err == CL_SUCCESS)
-				err = clEnqueueNDRangeKernel(gpuq, chk_rht32, 1, NULL, &rg, &rl, 0, NULL, NULL);
-			if(err != CL_SUCCESS){ gpuwarn("chk_rht32", err); return; }
+				err = clEnqueueNDRangeKernel(gpuq, chk_rht32_q8, 1, NULL, &rg, &rl, 0, NULL, NULL);
+			if(err != CL_SUCCESS){ gpuwarn("chk_rht32_q8", err); return; }
 			ch_xrht_src = x;
 			ch_xrht_cols = cols;
 		}
-		xin = ch_xrht;
-		lsz = 128;
-		gsz = (size_t)((rows + 15) >> 4) * lsz;
+		lsz = 64;
+		gsz = (size_t)nrg * lsz;
+		err = clSetKernelArg(k, 0, sizeof(cl_mem), &out);
+		err |= clSetKernelArg(k, 1, sizeof(cl_mem), &w);
+		err |= clSetKernelArg(k, 2, sizeof(cl_mem), &ch_xqs);
+		err |= clSetKernelArg(k, 3, sizeof(cl_mem), &ch_xds);
+		err |= clSetKernelArg(k, 4, sizeof(cl_mem), &ch_xxsums);
+		err |= clSetKernelArg(k, 5, sizeof(int), &rows);
+		err |= clSetKernelArg(k, 6, sizeof(int), &cols);
+		if(err != CL_SUCCESS){ gpuwarn("chgemv arg", err); return; }
+		err = clEnqueueNDRangeKernel(gpuq, k, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
+		if(err != CL_SUCCESS) gpuwarn("chgemv launch", err);
+		if(out == ch_xrht_src) ch_xrht_src = NULL;
+		return;
 	} else if(kd == 0){
 		lsz = 128;
 		gsz = (size_t)((rows + 7) >> 3) * lsz;
