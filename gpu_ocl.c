@@ -8376,7 +8376,13 @@ gpuchonkpfinit(int maxb)
 	chp_gbeta = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chcfg.gdp_nv * (size_t)chcfg.gdp_nh * 4, NULL, "chp_gbeta");
 	chp_gy = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)odim * 4, NULL, "chp_gy");
 	if(chcfg.gdp_dk == 128 && (chcfg.gdp_dv == 64 || chcfg.gdp_dv == 128) && chcfg.gdp_nh > 0){
-		int mt = 512, nc = mt / 64;
+		int mt = 2048, nc;
+		char *me = getenv("AIGPU_GDPMT");
+		if(me != NULL && atoi(me) >= 64){
+			mt = (atoi(me) + 63) & ~63;
+			if(mt > 8192) mt = 8192;
+		}
+		nc = mt / 64;
 		size_t vbytes = (size_t)chcfg.gdp_nv * (size_t)mt * 128 * 4;
 		size_t ubytes = (size_t)chcfg.gdp_nv * (size_t)mt * (size_t)chcfg.gdp_dv * 4;
 		chp_gw = clbufnew(CL_MEM_READ_WRITE, vbytes, NULL, "chp_gw");
@@ -8727,11 +8733,11 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 				int bt = (nt - tbase < DSA_BT) ? (nt - tbase) : DSA_BT;
 				int bmaxnpos = pos0 + tbase + bt;
 				size_t sl[2] = { 128, 1 };
-				size_t sg[2] = { (size_t)((bmaxnpos + 7) >> 3) * 128, (size_t)bt };
+				size_t sg[2] = { (size_t)((bmaxnpos + 127) >> 7) * 128, (size_t)((bt + 7) >> 3) };
 				size_t tl[2] = { 256, 1 };
 				size_t tg[2] = { 256, (size_t)bt };
-				size_t al[2] = { 16, 1 };
-				size_t ag[2] = { (size_t)nh * 16, (size_t)bt };
+				size_t al[2] = { 16, 4 };
+				size_t ag[2] = { (size_t)((nh + 3) >> 2) * 16, (size_t)bt * 4 };
 				if(bmaxnpos > topk){
 					err = clSetKernelArg(chk_dsa_score_pf, 0, sizeof(cl_mem), &chp_dsa_sc);
 					err |= clSetKernelArg(chk_dsa_score_pf, 1, sizeof(cl_mem), &chp_aiq);
@@ -8744,6 +8750,7 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 					err |= clSetKernelArg(chk_dsa_score_pf, 8, sizeof(int), &idxh);
 					err |= clSetKernelArg(chk_dsa_score_pf, 9, sizeof(int), &idxd);
 					err |= clSetKernelArg(chk_dsa_score_pf, 10, sizeof(float), &wscale);
+					err |= clSetKernelArg(chk_dsa_score_pf, 11, sizeof(int), &bt);
 					if(err == CL_SUCCESS)
 						err = chenqprof(CHP_DSA, chk_dsa_score_pf, 2, sg, sl);
 					if(err != CL_SUCCESS) gpuwarn("chpf dsa_score_pf", err);
