@@ -7692,7 +7692,7 @@ chsessensure(ChonkSess *cs, int needpos)
 	int vdim = chcfg.gdp_nv * chcfg.gdp_dv * chcfg.gdp_nh;
 	int cdim = qdim + kdim + vdim;
 
-	if(!cs->used){
+	if(cs->wrstreams == NULL){
 		float z = 0.0f;
 		size_t stsz = (size_t)chcfg.ngdp * chcfg.gdp_nv * chcfg.gdp_dv * chcfg.gdp_dk * 4;
 		size_t cvsz = (size_t)chcfg.ngdp * cdim * (chcfg.gdp_convk - 1) * 4;
