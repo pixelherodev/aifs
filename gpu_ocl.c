@@ -9929,6 +9929,45 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 			nprom++;
 		}
 	}
+	if(!vernoprom && chmoeused >= chmoecap && chmoecap > 0 && nprom == 0){
+		static int bevhand;
+		int bestidx = -1, bestkey = -1, besth = 0;
+		for(t = 0; t < nt; t++){
+			for(i = 0; i < topk; i++){
+				if((cmasks[t] & (1u << i)) == 0)
+					continue;
+				int idx = t * topk + i;
+				int key = layer * chmoene + allsel[idx];
+				if(chmoehits[key] > besth){
+					besth = chmoehits[key];
+					bestidx = idx;
+					bestkey = key;
+				}
+			}
+		}
+		if(bestidx >= 0 && besth >= 3){
+			int vslot = -1, vh = 0x7fffffff, k;
+			for(k = 0; k < 24; k++){
+				int sidx = (bevhand + k) % chmoecap;
+				int vk = chmoeslotkey[sidx];
+				if(vk >= 0 && chmoehits[vk] < vh){
+					vh = chmoehits[vk];
+					vslot = sidx;
+				}
+			}
+			bevhand = (bevhand + 24) % chmoecap;
+			if(vslot >= 0 && besth >= vh + 2){
+				int vkey = chmoeslotkey[vslot];
+				int s = vslot / chmoeperslab, so = vslot % chmoeperslab;
+				cl_ulong base = (cl_ulong)so * (cl_ulong)chmoestride;
+				chmoeslot[vkey] = -1;
+				chmoeslot[bestkey] = vslot;
+				chmoeslotkey[vslot] = bestkey;
+				clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)chmoew1b, allw1[bestidx], "ch moe b ev w1");
+				clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)chmoew2b, allw2[bestidx], "ch moe b ev w2");
+			}
+		}
+	}
 	clread(ch_ver_hotsum, CL_FALSE, 0, nb, hotsums, "chpf hot moe b");
 	clFlush(gpuq);
 	pthread_mutex_unlock(&gpulock);

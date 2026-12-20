@@ -1355,6 +1355,60 @@ chonksteppar(int tid, int nactive, int *sense)
 #ifdef USE_GPU
 static int chgpu_inited;
 static AI *chgpu_ai;
+static int chpf_freq[64 * 512];
+static int chpf_freq_valid;
+
+typedef struct ChFreqEnt ChFreqEnt;
+struct ChFreqEnt { int cnt, layer, eid; };
+
+static int
+chfreqcmp(const void *a, const void *b)
+{
+	return ((const ChFreqEnt*)b)->cnt - ((const ChFreqEnt*)a)->cnt;
+}
+
+static void
+chonkgpuwarmcache(AI *ai)
+{
+	int nl = (int)ai->nlayers, ne = (int)ai->nexperts;
+	int l, e, n = 0, seeded = 0;
+	ChFreqEnt *ents;
+	vlong t0;
+
+	if(!chpf_freq_valid || nl > 64 || ne > 512)
+		return;
+	ents = malloc((ulong)nl * (ulong)ne * sizeof(ChFreqEnt));
+	if(ents == nil)
+		return;
+	for(l = 0; l < nl; l++){
+		if(!ai->layers[l].is_moe)
+			continue;
+		for(e = 0; e < ne; e++){
+			int c = chpf_freq[l * ne + e];
+			if(c > 0){
+				ents[n].cnt = c;
+				ents[n].layer = l;
+				ents[n].eid = e;
+				n++;
+			}
+		}
+	}
+	if(n > 0){
+		t0 = nsec();
+		qsort(ents, (ulong)n, sizeof(ChFreqEnt), chfreqcmp);
+		for(e = 0; e < n; e++){
+			LayerWeights *lw = &ai->layers[ents[e].layer];
+			if(gpuchonkmoeseed(ents[e].layer, ents[e].eid, lw->mxw1[ents[e].eid].data, lw->mxw2[ents[e].eid].data))
+				seeded++;
+		}
+		if(seeded > 0)
+			fprint(2, "chonk moe prewarm: seeded %d/%d experts in %.3fs\n",
+				seeded, n, (double)(nsec() - t0) * 1e-9);
+	}
+	free(ents);
+	memset(chpf_freq, 0, sizeof(chpf_freq));
+	chpf_freq_valid = 0;
+}
 
 static int
 chtup(Tensor *t)
@@ -1773,6 +1827,10 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 				/* Assign eoff in LPT act order so each wave is contiguous in meh/meout CSR. */
 				for(i = 0; i < nact; i++){
 					int eid = cw.pf_act[i];
+					if(!usecache && l < 64 && ne <= 512){
+						chpf_freq[l * ne + eid] += cw.pf_ecnt[eid];
+						chpf_freq_valid = 1;
+					}
 					cw.pf_eoff[eid] = run;
 					run += cw.pf_ecnt[eid];
 					cw.pf_ecnt[eid] = 0;
@@ -1939,6 +1997,10 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 		tokens += ntokens - 1;
 		startpos += (u32int)(ntokens - 1);
 		ntokens = 1;
+	}
+	if(chpf_freq_valid && logitsout != nil){
+		gpuchonkpffree();
+		chonkgpuwarmcache(ai);
 	}
 
 	for(t = 0; t < ntokens; t++){
@@ -2240,6 +2302,10 @@ chonkverifyfwd(AISession *s, u32int *tokens, int nt, u32int startpos, float *log
 	int sid = chonkgpusess(s);
 	if(sid < 0 || !gpuchonkready())
 		return -1;
+	if(chpf_freq_valid){
+		gpuchonkpffree();
+		chonkgpuwarmcache(ai);
+	}
 	if(gpuchonkverifybegin(sid, nt) < 0)
 		return -1;
 	if(chonkgpuprefill(s, tokens, nt, startpos) < 0)
