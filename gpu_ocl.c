@@ -9063,8 +9063,8 @@ gpuchonkpfmoewave(int slotbuf, int abase, int tbase, int ntiles_w, int pair0, in
 	int nb2 = chmoedff >> 5;
 	size_t ql[2] = { 64, 1 };
 	size_t q2g[2] = { (size_t)((nb2 + 3) >> 2) * 64, (size_t)npairs_w };
-	size_t l1[2] = { 128, 1 }, g1[2] = { (size_t)((chmoedff + 127) >> 7) * 128, (size_t)ntiles_w };
-	size_t l2[2] = { 128, 1 }, g2[2] = { (size_t)((chmoelat + 127) >> 7) * 128, (size_t)ntiles_w };
+	size_t l1[2] = { 256, 1 }, g1[2] = { (size_t)((chmoedff + 255) >> 8) * 256, (size_t)ntiles_w };
+	size_t l2[2] = { 256, 1 }, g2[2] = { (size_t)((chmoelat + 255) >> 8) * 256, (size_t)ntiles_w };
 	cl_ulong str = (cl_ulong)chmoestride, w1b = (cl_ulong)chmoew1b;
 	cl_int err;
 
@@ -9295,5 +9295,40 @@ gpuchonkpfend(int sessid, int nt)
 		memset(chpfprofcnt, 0, sizeof(chpfprofcnt));
 	}
 	ch_xrht_src = NULL;
+	pthread_mutex_unlock(&gpulock);
+}
+
+void
+gpuchonkpffree(void)
+{
+	if(!chready || chpf_maxb <= 0)
+		return;
+	pthread_mutex_lock(&gpulock);
+	clFinish(gpuq);
+#define REL(b) do { if((b) != NULL){ clReleaseMemObject(b); (b) = NULL; } } while(0)
+	REL(chp_wr); REL(chp_u); REL(chp_xnorm); REL(chp_scnorm);
+	REL(chp_gq); REL(chp_gk); REL(chp_gv); REL(chp_ggate);
+	REL(chp_gdecay); REL(chp_gbeta); REL(chp_gy);
+	REL(chp_gw); REL(chp_gu); REL(chp_gqdec); REL(chp_gkdec);
+	REL(chp_gqk); REL(chp_gglast);
+	REL(chp_aq); REL(chp_aattno); REL(chp_aqin);
+	REL(chp_aiq); REL(chp_aiw); REL(chp_dfh);
+	REL(chp_mglog); REL(chp_mlatx); REL(chp_mlatsum);
+	REL(chp_msh); REL(chp_mtmp);
+	REL(chp_xqs); REL(chp_xds); REL(chp_xxsums);
+	REL(chp_dsa_sc); REL(chp_dsa_sel);
+	REL(chp_act); REL(chp_eoff); REL(chp_ecnt); REL(chp_etok);
+	REL(chp_ewt); REL(chp_tslot); REL(chp_meh_csr); REL(chp_meout_csr);
+	REL(chp_tile_ai); REL(chp_tile_jb);
+	REL(chp_mxq1); REL(chp_mxd1); REL(chp_mxq2); REL(chp_mxd2);
+#undef REL
+	chpf_maxb = 0;
+	chp_gdp_mt = 0;
+	chp_dsa_sc_cap = 0;
+	chp_dsa_sel_cap = 0;
+	chp_tile_cap = 0;
+	chp_moe_maxb = 0;
+	chp_moe_maxp = 0;
+	chp_xsrc = NULL;
 	pthread_mutex_unlock(&gpulock);
 }

@@ -1800,6 +1800,7 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 			gpuchonkpfmoesync();
 		gpuchonkpfend(sid, nt);
 	}
+	gpuchonkpffree();
 	return 0;
 }
 

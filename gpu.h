@@ -241,3 +241,4 @@ void gpuchonkpfstats(double *dmatot, double *dmawait, double *dmacopy, double *d
 	double *runtot, double *runq1, double *runw1, double *runq2, double *runw2, double *runred, double *runpost);
 void gpuchonkpfmoepost(int sessid, int layer, int nt, float *latsum);
 void gpuchonkpfend(int sessid, int nt);
+void gpuchonkpffree(void);
