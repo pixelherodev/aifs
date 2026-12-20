@@ -1198,15 +1198,18 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 
 				w0 = nsec();
 				chmoeroute(ai, lw);
+				pool.wall.moehook += nsec() - w0;
 				{
 					void *w1p[32], *w2p[32];
 					unsigned int cmask;
+					w0 = nsec();
 					for(i = 0; i < topk; i++){
 						int eid = cw.msel[i];
 						w1p[i] = lw->mxw1[eid].data;
 						w2p[i] = lw->mxw2[eid].data;
 					}
 					cmask = gpuchonkmoerun(sid, l, cw.msel, cw.mw, topk, w1p, w2p);
+					pool.wall.moepromo += nsec() - w0;
 					cw.gpunmiss = 0;
 					for(i = 0; i < topk; i++){
 						if(cmask & (1u << i)){
@@ -1219,6 +1222,7 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 					}
 				}
 				pool.wall.bytesgpuhotmoe += hbytes;
+				w0 = nsec();
 				if(cw.gpunmiss > 0){
 					cw.gpumoe = 1;
 					cw.gpulw = lw;
