@@ -7243,7 +7243,9 @@ chbuildprog(void)
 	chprog = clCreateProgramWithSource(gpuctx, 1, &src, NULL, &err);
 	if(err != CL_SUCCESS)
 		cldie("chonk clCreateProgramWithSource", err);
-	err = clBuildProgram(chprog, 1, &gpudev, "-cl-std=CL3.0", NULL, NULL);
+	err = clBuildProgram(chprog, 1, &gpudev, "-cl-std=CL3.0 -cl-intel-128-GRF-per-thread", NULL, NULL);
+	if(err != CL_SUCCESS)
+		err = clBuildProgram(chprog, 1, &gpudev, "-cl-std=CL3.0", NULL, NULL);
 	if(err != CL_SUCCESS){
 		size_t logsz = 0;
 		char *log;
@@ -7688,7 +7690,7 @@ gpuchonkattn(int sessid, int layer, int pos)
 		if(err != CL_SUCCESS) gpuwarn("ch subbuf cst", err);
 		cl_mem am = chmem(lc->gdp_alog), dm = chmem(lc->gdp_dtbias), om = chmem(lc->gdp_onorm);
 		int af = chf32(lc->gdp_alog), df = chf32(lc->gdp_dtbias), of = chf32(lc->gdp_onorm);
-		size_t lsz = 64, gsz = (size_t)chcfg.gdp_nv * 64;
+		size_t lsz = 128, gsz = (size_t)chcfg.gdp_nv * 128;
 
 		chgemv(ch_gq, lc->gdp_wq, ch_xnorm, qdim, chcfg.dmodel);
 		chgemv(ch_gk, lc->gdp_wk, ch_xnorm, kdim, chcfg.dmodel);
@@ -7747,7 +7749,7 @@ gpuchonkattn(int sessid, int layer, int pos)
 		if(err != CL_SUCCESS) gpuwarn("ch subbuf vp", err);
 		cl_mem ip = clCreateSubBuffer(cs->idxcache, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rip, &err);
 		if(err != CL_SUCCESS) gpuwarn("ch subbuf ip", err);
-		size_t lsz = 64, gsz = (size_t)nh * 64;
+		size_t lsz = 16, gsz = (size_t)nh * 16;
 
 		chgemv(ch_aq, lc->wq, ch_xnorm, nh * hd, chcfg.dmodel);
 		chgemv(kp, lc->wk, ch_xnorm, hd, chcfg.dmodel);
