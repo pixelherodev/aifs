@@ -7218,12 +7218,14 @@ static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk
 static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn;
 static cl_kernel chk_rht32_q8_b, chk_gemm_q8k64, chk_gemm_bf16, chk_gemm_f32;
 static cl_kernel chk_wr_init_b, chk_wr_read_rms_b, chk_wr_write_b, chk_rmsnorm_b;
-static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_onorm_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
+static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_chunk_prep, chk_gdp_chunk_state, chk_gdp_onorm_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
 static int chready;
 
 static int chpf_maxb;
 static cl_mem chp_wr, chp_u, chp_xnorm, chp_scnorm;
 static cl_mem chp_gq, chp_gk, chp_gv, chp_ggate, chp_gdecay, chp_gbeta, chp_gy;
+static cl_mem chp_gw, chp_gu, chp_gqdec, chp_gkdec, chp_gqk, chp_gglast;
+static int chp_gdp_mt;
 static cl_mem chp_aq, chp_aattno, chp_aqin, chp_aiq, chp_aiw, chp_dfh;
 static cl_mem chp_mglog, chp_mlatx, chp_mlatsum, chp_msh, chp_mtmp;
 static cl_mem chp_xqs, chp_xds, chp_xxsums, chp_xsrc;
@@ -7333,6 +7335,8 @@ chbuildprog(void)
 	CHK(chk_rmsnorm_b, "ch_rmsnorm_b");
 	CHK(chk_conv1d_qkv_pf, "ch_conv1d_qkv_pf");
 	CHK(chk_gdp_pf, "ch_gdp_pf");
+	CHK(chk_gdp_chunk_prep, "ch_gdp_chunk_prep");
+	CHK(chk_gdp_chunk_state, "ch_gdp_chunk_state");
 	CHK(chk_gdp_onorm_pf, "ch_gdp_onorm_pf");
 	CHK(chk_layernorm_b, "ch_layernorm_b");
 	CHK(chk_dsa_score_off, "ch_dsa_score_off");
@@ -8211,9 +8215,9 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 		return;
 	}
 	if(kd == 0){
-		size_t bl[2] = { 128, 1 };
-		gsz[0] = (size_t)((rows + 7) >> 3) * 128;
-		gsz[1] = (size_t)((nt + 15) >> 4);
+		size_t bl[2] = { 64, 1 };
+		gsz[0] = (size_t)((rows + 63) >> 6) * 64;
+		gsz[1] = (size_t)((nt + 31) >> 5);
 		err = clSetKernelArg(chk_gemm_bf16, 0, sizeof(cl_mem), &out);
 		err |= clSetKernelArg(chk_gemm_bf16, 1, sizeof(cl_mem), &w);
 		err |= clSetKernelArg(chk_gemm_bf16, 2, sizeof(cl_mem), &x);
@@ -8348,6 +8352,18 @@ gpuchonkpfinit(int maxb)
 	chp_gdecay = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chcfg.gdp_nv * 4, NULL, "chp_gdecay");
 	chp_gbeta = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chcfg.gdp_nv * (size_t)chcfg.gdp_nh * 4, NULL, "chp_gbeta");
 	chp_gy = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)odim * 4, NULL, "chp_gy");
+	if(chcfg.gdp_dk == 128 && (chcfg.gdp_dv == 64 || chcfg.gdp_dv == 128) && chcfg.gdp_nh > 0){
+		int mt = 512, nc = mt / 64;
+		size_t vbytes = (size_t)chcfg.gdp_nv * (size_t)mt * 128 * 4;
+		size_t ubytes = (size_t)chcfg.gdp_nv * (size_t)mt * (size_t)chcfg.gdp_dv * 4;
+		chp_gw = clbufnew(CL_MEM_READ_WRITE, vbytes, NULL, "chp_gw");
+		chp_gu = clbufnew(CL_MEM_READ_WRITE, ubytes, NULL, "chp_gu");
+		chp_gqdec = clbufnew(CL_MEM_READ_WRITE, vbytes, NULL, "chp_gqdec");
+		chp_gkdec = clbufnew(CL_MEM_READ_WRITE, vbytes, NULL, "chp_gkdec");
+		chp_gqk = clbufnew(CL_MEM_READ_WRITE, (size_t)chcfg.gdp_nv * (size_t)nc * 4096 * 4, NULL, "chp_gqk");
+		chp_gglast = clbufnew(CL_MEM_READ_WRITE, (size_t)chcfg.gdp_nv * (size_t)nc * 4, NULL, "chp_gglast");
+		chp_gdp_mt = mt;
+	}
 	chp_aq = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chcfg.nheads * (size_t)chcfg.dhead * 4, NULL, "chp_aq");
 	chp_aattno = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chcfg.nheads * (size_t)chcfg.dhead * 4, NULL, "chp_aattno");
 	chp_aqin = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)d * 4, NULL, "chp_aqin");
@@ -8466,26 +8482,82 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 			err = chenqprof(CHP_CONV1D, chk_conv1d_qkv_pf, 1, &cgsz, NULL);
 		if(err != CL_SUCCESS) gpuwarn("chpf conv1d", err);
 
-		err = clSetKernelArg(chk_gdp_pf, 0, sizeof(cl_mem), &cst);
-		err |= clSetKernelArg(chk_gdp_pf, 1, sizeof(cl_mem), &chp_gy);
-		err |= clSetKernelArg(chk_gdp_pf, 2, sizeof(cl_mem), &chp_gq);
-		err |= clSetKernelArg(chk_gdp_pf, 3, sizeof(cl_mem), &chp_gk);
-		err |= clSetKernelArg(chk_gdp_pf, 4, sizeof(cl_mem), &chp_gv);
-		err |= clSetKernelArg(chk_gdp_pf, 5, sizeof(cl_mem), &chp_ggate);
-		err |= clSetKernelArg(chk_gdp_pf, 6, sizeof(cl_mem), &chp_gdecay);
-		err |= clSetKernelArg(chk_gdp_pf, 7, sizeof(cl_mem), &chp_gbeta);
-		err |= clSetKernelArg(chk_gdp_pf, 8, sizeof(cl_mem), &am);
-		err |= clSetKernelArg(chk_gdp_pf, 9, sizeof(int), &af);
-		err |= clSetKernelArg(chk_gdp_pf, 10, sizeof(cl_mem), &dm);
-		err |= clSetKernelArg(chk_gdp_pf, 11, sizeof(int), &df);
-		err |= clSetKernelArg(chk_gdp_pf, 12, sizeof(int), &chcfg.gdp_nv);
-		err |= clSetKernelArg(chk_gdp_pf, 13, sizeof(int), &chcfg.gdp_dk);
-		err |= clSetKernelArg(chk_gdp_pf, 14, sizeof(int), &chcfg.gdp_dv);
-		err |= clSetKernelArg(chk_gdp_pf, 15, sizeof(int), &chcfg.gdp_nh);
-		err |= clSetKernelArg(chk_gdp_pf, 16, sizeof(int), &nt);
-		if(err == CL_SUCCESS)
-			err = chenqprof(CHP_GDP, chk_gdp_pf, 2, gsz, lsz);
-		if(err != CL_SUCCESS) gpuwarn("chpf gdp", err);
+		if(chp_gdp_mt > 0 && chcfg.gdp_dk == 128){
+			int tstep = chp_gdp_mt / chcfg.gdp_nh;
+			int tb;
+			for(tb = 0; tb < nt; tb += tstep){
+				int tn = (nt - tb < tstep) ? (nt - tb) : tstep;
+				int mt = tn * chcfg.gdp_nh;
+				int nchunks = (mt + 63) / 64;
+				size_t pl[2] = { 256, 1 }, pg[2] = { 256, (size_t)chcfg.gdp_nv * (size_t)nchunks };
+				size_t sl[2] = { 16, 8 }, sg2[2] = { 16, (size_t)chcfg.gdp_nv * (size_t)(chcfg.gdp_dv >> 4) * 8 };
+				err = clSetKernelArg(chk_gdp_chunk_prep, 0, sizeof(cl_mem), &chp_gw);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 1, sizeof(cl_mem), &chp_gu);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 2, sizeof(cl_mem), &chp_gqdec);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 3, sizeof(cl_mem), &chp_gkdec);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 4, sizeof(cl_mem), &chp_gqk);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 5, sizeof(cl_mem), &chp_gglast);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 6, sizeof(cl_mem), &chp_gq);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 7, sizeof(cl_mem), &chp_gk);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 8, sizeof(cl_mem), &chp_gv);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 9, sizeof(cl_mem), &chp_gdecay);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 10, sizeof(cl_mem), &chp_gbeta);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 11, sizeof(cl_mem), &am);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 12, sizeof(int), &af);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 13, sizeof(cl_mem), &dm);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 14, sizeof(int), &df);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 15, sizeof(int), &chcfg.gdp_nv);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 16, sizeof(int), &chcfg.gdp_dv);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 17, sizeof(int), &chcfg.gdp_nh);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 18, sizeof(int), &tb);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 19, sizeof(int), &nt);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 20, sizeof(int), &mt);
+				err |= clSetKernelArg(chk_gdp_chunk_prep, 21, sizeof(int), &nchunks);
+				if(err == CL_SUCCESS)
+					err = chenqprof(CHP_GDP, chk_gdp_chunk_prep, 2, pg, pl);
+				if(err != CL_SUCCESS) gpuwarn("chpf gdp chunk prep", err);
+				err = clSetKernelArg(chk_gdp_chunk_state, 0, sizeof(cl_mem), &cst);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 1, sizeof(cl_mem), &chp_gy);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 2, sizeof(cl_mem), &chp_ggate);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 3, sizeof(cl_mem), &chp_gw);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 4, sizeof(cl_mem), &chp_gu);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 5, sizeof(cl_mem), &chp_gqdec);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 6, sizeof(cl_mem), &chp_gkdec);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 7, sizeof(cl_mem), &chp_gqk);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 8, sizeof(cl_mem), &chp_gglast);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 9, sizeof(int), &chcfg.gdp_nv);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 10, sizeof(int), &chcfg.gdp_dv);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 11, sizeof(int), &chcfg.gdp_nh);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 12, sizeof(int), &tb);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 13, sizeof(int), &nt);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 14, sizeof(int), &mt);
+				err |= clSetKernelArg(chk_gdp_chunk_state, 15, sizeof(int), &nchunks);
+				if(err == CL_SUCCESS)
+					err = chenqprof(CHP_GDP, chk_gdp_chunk_state, 2, sg2, sl);
+				if(err != CL_SUCCESS) gpuwarn("chpf gdp chunk state", err);
+			}
+		} else {
+			err = clSetKernelArg(chk_gdp_pf, 0, sizeof(cl_mem), &cst);
+			err |= clSetKernelArg(chk_gdp_pf, 1, sizeof(cl_mem), &chp_gy);
+			err |= clSetKernelArg(chk_gdp_pf, 2, sizeof(cl_mem), &chp_gq);
+			err |= clSetKernelArg(chk_gdp_pf, 3, sizeof(cl_mem), &chp_gk);
+			err |= clSetKernelArg(chk_gdp_pf, 4, sizeof(cl_mem), &chp_gv);
+			err |= clSetKernelArg(chk_gdp_pf, 5, sizeof(cl_mem), &chp_ggate);
+			err |= clSetKernelArg(chk_gdp_pf, 6, sizeof(cl_mem), &chp_gdecay);
+			err |= clSetKernelArg(chk_gdp_pf, 7, sizeof(cl_mem), &chp_gbeta);
+			err |= clSetKernelArg(chk_gdp_pf, 8, sizeof(cl_mem), &am);
+			err |= clSetKernelArg(chk_gdp_pf, 9, sizeof(int), &af);
+			err |= clSetKernelArg(chk_gdp_pf, 10, sizeof(cl_mem), &dm);
+			err |= clSetKernelArg(chk_gdp_pf, 11, sizeof(int), &df);
+			err |= clSetKernelArg(chk_gdp_pf, 12, sizeof(int), &chcfg.gdp_nv);
+			err |= clSetKernelArg(chk_gdp_pf, 13, sizeof(int), &chcfg.gdp_dk);
+			err |= clSetKernelArg(chk_gdp_pf, 14, sizeof(int), &chcfg.gdp_dv);
+			err |= clSetKernelArg(chk_gdp_pf, 15, sizeof(int), &chcfg.gdp_nh);
+			err |= clSetKernelArg(chk_gdp_pf, 16, sizeof(int), &nt);
+			if(err == CL_SUCCESS)
+				err = chenqprof(CHP_GDP, chk_gdp_pf, 2, gsz, lsz);
+			if(err != CL_SUCCESS) gpuwarn("chpf gdp", err);
+		}
 		err = clSetKernelArg(chk_gdp_onorm_pf, 0, sizeof(cl_mem), &chp_gy);
 		err |= clSetKernelArg(chk_gdp_onorm_pf, 1, sizeof(cl_mem), &om);
 		err |= clSetKernelArg(chk_gdp_onorm_pf, 2, sizeof(int), &of);
