@@ -9776,6 +9776,78 @@ gpuchonkverifyend(int sessid, int nt, float *logitsout)
 	pthread_mutex_unlock(&gpulock);
 }
 
+typedef struct {
+	cl_event ev;
+	cl_mem hostmem;
+	unsigned char *hostptr;
+	int pending, slot, newkey;
+} ChPromoSlot;
+static ChPromoSlot chpromo[2];
+static int chpromoidx;
+
+static void
+chpromopoll(void)
+{
+	int p;
+	for(p = 0; p < 2; p++){
+		cl_int st = CL_COMPLETE;
+		if(!chpromo[p].pending)
+			continue;
+		if(clGetEventInfo(chpromo[p].ev, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(st), &st, NULL) != CL_SUCCESS)
+			st = CL_COMPLETE;
+		if(st == CL_COMPLETE || st < 0){
+			clReleaseEvent(chpromo[p].ev);
+			chpromo[p].ev = NULL;
+			chpromo[p].pending = 0;
+			if(st == CL_COMPLETE){
+				chmoeslot[chpromo[p].newkey] = chpromo[p].slot;
+				chmoeslotkey[chpromo[p].slot] = chpromo[p].newkey;
+			}
+		}
+	}
+}
+
+static int
+chpromoenqueue(int slot, int newkey, void *w1ptr, void *w2ptr)
+{
+	ChPromoSlot *p = &chpromo[chpromoidx & 1];
+	int s, so;
+	cl_ulong base;
+	cl_int err;
+
+	if(gpudmaq == NULL)
+		return 0;
+	chpromopoll();
+	if(p->pending)
+		return 0;
+	if(p->hostmem == NULL){
+		cl_int merr = CL_SUCCESS;
+		p->hostmem = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, (size_t)chmoestride, NULL, &merr);
+		if(merr != CL_SUCCESS || p->hostmem == NULL)
+			return 0;
+		p->hostptr = (unsigned char*)clEnqueueMapBuffer(gpudmaq, p->hostmem, CL_TRUE, CL_MAP_WRITE, 0, (size_t)chmoestride, 0, NULL, NULL, &merr);
+		if(merr != CL_SUCCESS || p->hostptr == NULL){
+			clReleaseMemObject(p->hostmem);
+			p->hostmem = NULL;
+			return 0;
+		}
+	}
+	memcpy(p->hostptr, w1ptr, (size_t)chmoew1b);
+	memcpy(p->hostptr + (size_t)chmoew1b, w2ptr, (size_t)chmoew2b);
+	s = slot / chmoeperslab;
+	so = slot % chmoeperslab;
+	base = (cl_ulong)so * (cl_ulong)chmoestride;
+	err = clEnqueueWriteBuffer(gpudmaq, chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)(chmoew1b + chmoew2b), p->hostptr, 0, NULL, &p->ev);
+	if(err != CL_SUCCESS)
+		return 0;
+	clFlush(gpudmaq);
+	p->slot = slot;
+	p->newkey = newkey;
+	p->pending = 1;
+	chpromoidx++;
+	return 1;
+}
+
 void
 gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void **allw1, void **allw2, unsigned int *cmasks, float *hotsums)
 {
@@ -9799,6 +9871,7 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 	memset(cnt, 0, sizeof(cnt));
 	nb = (size_t)nt * (size_t)chmoelat * 4;
 	pthread_mutex_lock(&gpulock);
+	chpromopoll();
 	for(t = 0; t < nt; t++){
 		cmasks[t] = 0;
 		for(i = 0; i < topk; i++){
@@ -9919,14 +9992,24 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 			int key = layer * chmoene + eid;
 			if(chmoeslot[key] >= 0)
 				continue;
-			int ns = chmoeused++;
-			int s = ns / chmoeperslab, so = ns % chmoeperslab;
-			cl_ulong base = (cl_ulong)so * (cl_ulong)chmoestride;
-			clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)chmoew1b, allw1[idx], "ch moe b w1");
-			clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)chmoew2b, allw2[idx], "ch moe b w2");
-			chmoeslot[key] = ns;
-			chmoeslotkey[ns] = key;
-			nprom++;
+			if((chpromo[0].pending && chpromo[0].newkey == key) || (chpromo[1].pending && chpromo[1].newkey == key))
+				continue;
+			if(gpudmaq != NULL){
+				int ns = chmoeused;
+				if(chpromoenqueue(ns, key, allw1[idx], allw2[idx])){
+					chmoeused++;
+					nprom++;
+				}
+			} else {
+				int ns = chmoeused++;
+				int s = ns / chmoeperslab, so = ns % chmoeperslab;
+				cl_ulong base = (cl_ulong)so * (cl_ulong)chmoestride;
+				clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)chmoew1b, allw1[idx], "ch moe b w1");
+				clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)chmoew2b, allw2[idx], "ch moe b w2");
+				chmoeslot[key] = ns;
+				chmoeslotkey[ns] = key;
+				nprom++;
+			}
 		}
 	}
 	if(!vernoprom && chmoeused >= chmoecap && chmoecap > 0 && nprom == 0){
@@ -9938,6 +10021,8 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 					continue;
 				int idx = t * topk + i;
 				int key = layer * chmoene + allsel[idx];
+				if((chpromo[0].pending && chpromo[0].newkey == key) || (chpromo[1].pending && chpromo[1].newkey == key))
+					continue;
 				if(chmoehits[key] > besth){
 					besth = chmoehits[key];
 					bestidx = idx;
@@ -9950,6 +10035,8 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 			for(k = 0; k < 24; k++){
 				int sidx = (bevhand + k) % chmoecap;
 				int vk = chmoeslotkey[sidx];
+				if((chpromo[0].pending && chpromo[0].slot == sidx) || (chpromo[1].pending && chpromo[1].slot == sidx))
+					continue;
 				if(vk >= 0 && chmoehits[vk] < vh){
 					vh = chmoehits[vk];
 					vslot = sidx;
@@ -9958,13 +10045,24 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 			bevhand = (bevhand + 24) % chmoecap;
 			if(vslot >= 0 && besth >= vh + 2){
 				int vkey = chmoeslotkey[vslot];
-				int s = vslot / chmoeperslab, so = vslot % chmoeperslab;
-				cl_ulong base = (cl_ulong)so * (cl_ulong)chmoestride;
-				chmoeslot[vkey] = -1;
-				chmoeslot[bestkey] = vslot;
-				chmoeslotkey[vslot] = bestkey;
-				clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)chmoew1b, allw1[bestidx], "ch moe b ev w1");
-				clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)chmoew2b, allw2[bestidx], "ch moe b ev w2");
+				if(gpudmaq != NULL){
+					/* Enqueue async DMA after ensuring gpuq retired prior reads of vslot. */
+					chmoeslot[vkey] = -1;
+					chmoeslotkey[vslot] = -1;
+					clFlush(gpuq);
+					if(!chpromoenqueue(vslot, bestkey, allw1[bestidx], allw2[bestidx])){
+						chmoeslot[vkey] = vslot;
+						chmoeslotkey[vslot] = vkey;
+					}
+				} else {
+					int s = vslot / chmoeperslab, so = vslot % chmoeperslab;
+					cl_ulong base = (cl_ulong)so * (cl_ulong)chmoestride;
+					chmoeslot[vkey] = -1;
+					chmoeslot[bestkey] = vslot;
+					chmoeslotkey[vslot] = bestkey;
+					clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)chmoew1b, allw1[bestidx], "ch moe b ev w1");
+					clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)chmoew2b, allw2[bestidx], "ch moe b ev w2");
+				}
 			}
 		}
 	}
