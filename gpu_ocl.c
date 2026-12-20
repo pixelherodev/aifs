@@ -1192,9 +1192,10 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 				cllaunch(k_q8_t1, "q8_t1", 2, gsz, lsz, a, 6, NULL);
 			}
 		} else if(ntok >= 32){
-			size_t gsz[3] = { (size_t)((nrg + 3) / 4) * 16, 4, (size_t)((ntok + 31) / 32) };
+			size_t gsz[3] = { (size_t)((ntok + 31) / 32) * 16, 16, (size_t)((nrg + 15) / 16) };
+			size_t l32[3] = { 16, 16, 1 };
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
-			cllaunch(k_q8_t32_xmx, "q8_t32_xmx", 3, gsz, lsz, a, 10, NULL);
+			cllaunch(k_q8_t32_xmx, "q8_t32_xmx", 3, gsz, l32, a, 10, NULL);
 		} else {
 			size_t gsz[3] = { gx, 4, (size_t)((ntok + 7) / 8) };
 			if(nosk){

@@ -1554,7 +1554,7 @@ chonkparcopy(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long
 static int
 chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 {
-	enum { CHPFB_MAX = 4096 };
+	enum { CHPFB_MAX = 8192 };
 	int chpfb = 1024;
 	AI *ai = s->ai;
 	int d = (int)ai->dmodel, ne = (int)ai->nexperts;
