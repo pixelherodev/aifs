@@ -826,6 +826,20 @@ paramfind(ToolSchema *ts, char *name)
 }
 
 static char*
+choneffort(char *level)
+{
+	if(level == nil || level[0] == '\0')
+		return "default";
+	if(cistrcmp(level, "low") == 0)
+		return "low";
+	if(cistrcmp(level, "medium") == 0 || cistrcmp(level, "high") == 0)
+		return "high";
+	if(cistrcmp(level, "xhigh") == 0 || cistrcmp(level, "max") == 0)
+		return "max";
+	return "default";
+}
+
+static char*
 effortprefix(char *level)
 {
 	if(level == nil || level[0] == '\0')
@@ -1850,6 +1864,7 @@ struct SessEntry {
 	char sid[32];
 	char *sys;
 	int think;
+	char effort[16];
 	int ephemeral;
 	int pinned;
 	int inflight;
@@ -1863,6 +1878,7 @@ typedef struct Checkpoint Checkpoint;
 struct Checkpoint {
 	char *sys;
 	int think;
+	char effort[16];
 	Turn *turns;
 	int nturns;
 	char prefix[33];
@@ -2150,6 +2166,7 @@ poolrecord(char *sid, P9Conn *p9, char *modeltext, int *posout, int *cachedout)
 					cp = &pool.cps[pool.ncps++];
 					cp->sys = strdup(e->sys);
 					cp->think = e->think;
+					strecpy(cp->effort, cp->effort + sizeof(cp->effort), e->effort);
 					cp->turns = turnsdup(e->turns, e->nturns);
 					cp->nturns = e->nturns;
 					strecpy(cp->prefix, cp->prefix + sizeof(cp->prefix), pfx);
@@ -2164,7 +2181,7 @@ poolrecord(char *sid, P9Conn *p9, char *modeltext, int *posout, int *cachedout)
 }
 
 static P9Conn*
-poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int nturns, int ephemeral, char *sidout, int sidcap)
+poolacquire(char *sys, int think, char *effname, int hastemp, double temp, Turn *turns, int nturns, int ephemeral, char *sidout, int sidcap)
 {
 	P9Conn *p9;
 	SessEntry *reuse = nil, *slot;
@@ -2182,7 +2199,7 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 			SessEntry *e = &pool.sess[i];
 			if(!e->used || e->ephemeral || e->inflight)
 				continue;
-			if(strcmp(e->sys, sys) != 0 || e->think != think)
+			if(strcmp(e->sys, sys) != 0 || e->think != think || strcmp(e->effort, effname) != 0)
 				continue;
 			if(nturns != e->nturns + 1)
 				continue;
@@ -2304,6 +2321,13 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 		c9close(p9);
 		return nil;
 	}
+	if(ischonk && effname[0] != '\0' && strcmp(effname, "default") != 0){
+		snprint(ctl, sizeof(ctl), "effort %s", effname);
+		if(p9writeall(p9, path, ctl, strlen(ctl)) < 0){
+			c9close(p9);
+			return nil;
+		}
+	}
 	if(hastemp){
 		snprint(ctl, sizeof(ctl), "temp %.4f", temp);
 		if(p9writeall(p9, path, ctl, strlen(ctl)) < 0){
@@ -2328,7 +2352,7 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 		for(i = pool.ncps - 1; i >= 0; i--){
 			Checkpoint *cp = &pool.cps[i];
 			if(ncpk < MAXCP
-			&& strcmp(cp->sys, sys) == 0 && cp->think == think
+			&& strcmp(cp->sys, sys) == 0 && cp->think == think && strcmp(cp->effort, effname) == 0
 			&& cp->nturns < nturns && cp->nturns >= 2
 			&& strcmp(cp->turns[cp->nturns - 1].role, "model") == 0
 			&& turnsmatch(cp->turns, cp->nturns, turns) < 0){
@@ -2395,6 +2419,7 @@ poolacquire(char *sys, int think, int hastemp, double temp, Turn *turns, int ntu
 		strecpy(slot->sid, slot->sid + sizeof(slot->sid), sidout);
 		slot->sys = strdup(sys);
 		slot->think = think;
+		strecpy(slot->effort, slot->effort + sizeof(slot->effort), effname);
 		slot->ephemeral = ephemeral;
 		slot->pinned = 0;
 		slot->inflight = 1;
@@ -2748,7 +2773,7 @@ handlegenerate(int fd, HttpReq *req)
 		&& cistrcmp(tlevel, "minimal") != 0;
 
 	archprobe();
-	effort = thinkon ? effortprefix(tlevel) : nil;
+	effort = (!ischonk && thinkon) ? effortprefix(tlevel) : nil;
 	rawsys = syspromptbuild(j, effort);
 	syssplitvolatile(rawsys, &systxt, &sysvol);
 	free(rawsys);
@@ -2795,9 +2820,9 @@ handlegenerate(int fd, HttpReq *req)
 	if(debuglog)
 		fprint(2, "[%s] [bridge-debug] path=%s think=%d tlev=%s sys_len=%ld turns=%d\n",
 			logts(ts, sizeof(ts)), req->path, thinkon, tlevel, strlen(systxt), nturns);
-	free(tlevel);
 
-	p9 = poolacquire(systxt, thinkon, hastemp, temp, turns, nturns, iseph, sid, sizeof(sid));
+	p9 = poolacquire(systxt, thinkon, ischonk ? choneffort(tlevel) : "default", hastemp, temp, turns, nturns, iseph, sid, sizeof(sid));
+	free(tlevel);
 	if(p9 == nil){
 		char errbuf[256];
 		rerrstr(errbuf, sizeof(errbuf));

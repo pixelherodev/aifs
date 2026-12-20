@@ -1201,6 +1201,27 @@ ctlthink(Session *s, Cmdbuf *cb, int *doclose)
 }
 
 static char*
+ctleffort(Session *s, Cmdbuf *cb, int *doclose)
+{
+	static struct { char *name; int val; } tbl[] = {
+		{ "default", 0 },
+		{ "low",     1 },
+		{ "high",    2 },
+		{ "max",     3 },
+	};
+	int i;
+
+	USED(doclose);
+	for(i = 0; i < nelem(tbl); i++){
+		if(cistrcmp(cb->f[1], tbl[i].name) == 0){
+			s->session.config.effort = tbl[i].val;
+			return nil;
+		}
+	}
+	return "usage: effort default|low|high|max";
+}
+
+static char*
 ctlphasesplit(Session *s, Cmdbuf *cb, int *doclose)
 {
 	USED(doclose);
@@ -1314,6 +1335,7 @@ static CtlCmd ctlcmds[] = {
 	{ "mtp",       CTL_LOCK|CTL_IDLE, 2, "usage: mtp k",         ctlmtp },
 	{ "sysprompt", CTL_LOCK|CTL_IDLE, 2, "usage: sysprompt text", ctlsysprompt },
 	{ "think",     CTL_LOCK,          2, "usage: think 0|1",     ctlthink },
+	{ "effort",    CTL_LOCK|CTL_IDLE, 2, "usage: effort default|low|high|max", ctleffort },
 	{ "phasesplit", CTL_LOCK,         2, "usage: phasesplit 0|1", ctlphasesplit },
 	{ "temp",      CTL_LOCK,          2, "usage: temp f",        ctltemp },
 	{ "topp",      CTL_LOCK,          2, "usage: topp f",        ctltopp },

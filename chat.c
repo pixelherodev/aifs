@@ -172,6 +172,49 @@ aichatuser(AISession *s, char *usertext, int needimend)
 	return ret;
 }
 
+static int
+appendstrchonk(AISession *s, u32int *dst, int pos, int max, char *str)
+{
+	static struct { char *tag; int len; u32int tok; } tbl[] = {
+		{ "[AVAILABLE_TOOLS]",  17, 5 },
+		{ "[/AVAILABLE_TOOLS]", 18, 6 },
+		{ "[TOOL_RESULTS]",     14, 7 },
+		{ "[/TOOL_RESULTS]",    15, 8 },
+		{ "[TOOL_CALLS]",       12, 9 },
+		{ "[ARGS]",              6, 32 },
+		{ "[CALL_ID]",           9, 33 },
+		{ "[MODEL_SETTINGS]",   16, 36 },
+		{ "[/MODEL_SETTINGS]",  17, 37 },
+	};
+	char *p = str;
+
+	while(p != nil && *p != '\0' && pos >= 0){
+		char *best = nil;
+		int besti = -1, i;
+
+		for(i = 0; i < nelem(tbl); i++){
+			char *m = strstr(p, tbl[i].tag);
+			if(m != nil && (best == nil || m < best)){
+				best = m;
+				besti = i;
+			}
+		}
+		if(best == nil)
+			return appendstr(s, dst, pos, max, p);
+		if(best > p){
+			char saved = *best;
+			*best = '\0';
+			pos = appendstr(s, dst, pos, max, p);
+			*best = saved;
+			if(pos < 0)
+				return -1;
+		}
+		pos = appendtok(dst, pos, max, tbl[besti].tok);
+		p = best + tbl[besti].len;
+	}
+	return pos;
+}
+
 int
 aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nhist, char *usertext, int needimend, u32int **tokout, int *sysendout)
 {
@@ -187,12 +230,20 @@ aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nh
 		return -1;
 
 	if(s->ai->arch == ACHONK){
+		static char *effstr[] = { nil, "{\"reasoning_effort\": \"low\"}", "{\"reasoning_effort\": \"high\"}", "{\"reasoning_effort\": \"max\"}" };
 		if(s->pos == 0 && nhist == 0)
 			ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->bos);
 		if(sysprompt != nil && sysprompt[0] != '\0'){
 			ntok = appendtok(tokbuf, ntok, maxbuf, 17);	/* [SYSTEM_PROMPT] */
-			ntok = appendstr(s, tokbuf, ntok, maxbuf, sysprompt);
+			ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, sysprompt);
 			ntok = appendtok(tokbuf, ntok, maxbuf, 18);	/* [/SYSTEM_PROMPT] */
+			sysend = ntok;
+		}
+		if(s->pos == 0 && nhist == 0 && !s->config.nothink
+		&& s->config.effort > 0 && s->config.effort < nelem(effstr)){
+			ntok = appendtok(tokbuf, ntok, maxbuf, 36);	/* [MODEL_SETTINGS] */
+			ntok = appendstr(s, tokbuf, ntok, maxbuf, effstr[s->config.effort]);
+			ntok = appendtok(tokbuf, ntok, maxbuf, 37);	/* [/MODEL_SETTINGS] */
 			sysend = ntok;
 		}
 		for(i = 0; i < nhist; i++){
@@ -200,10 +251,10 @@ aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nh
 				continue;
 			if(strcmp(roles[i], "user") == 0){
 				ntok = appendtok(tokbuf, ntok, maxbuf, 3);	/* [INST] */
-				ntok = appendstr(s, tokbuf, ntok, maxbuf, texts[i]);
+				ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, texts[i]);
 				ntok = appendtok(tokbuf, ntok, maxbuf, 4);	/* [/INST] */
 			} else {
-				ntok = appendstr(s, tokbuf, ntok, maxbuf, texts[i]);
+				ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, texts[i]);
 				ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->eos);
 			}
 			if(ntok < 0){

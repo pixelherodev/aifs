@@ -309,6 +309,7 @@ struct AISessionConfig {
 	float °, topp, reppen, moetau;
 	int topk, nthreads, maxsteps;
 	int nothink;
+	int effort;	/* ACHONK: 0=default, 1=low, 2=high, 3=max */
 	int phasesplit;
 	int kvprec;
 	char *model, *sysprompt;

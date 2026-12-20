@@ -679,6 +679,10 @@ prefixload(AISession *s, char *sysprompt)
 
 	syslen = strlen(sysprompt);
 	prefixhash(s->ai, pstore.modelpath, sysprompt, syslen, &h1, &h2);
+	if(s->ai->arch == ACHONK && s->config.effort > 0){
+		uchar eb = (uchar)s->config.effort;
+		prefixhashbytes(&h1, &h2, &eb, 1);
+	}
 	return prefixloadhash(s, h1, h2, sysprompt, syslen);
 }
 
@@ -860,5 +864,9 @@ prefixsave(AISession *s, char *sysprompt)
 
 	syslen = strlen(sysprompt);
 	prefixhash(s->ai, pstore.modelpath, sysprompt, syslen, &h1, &h2);
+	if(s->ai->arch == ACHONK && s->config.effort > 0){
+		uchar eb = (uchar)s->config.effort;
+		prefixhashbytes(&h1, &h2, &eb, 1);
+	}
 	free(prefixsavehash(s, h1, h2, sysprompt, syslen));
 }
