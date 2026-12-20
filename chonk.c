@@ -1721,20 +1721,24 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 				}
 				if(usecache){
 					int lat = (int)ai->moe_latentdim;
-					void *w1p[32], *w2p[32];
+					int allsel[4 * 32];
+					float allwt[4 * 32];
+					void *allw1[4 * 32], *allw2[4 * 32];
 					hotsums = malloc((ulong)nt * (ulong)lat * sizeof(float));
 					if(hotsums == nil)
 						sysfatal("chonkgpuprefill: oom hotsums");
 					memset(hotsums, 0, (ulong)nt * (ulong)lat * sizeof(float));
 					for(t = 0; t < nt; t++){
 						for(i = 0; i < topk; i++){
+							int idx = t * topk + i;
 							int eid = sel[t][i];
-							w1p[i] = lw->mxw1[eid].data;
-							w2p[i] = lw->mxw2[eid].data;
+							allsel[idx] = eid;
+							allwt[idx] = wt[t][i];
+							allw1[idx] = lw->mxw1[eid].data;
+							allw2[idx] = lw->mxw2[eid].data;
 						}
-						cmasks[t] = gpuchonkpfmoecache(sid, l, t, sel[t], wt[t], topk, w1p, w2p,
-							hotsums + (vlong)t * lat, 0);
 					}
+					gpuchonkpfmoebatch(l, nt, topk, allsel, allwt, allw1, allw2, cmasks, hotsums);
 					for(t = 0; t < nt; t++){
 						for(i = 0; i < topk; i++){
 							if((cmasks[t] & (1u << i)) == 0)
