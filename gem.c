@@ -900,11 +900,22 @@ syspromptbuild(JSON *req, char *effort)
 	bufinit(&out, sys.len + 8192);
 	if(sys.len > 0){
 		bufappend(&out, sys.p, sys.len);
-		bufputs(&out, "\n\n");
+		if(!allowall && ischonk){
+			bufputs(&out, "\n\nTool access policy: You are running in a restricted environment. "
+				"The ONLY tools you may call are: ");
+			for(int i = 0; i < nallow; i++){
+				if(i > 0)
+					bufputs(&out, ", ");
+				bufputs(&out, allowlist[i]);
+			}
+			bufputs(&out, ". Do NOT invoke [TOOL_CALLS] for any unlisted tool. "
+				"If a request requires a tool you do not have, tell the user you cannot do that with your current tools.");
+		}
+		bufputs(&out, ischonk ? "\n" : "\n\n");
 	}
 	buffree(&sys);
 	if(ischonk)
-		bufputs(&out, "[AVAILABLE_TOOLS] [");
+		bufputs(&out, "[AVAILABLE_TOOLS][");
 	else
 		bufputs(&out, "# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
 	{
@@ -923,7 +934,7 @@ syspromptbuild(JSON *req, char *effort)
 				if(params == nil)
 					params = jsonget(fe->val, "parameters");
 				if(ischonk && !firsttool)
-					bufputs(&out, ", ");
+					bufputs(&out, ",");
 				firsttool = 0;
 				bufputs(&out, "{\"type\":\"function\",\"function\":{\"name\":");
 				bufjsoncstr(&out, name);
@@ -939,13 +950,13 @@ syspromptbuild(JSON *req, char *effort)
 		}
 	}
 	if(ischonk){
-		bufputs(&out, "] [/AVAILABLE_TOOLS]");
+		bufputs(&out, "][/AVAILABLE_TOOLS]");
 	} else {
 		bufputs(&out, "</tools>\n\n");
 		bufputs(&out, qwentoolinst);
 	}
 
-	if(!allowall){
+	if(!allowall && !ischonk){
 		bufputs(&out, "\n\n<TOOL_ACCESS_POLICY>\n"
 			"You are running in a restricted environment with a limited toolset.\n"
 			"The ONLY tools you may call are: ");
@@ -1059,8 +1070,6 @@ turnformat(JSON *cturn, Turn *out)
 				char *name = jstr(fc, "name", "");
 				JSON *args = jsonget(fc, "args");
 				if(ischonk){
-					if(chunks.len > 0)
-						bufputc(&chunks, '\n');
 					buffmt(&chunks, "[TOOL_CALLS]%s[ARGS]", name);
 					if(args != nil)
 						bufjsonval(&chunks, args);
@@ -1482,6 +1491,8 @@ findholdback(StreamParser *sp)
 			hold = sp->buf.len - u;
 	}
 
+	if(ischonk)
+		return hold;
 	lt = strrchr(sp->buf.p, '<');
 	if(lt == nil)
 		return hold;
@@ -1689,11 +1700,11 @@ streamfeed(StreamParser *sp, char *chunk, long clen, StreamEmitFn emit, void *ct
 			}
 			sp->sawany = 1;
 			{
-				char *tc = strstr(sp->buf.p, "<tool_call>");
-				char *fn = strstr(sp->buf.p, "<function=");
+				char *tc = ischonk ? nil : strstr(sp->buf.p, "<tool_call>");
+				char *fn = ischonk ? nil : strstr(sp->buf.p, "<function=");
 				char *shname = nil;
 				long shopen = 0;
-				char *sh = findshorthand(sp, &shname, &shopen);
+				char *sh = ischonk ? nil : findshorthand(sp, &shname, &shopen);
 				char *ts = strstr(sp->buf.p, thinkstartmark);
 				char *te = strstr(sp->buf.p, thinkendmark);
 				char *ct = strstr(sp->buf.p, tccallmark);
@@ -2811,7 +2822,9 @@ handlegenerate(int fd, HttpReq *req)
 		return;
 	}
 	if(sysvol[0] != '\0'){
-		char *prefixed = smprint("<session_context>\n%s\n</session_context>\n\n%s", sysvol, turns[0].text);
+		char *prefixed = ischonk
+			? smprint("%s\n\n%s", sysvol, turns[0].text)
+			: smprint("<session_context>\n%s\n</session_context>\n\n%s", sysvol, turns[0].text);
 		free(turns[0].text);
 		turns[0].text = prefixed;
 	}

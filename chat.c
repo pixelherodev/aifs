@@ -231,12 +231,26 @@ aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nh
 
 	if(s->ai->arch == ACHONK){
 		static char *effstr[] = { nil, "{\"reasoning_effort\": \"low\"}", "{\"reasoning_effort\": \"high\"}", "{\"reasoning_effort\": \"max\"}" };
+		char *tools = nil;
+
 		if(s->pos == 0 && nhist == 0)
 			ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->bos);
 		if(sysprompt != nil && sysprompt[0] != '\0'){
-			ntok = appendtok(tokbuf, ntok, maxbuf, 17);	/* [SYSTEM_PROMPT] */
-			ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, sysprompt);
-			ntok = appendtok(tokbuf, ntok, maxbuf, 18);	/* [/SYSTEM_PROMPT] */
+			tools = strstr(sysprompt, "[AVAILABLE_TOOLS]");
+			if(tools != nil){
+				char saved = *tools;
+				*tools = '\0';
+				if(sysprompt[0] != '\0'){
+					ntok = appendtok(tokbuf, ntok, maxbuf, 17);	/* [SYSTEM_PROMPT] */
+					ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, sysprompt);
+					ntok = appendtok(tokbuf, ntok, maxbuf, 18);	/* [/SYSTEM_PROMPT] */
+				}
+				*tools = saved;
+			} else {
+				ntok = appendtok(tokbuf, ntok, maxbuf, 17);	/* [SYSTEM_PROMPT] */
+				ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, sysprompt);
+				ntok = appendtok(tokbuf, ntok, maxbuf, 18);	/* [/SYSTEM_PROMPT] */
+			}
 			sysend = ntok;
 		}
 		if(s->pos == 0 && nhist == 0 && !s->config.nothink
@@ -246,13 +260,25 @@ aichatpackturn(AISession *s, char *sysprompt, char **roles, char **texts, int nh
 			ntok = appendtok(tokbuf, ntok, maxbuf, 37);	/* [/MODEL_SETTINGS] */
 			sysend = ntok;
 		}
+		if(tools != nil){
+			ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, tools);
+			sysend = ntok;
+		}
 		for(i = 0; i < nhist; i++){
 			if(texts[i] == nil || texts[i][0] == '\0')
 				continue;
 			if(strcmp(roles[i], "user") == 0){
-				ntok = appendtok(tokbuf, ntok, maxbuf, 3);	/* [INST] */
-				ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, texts[i]);
-				ntok = appendtok(tokbuf, ntok, maxbuf, 4);	/* [/INST] */
+				int tlen = strlen(texts[i]);
+				int istoolres = (tlen >= 29
+					&& strncmp(texts[i], "[TOOL_RESULTS]", 14) == 0
+					&& strcmp(texts[i] + tlen - 15, "[/TOOL_RESULTS]") == 0);
+				if(istoolres){
+					ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, texts[i]);
+				} else {
+					ntok = appendtok(tokbuf, ntok, maxbuf, 3);	/* [INST] */
+					ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, texts[i]);
+					ntok = appendtok(tokbuf, ntok, maxbuf, 4);	/* [/INST] */
+				}
 			} else {
 				ntok = appendstrchonk(s, tokbuf, ntok, maxbuf, texts[i]);
 				ntok = appendtok(tokbuf, ntok, maxbuf, s->ai->eos);
