@@ -232,6 +232,12 @@ void gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
 	void (*parcopy)(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long str, long long w1b));
 void gpuchonkpfmoerun(int sessid, int layer, int slotbuf, int nt, int nact, int topk,
 	int *act, int *eoff, int *ecnt, int *etok, float *ewt, int *tslot);
+void gpuchonkpfmoebegin(int nt, int nact, int topk, int *act, int *eoff, int *ecnt,
+	int *etok, float *ewt, int *tslot, int *tile_ai, int *tile_jb, int ntiles);
+void gpuchonkpfmoewave(int slotbuf, int abase, int tbase, int ntiles_w, int pair0, int npairs_w);
+void gpuchonkpfmoefinish(int layer, int nt, int topk);
 void gpuchonkpfmoesync(void);
+void gpuchonkpfstats(double *dmatot, double *dmawait, double *dmacopy, double *dmaenq,
+	double *runtot, double *runq1, double *runw1, double *runq2, double *runw2, double *runred, double *runpost);
 void gpuchonkpfmoepost(int sessid, int layer, int nt, float *latsum);
 void gpuchonkpfend(int sessid, int nt);

@@ -1653,21 +1653,9 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 					}
 				}
 				for(i = 0; i < ne; i++){
-					cw.pf_eoff[i] = run;
-					run += cw.pf_ecnt[i];
 					if(cw.pf_ecnt[i] > 0){
 						cw.pf_act[nact++] = i;
 						ebytes += tbytes(&lw->mxw1[i]) + tbytes(&lw->mxw2[i]);
-					}
-					cw.pf_ecnt[i] = 0;
-				}
-				for(t = 0; t < nt; t++){
-					for(i = 0; i < topk; i++){
-						int eid = sel[t][i];
-						int dst = cw.pf_eoff[eid] + cw.pf_ecnt[eid]++;
-						cw.pf_etok[dst] = t;
-						cw.pf_ewt[dst] = wt[t][i];
-						cw.pf_tslot[t * topk + i] = dst;
 					}
 				}
 				/* Sort active experts descending by token count (LPT) to reduce tail skew. */
@@ -1681,20 +1669,84 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 					}
 					cw.pf_act[k + 1] = key;
 				}
+				/* Assign eoff in LPT act order so each wave is contiguous in meh/meout CSR. */
+				for(i = 0; i < nact; i++){
+					int eid = cw.pf_act[i];
+					cw.pf_eoff[eid] = run;
+					run += cw.pf_ecnt[eid];
+					cw.pf_ecnt[eid] = 0;
+				}
+				for(t = 0; t < nt; t++){
+					for(i = 0; i < topk; i++){
+						int eid = sel[t][i];
+						int dst = cw.pf_eoff[eid] + cw.pf_ecnt[eid]++;
+						cw.pf_etok[dst] = t;
+						cw.pf_ewt[dst] = wt[t][i];
+						cw.pf_tslot[t * topk + i] = dst;
+					}
+				}
 				if(usegpumoe){
+					static int h_tai[16384], h_tjb[16384];
+					int nwave = (nact >= 64) ? 4 : ((nact >= 16) ? 2 : 1);
+					int wstarts[5], wtbase[5], wpbase[5], wpcnt[4];
+					int wi, nt_all = 0;
+					if(nwave == 4){
+						int w0n = 24;
+						int rem = nact - w0n;
+						wstarts[0] = 0;
+						wstarts[1] = w0n;
+						wstarts[2] = w0n + rem / 3;
+						wstarts[3] = w0n + (2 * rem) / 3;
+						wstarts[4] = nact;
+					} else if(nwave == 2){
+						wstarts[0] = 0;
+						wstarts[1] = nact / 2;
+						wstarts[2] = nact;
+					} else {
+						wstarts[0] = 0;
+						wstarts[1] = nact;
+					}
 					for(i = 0; i < nact; i++){
 						int eid = cw.pf_act[i];
 						w1ptrs[i] = lw->mxw1[eid].data;
 						w2ptrs[i] = lw->mxw2[eid].data;
 					}
-					gpuchonkpfmoedma(slotbuf, nact, w1ptrs, w2ptrs, chonkparcopy);
+					for(wi = 0; wi < nwave; wi++){
+						int a0 = wstarts[wi], a1 = wstarts[wi + 1];
+						int pc = 0, jb;
+						wtbase[wi] = nt_all;
+						wpbase[wi] = (a0 < a1) ? cw.pf_eoff[cw.pf_act[a0]] : 0;
+						for(i = a0; i < a1; i++){
+							int eid = cw.pf_act[i];
+							int cnt = cw.pf_ecnt[eid];
+							pc += cnt;
+							for(jb = 0; jb < cnt; jb += 32){
+								if(nt_all < 16384){
+									h_tai[nt_all] = i - a0;
+									h_tjb[nt_all] = jb;
+									nt_all++;
+								}
+							}
+						}
+						wpcnt[wi] = pc;
+					}
+					wtbase[nwave] = nt_all;
+					gpuchonkpfmoebegin(nt, nact, topk, cw.pf_act, cw.pf_eoff, cw.pf_ecnt,
+						cw.pf_etok, cw.pf_ewt, cw.pf_tslot, h_tai, h_tjb, nt_all);
+					for(wi = 0; wi < nwave; wi++){
+						int a0 = wstarts[wi], a1 = wstarts[wi + 1];
+						int nw = a1 - a0;
+						int ntw = wtbase[wi + 1] - wtbase[wi];
+						if(nw <= 0) continue;
+						gpuchonkpfmoedma(slotbuf, nw, w1ptrs + a0, w2ptrs + a0, chonkparcopy);
+						gpuchonkpfmoewave(slotbuf, a0, wtbase[wi], ntw, wpbase[wi], wpcnt[wi]);
+						slotbuf ^= 1;
+					}
 					pool.wall.moehook += nsec() - w0;
 					w0 = nsec();
-					gpuchonkpfmoerun(sid, l, slotbuf, nt, nact, topk,
-						cw.pf_act, cw.pf_eoff, cw.pf_ecnt, cw.pf_etok, cw.pf_ewt, cw.pf_tslot);
+					gpuchonkpfmoefinish(l, nt, topk);
 					pool.wall.w13 += nsec() - w0;
 					pool.wall.bytes_w13 += ebytes;
-					slotbuf ^= 1;
 				} else {
 					for(i = 0; i < nact; i++){
 						int eid = cw.pf_act[i];

@@ -2,6 +2,9 @@
 #include <libc.h>
 #include "dat.h"
 #include "fns.h"
+#ifdef USE_GPU
+#include "gpu.h"
+#endif
 
 vlong
 tbytes(Tensor *t)
@@ -58,12 +61,14 @@ typedef struct MetricBaseline MetricBaseline;
 struct MetricBaseline {
 	WallMetric wall;
 	ThreadMetric metrics[MAXTHREADS];
+	double pfstats[11];
 };
 
 static int baselineused[MAXBASELINE];
 static MetricBaseline baselineb[MAXBASELINE];
 static WallMetric dwall;
 static ThreadMetric dmetrics[MAXTHREADS];
+static double dpfstats[11];
 
 int
 metricsbaselineacquire(void)
@@ -85,6 +90,16 @@ metricsbaselinetake(int slot)
 		return;
 	baselineb[slot].wall = pool.wall;
 	memcpy(baselineb[slot].metrics, pool.metrics, sizeof(baselineb[slot].metrics));
+#ifdef USE_GPU
+	gpuchonkpfstats(&baselineb[slot].pfstats[0], &baselineb[slot].pfstats[1],
+		&baselineb[slot].pfstats[2], &baselineb[slot].pfstats[3],
+		&baselineb[slot].pfstats[4], &baselineb[slot].pfstats[5],
+		&baselineb[slot].pfstats[6], &baselineb[slot].pfstats[7],
+		&baselineb[slot].pfstats[8], &baselineb[slot].pfstats[9],
+		&baselineb[slot].pfstats[10]);
+#else
+	memset(baselineb[slot].pfstats, 0, sizeof(baselineb[slot].pfstats));
+#endif
 }
 
 void
@@ -749,6 +764,21 @@ metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong startt
 
 	assert(buf != nil && cap > 0 && model != nil);
 	metricsdeltas(baseslot);
+	{
+		double cur[11];
+		int pi;
+#ifdef USE_GPU
+		gpuchonkpfstats(&cur[0], &cur[1], &cur[2], &cur[3], &cur[4],
+			&cur[5], &cur[6], &cur[7], &cur[8], &cur[9], &cur[10]);
+#else
+		memset(cur, 0, sizeof(cur));
+#endif
+		for(pi = 0; pi < 11; pi++){
+			double b = (baseslot >= 0 && baseslot < MAXBASELINE && baselineused[baseslot])
+				? baselineb[baseslot].pfstats[pi] : 0.0;
+			dpfstats[pi] = (cur[pi] >= b) ? (cur[pi] - b) : cur[pi];
+		}
+	}
 	p = buf;
 	e = buf + cap;
 	if(nprefill <= 0){
@@ -836,6 +866,21 @@ metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill,
 
 	assert(buf != nil && cap > 0 && model != nil && session != nil);
 	metricsdeltas(baseslot);
+	{
+		double cur[11];
+		int pi;
+#ifdef USE_GPU
+		gpuchonkpfstats(&cur[0], &cur[1], &cur[2], &cur[3], &cur[4],
+			&cur[5], &cur[6], &cur[7], &cur[8], &cur[9], &cur[10]);
+#else
+		memset(cur, 0, sizeof(cur));
+#endif
+		for(pi = 0; pi < 11; pi++){
+			double b = (baseslot >= 0 && baseslot < MAXBASELINE && baselineused[baseslot])
+				? baselineb[baseslot].pfstats[pi] : 0.0;
+			dpfstats[pi] = (cur[pi] >= b) ? (cur[pi] - b) : cur[pi];
+		}
+	}
 	p = buf;
 	e = buf + cap;
 	metricstotals(&mt, model, nprefill, ngen, starttime, prefilltime, endtime);
@@ -920,6 +965,21 @@ metricsformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, 
 
 	assert(buf != nil && cap > 0 && model != nil && session != nil);
 	metricsdeltas(baseslot);
+	{
+		double cur[11];
+		int pi;
+#ifdef USE_GPU
+		gpuchonkpfstats(&cur[0], &cur[1], &cur[2], &cur[3], &cur[4],
+			&cur[5], &cur[6], &cur[7], &cur[8], &cur[9], &cur[10]);
+#else
+		memset(cur, 0, sizeof(cur));
+#endif
+		for(pi = 0; pi < 11; pi++){
+			double b = (baseslot >= 0 && baseslot < MAXBASELINE && baselineused[baseslot])
+				? baselineb[baseslot].pfstats[pi] : 0.0;
+			dpfstats[pi] = (cur[pi] >= b) ? (cur[pi] - b) : cur[pi];
+		}
+	}
 	metricstotals(&mt, model, nprefill, ngen, starttime, prefilltime, endtime);
 	mtppct = (session->mtp_drafted > 0) ? (100.0 * (double)session->mtp_accepted / (double)session->mtp_drafted) : 0.0;
 
@@ -953,7 +1013,9 @@ metricscsvheader(char *buf, int cap)
 	p = seprint(buf, buf + cap,
 		"ts_ns,sid,turn,ntok,wall_ns,prefill_ns,decode_ns,"
 		"gpu_wait_ns,cpu_ffn_ns,batch_n,batch_sids,cache_hit,"
-		"mtp_drafted,mtp_accepted,pos\n");
+		"mtp_drafted,mtp_accepted,pos,"
+		"moedma_ms,moedma_wait_ms,moedma_copy_ms,moedma_enq_ms,"
+		"moerun_ms,moerun_q1_ms,moerun_w1_ms,moerun_q2_ms,moerun_w2_ms,moerun_red_ms,moerun_post_ms\n");
 	return (int)(p - buf);
 }
 
@@ -970,6 +1032,21 @@ metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns,
 	assert(batchn == 0 || batchsids != nil);
 	(void)model;
 	metricsdeltas(baseslot);
+	{
+		double cur[11];
+		int pi;
+#ifdef USE_GPU
+		gpuchonkpfstats(&cur[0], &cur[1], &cur[2], &cur[3], &cur[4],
+			&cur[5], &cur[6], &cur[7], &cur[8], &cur[9], &cur[10]);
+#else
+		memset(cur, 0, sizeof(cur));
+#endif
+		for(pi = 0; pi < 11; pi++){
+			double b = (baseslot >= 0 && baseslot < MAXBASELINE && baselineused[baseslot])
+				? baselineb[baseslot].pfstats[pi] : 0.0;
+			dpfstats[pi] = (cur[pi] >= b) ? (cur[pi] - b) : cur[pi];
+		}
+	}
 
 	gpuwaitns = (double)(dwall.gpuattn + dwall.gpugdn +
 		dwall.gpucls + dwall.gpumtpfc + dwall.gpuhotmoe);
@@ -986,9 +1063,14 @@ metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns,
 		gpuwaitns, cpuffnns);
 	p = csvemitbatch(p, buf + cap, batchn, batchsids);
 	p = seprint(p, buf + cap,
-		",%d,%lld,%lld,%ud\n",
+		",%d,%lld,%lld,%ud,"
+		"%.3f,%.3f,%.3f,%.3f,"
+		"%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
 		cachehit ? 1 : 0,
 		session->mtp_drafted, session->mtp_accepted,
-		session->pos);
+		session->pos,
+		dpfstats[0], dpfstats[1], dpfstats[2], dpfstats[3],
+		dpfstats[4], dpfstats[5], dpfstats[6], dpfstats[7],
+		dpfstats[8], dpfstats[9], dpfstats[10]);
 	return (int)(p - buf);
 }
