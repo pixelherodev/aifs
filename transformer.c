@@ -1190,6 +1190,17 @@ aiforwardbatch(AISession **sess, u32int *tokens, int *startpos, int *ntoks, int 
 	assert(argmode >= 0 && argmode <= 2);
 	assert(argmode != 0 || logitsout != nil);
 	ai = sess[0]->ai;
+	if(ai->arch == ACHONK){
+		int off = 0;
+		assert(logitsout != nil);
+		for(b = 0; b < nbatch; b++){
+			assert(sess[b] != nil);
+			if(chonkforward(sess[b], tokens + off, ntoks[b], (u32int)startpos[b], logitsout + (vlong)off * ai->nvocab) < 0)
+				return nil;
+			off += ntoks[b];
+		}
+		return logitsout;
+	}
 	dim = ai->dmodel;
 
 	for(b = 0; b < nbatch; b++){

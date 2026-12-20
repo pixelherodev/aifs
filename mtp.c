@@ -1386,7 +1386,7 @@ aistepbatch(AISession **sess, int nbatch, vlong *tokout)
 	/* 0 = full logits readback, 1 = GPU argmax (4 B/token), 2 = GPU top-256
 	 * candidates (2 KB/token). All-greedy batches take the argmax path; the
 	 * candidate path serves mixed greedy/stochastic batches. */
-	argmode = anyfull ? 0 : allgreedy ? 1 : 2;
+	argmode = (anyfull || ai->arch == ACHONK) ? 0 : allgreedy ? 1 : 2;
 	if(batchlogitsensure(tokbudget > MAXBATCH ? tokbudget : MAXBATCH, ai->nvocab) < 0)
 		return -1;
 	if(aiforwardbatch(gsess, flattoks, gpos, gntok, ng, argmode, batchlogits) == nil)
