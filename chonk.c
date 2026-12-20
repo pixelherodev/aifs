@@ -1708,13 +1708,45 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 					mwait(&pool.donegen[i], targetgen);
 				pool.taskmode = TASK_FORWARD;
 				cw.gpupf = 0;
+				int usecache = (!usegpumoe && nt <= 4 && chgpu_inited);
+				float *hotsums = nil;
+				unsigned int cmasks[4];
 				memset(cw.pf_ecnt, 0, (ulong)ne * sizeof(int));
 				for(t = 0; t < nt; t++){
 					int *st = cw.pf_sel + (vlong)t * topk;
 					for(i = 0; i < topk; i++){
 						sel[t][i] = st[i];
 						wt[t][i] = cw.pf_wt[(vlong)t * topk + i];
-						cw.pf_ecnt[st[i]]++;
+					}
+				}
+				if(usecache){
+					int lat = (int)ai->moe_latentdim;
+					void *w1p[32], *w2p[32];
+					hotsums = malloc((ulong)nt * (ulong)lat * sizeof(float));
+					if(hotsums == nil)
+						sysfatal("chonkgpuprefill: oom hotsums");
+					memset(hotsums, 0, (ulong)nt * (ulong)lat * sizeof(float));
+					for(t = 0; t < nt; t++){
+						for(i = 0; i < topk; i++){
+							int eid = sel[t][i];
+							w1p[i] = lw->mxw1[eid].data;
+							w2p[i] = lw->mxw2[eid].data;
+						}
+						cmasks[t] = gpuchonkpfmoecache(sid, l, t, sel[t], wt[t], topk, w1p, w2p,
+							hotsums + (vlong)t * lat, 0);
+					}
+					for(t = 0; t < nt; t++){
+						for(i = 0; i < topk; i++){
+							if((cmasks[t] & (1u << i)) == 0)
+								sel[t][i] = -1;
+							else
+								cw.pf_ecnt[sel[t][i]]++;
+						}
+					}
+				} else {
+					for(t = 0; t < nt; t++){
+						for(i = 0; i < topk; i++)
+							cw.pf_ecnt[sel[t][i]]++;
 					}
 				}
 				for(i = 0; i < ne; i++){
@@ -1744,6 +1776,8 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 				for(t = 0; t < nt; t++){
 					for(i = 0; i < topk; i++){
 						int eid = sel[t][i];
+						if(eid < 0)
+							continue;
 						int dst = cw.pf_eoff[eid] + cw.pf_ecnt[eid]++;
 						cw.pf_etok[dst] = t;
 						cw.pf_ewt[dst] = wt[t][i];
@@ -1813,39 +1847,53 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 					pool.wall.w13 += nsec() - w0;
 					pool.wall.bytes_w13 += ebytes;
 				} else {
-					for(i = 0; i < nact; i++){
-						int eid = cw.pf_act[i];
-						if(cw.pf_ecnt[eid] >= 2)
-							gpuchonkmoeseed(l, eid, lw->mxw1[eid].data, lw->mxw2[eid].data);
+					if(!usecache){
+						for(i = 0; i < nact; i++){
+							int eid = cw.pf_act[i];
+							if(cw.pf_ecnt[eid] >= 2)
+								gpuchonkmoeseed(l, eid, lw->mxw1[eid].data, lw->mxw2[eid].data);
+						}
 					}
 					pool.wall.moehook += nsec() - w0;
 
 					w0 = nsec();
-					cw.gpupf = 1;
-					cw.gpulw = lw;
-					cw.pf_nt = nt;
-					cw.pf_nact = nact;
-					cw.gpujob1 = 0;
-					cw.s = s;
-					pool.taskmode = TASK_CHONK;
-					pool.nactive = nactive;
-					coherence();
-					targetgen = pool.taskgen + 1;
-					pool.taskgen = targetgen;
-					sense = pool.bar.releasesense;
-					chonksteppar(0, nactive, &sense);
-					for(i = 1; i < nactive; i++)
-						mwait(&pool.donegen[i], targetgen);
-					cw.gpupf = 2;
-					coherence();
-					targetgen = pool.taskgen + 1;
-					pool.taskgen = targetgen;
-					sense = pool.bar.releasesense;
-					chonksteppar(0, nactive, &sense);
-					for(i = 1; i < nactive; i++)
-						mwait(&pool.donegen[i], targetgen);
-					pool.taskmode = TASK_FORWARD;
-					cw.gpupf = 0;
+					if(nact > 0){
+						cw.gpupf = 1;
+						cw.gpulw = lw;
+						cw.pf_nt = nt;
+						cw.pf_nact = nact;
+						cw.gpujob1 = 0;
+						cw.s = s;
+						pool.taskmode = TASK_CHONK;
+						pool.nactive = nactive;
+						coherence();
+						targetgen = pool.taskgen + 1;
+						pool.taskgen = targetgen;
+						sense = pool.bar.releasesense;
+						chonksteppar(0, nactive, &sense);
+						for(i = 1; i < nactive; i++)
+							mwait(&pool.donegen[i], targetgen);
+						cw.gpupf = 2;
+						coherence();
+						targetgen = pool.taskgen + 1;
+						pool.taskgen = targetgen;
+						sense = pool.bar.releasesense;
+						chonksteppar(0, nactive, &sense);
+						for(i = 1; i < nactive; i++)
+							mwait(&pool.donegen[i], targetgen);
+						pool.taskmode = TASK_FORWARD;
+						cw.gpupf = 0;
+					} else {
+						memset(cw.pf_mlatsum, 0, (ulong)nt * (ulong)ai->moe_latentdim * sizeof(float));
+					}
+					if(usecache && hotsums != nil){
+						int j, tot = nt * (int)ai->moe_latentdim;
+						gpuchonkpfmoewait();
+						for(j = 0; j < tot; j++)
+							cw.pf_mlatsum[j] += hotsums[j];
+						free(hotsums);
+						hotsums = nil;
+					}
 					pool.wall.w13 += nsec() - w0;
 					pool.wall.bytes_w13 += ebytes;
 
@@ -2177,6 +2225,59 @@ chonkmtpstep(AISession *s, u32int tok0, int k, u32int *drafts, int *ndraftout)
 	if(ndraftout != nil)
 		*ndraftout = k;
 	return 0;
+}
+
+int
+chonkverifyfwd(AISession *s, u32int *tokens, int nt, u32int startpos, float *logitsall)
+{
+#ifdef USE_GPU
+	AI *ai = s->ai;
+	int d = (int)ai->dmodel;
+	int sid = chonkgpusess(s);
+	if(sid < 0 || !gpuchonkready())
+		return -1;
+	if(gpuchonkverifybegin(sid, nt) < 0)
+		return -1;
+	if(chonkgpuprefill(s, tokens, nt, startpos) < 0)
+		return -1;
+	gpuchonkverifyend(sid, nt, logitsall);
+	if(ai->mtp_nlayers > 0 && ai->mtp_layers != nil){
+		if(s->ch_mtpwr == nil)
+			s->ch_mtpwr = malloc((ulong)ai->nresiduals * d * sizeof(float));
+		if(s->ch_mtph == nil)
+			s->ch_mtph = malloc((ulong)d * sizeof(float));
+		if(s->ch_mtpwr != nil && s->ch_mtph != nil){
+			gpuchonkreadwr(sid, s->ch_mtpwr);
+			chwrread(s->ch_mtph, s->ch_mtpwr, &ai->wr_readout, (int)ai->nresiduals, d);
+			chrmsnorm(s->ch_mtph, s->ch_mtph, &ai->rmsfinalweight, d, ai->rmsnormε);
+			s->ch_mtph_valid = 1;
+		}
+	}
+	return 0;
+#else
+	USED(s); USED(tokens); USED(nt); USED(startpos); USED(logitsall);
+	return -1;
+#endif
+}
+
+void
+chonkverifyrollback(AISession *s, int acc, int nt)
+{
+#ifdef USE_GPU
+	AI *ai = s->ai;
+	int d = (int)ai->dmodel;
+	if(s->gpusessid < 0 || acc < 0 || acc >= nt - 1)
+		return;
+	gpuchonkverifyrestore(s->gpusessid, acc);
+	if(ai->mtp_nlayers > 0 && ai->mtp_layers != nil && s->ch_mtpwr != nil && s->ch_mtph != nil){
+		gpuchonkreadwr(s->gpusessid, s->ch_mtpwr);
+		chwrread(s->ch_mtph, s->ch_mtpwr, &ai->wr_readout, (int)ai->nresiduals, d);
+		chrmsnorm(s->ch_mtph, s->ch_mtph, &ai->rmsfinalweight, d, ai->rmsnormε);
+		s->ch_mtph_valid = 1;
+	}
+#else
+	USED(s); USED(acc); USED(nt);
+#endif
 }
 
 void

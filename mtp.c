@@ -1128,6 +1128,10 @@ aisamplepending(AISession *s)
 	}
 }
 
+static float *batchlogits;
+static vlong batchlogitscap;
+static int batchlogitsensure(vlong rows, vlong nvocab);
+
 vlong
 aistep(AISession *s)
 {
@@ -1164,16 +1168,24 @@ aistep(AISession *s)
 	if((int)(s->pos + 1 + k) > (int)ai->maxseq)
 		k = (int)ai->maxseq - (int)s->pos - 1;
 	if(ai->arch == ACHONK && usemtp && k > 0){
-		int j, acc = 0;
+		int j, acc = 0, nt;
 		u32int nexttok;
+		float *vlogits;
+		s->mtp_qhead = 0;
+		s->mtp_qtail = 0;
 		ndraft = 0;
 		if(chonkmtpstep(s, tok[0], k, tok + 1, &ndraft) < 0)
 			return -1;
-		for(j = 0; j < ndraft + 1; j++){
-			if(aiforward(s, &tok[j], 1, s->pos) == nil)
-				return -1;
+		nt = ndraft + 1;
+		if(batchlogitsensure(nt, (vlong)ai->nvocab) < 0)
+			return -1;
+		vlogits = batchlogits;
+		if(chonkverifyfwd(s, tok, nt, s->pos, vlogits) < 0)
+			return -1;
+		for(j = 0; j < nt; j++){
 			tokhistpush(s, s->pos, tok[j]);
 			s->pos++;
+			memmove(s->state.logits.data, vlogits + (vlong)j * ai->nvocab, (ulong)ai->nvocab * sizeof(float));
 			nexttok = aisample(s);
 			if(j < ndraft){
 				s->mtp_drafted_pos[j]++;
@@ -1192,6 +1204,8 @@ aistep(AISession *s)
 			s->mtp_has_pending = 1;
 			break;
 		}
+		if(acc < nt - 1)
+			chonkverifyrollback(s, acc, nt);
 		if(ndraft > 0){
 			s->mtp_drafted += ndraft;
 			s->mtp_accepted += acc;
@@ -1234,9 +1248,6 @@ batchtokbudget(void)
 	}
 	return cached;
 }
-
-static float *batchlogits;
-static vlong batchlogitscap;
 
 static int
 batchlogitsensure(vlong rows, vlong nvocab)

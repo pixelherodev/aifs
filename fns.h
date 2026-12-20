@@ -69,6 +69,8 @@ int chonksnapsave(AISession *s, int pos, void *wr, void *st, void *cv, void *kbu
 int chonksnaprestore(AISession *s, int pos, void *wr, void *st, void *cv, void *kbuf, void *vbuf, void *idxbuf);
 int chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout);
 int chonkmtpstep(AISession *s, u32int tok0, int k, u32int *drafts, int *ndraftout);
+int chonkverifyfwd(AISession *s, u32int *tokens, int nt, u32int startpos, float *logitsall);
+void chonkverifyrollback(AISession *s, int acc, int nt);
 void chonksteppar(int tid, int nactive, int *localsense);
 
 /* Thread Pool & Parallel Execution */

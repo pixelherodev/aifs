@@ -227,6 +227,11 @@ void gpuchonkmoestats(long long *hits, long long *total, int *used, int *cap, lo
 void gpuchonkcls(int sessid, float *logitsout);
 void gpuchonkreadwr(int sessid, float *wrout);
 void gpuchonkclsv(float *hn, float *logitsout);
+int gpuchonkverifybegin(int sessid, int nt);
+void gpuchonkverifyend(int sessid, int nt, float *logitsout);
+void gpuchonkverifyrestore(int sessid, int acc);
+unsigned int gpuchonkpfmoecache(int sessid, int layer, int t, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs, float *hotsum, int sync);
+void gpuchonkpfmoewait(void);
 int gpuchonkpfinit(int maxb);
 void gpuchonkpfstart(int sessid, float *embeds, int nt, int needpos);
 void gpuchonkpfattn(int sessid, int layer, int pos0, int nt);
