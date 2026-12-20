@@ -1922,7 +1922,14 @@ turnprefillstep(ActiveTurn *at, int hasdecoders, int interleave)
 
 	maxchunk = PREFILL_CHUNK;
 #ifdef USE_GPU
-	if(at->pfoff == 0 && at->pfntok > PREFILLCOLDCHUNK && gpumoecachecold())
+	if(s->session.ai->arch == ACHONK && s->session.gpusessid >= 0){
+		char *pe = getenv("AIGPU_PFB");
+		maxchunk = 8192;
+		if(pe != nil && atoi(pe) >= 256)
+			maxchunk = atoi(pe);
+		if(maxchunk > 8192)
+			maxchunk = 8192;
+	} else if(at->pfoff == 0 && at->pfntok > PREFILLCOLDCHUNK && gpumoecachecold())
 		maxchunk = PREFILLCOLDCHUNK;
 #endif
 	chunk = at->pfntok - at->pfoff;

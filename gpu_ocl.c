@@ -8345,6 +8345,39 @@ chsub(cl_mem buf, size_t off, size_t sz, const char *what)
 	return s;
 }
 
+static void
+chpffree_locked(void)
+{
+	if(chpf_maxb <= 0)
+		return;
+	clFinish(gpuq);
+#define REL(b) do { if((b) != NULL){ clReleaseMemObject(b); (b) = NULL; } } while(0)
+	REL(chp_wr); REL(chp_u); REL(chp_xnorm); REL(chp_scnorm);
+	REL(chp_gq); REL(chp_gk); REL(chp_gv); REL(chp_ggate);
+	REL(chp_gdecay); REL(chp_gbeta); REL(chp_gy);
+	REL(chp_gw); REL(chp_gu); REL(chp_gqdec); REL(chp_gkdec);
+	REL(chp_gqk); REL(chp_gglast);
+	REL(chp_aq); REL(chp_aattno); REL(chp_aqin);
+	REL(chp_aiq); REL(chp_aiw); REL(chp_dfh);
+	REL(chp_mglog); REL(chp_mlatx); REL(chp_mlatsum);
+	REL(chp_msh); REL(chp_mtmp);
+	REL(chp_xqs); REL(chp_xds); REL(chp_xxsums);
+	REL(chp_dsa_sc); REL(chp_dsa_sel);
+	REL(chp_act); REL(chp_eoff); REL(chp_ecnt); REL(chp_etok);
+	REL(chp_ewt); REL(chp_tslot); REL(chp_meh_csr); REL(chp_meout_csr);
+	REL(chp_tile_ai); REL(chp_tile_jb);
+	REL(chp_mxq1); REL(chp_mxd1); REL(chp_mxq2); REL(chp_mxd2);
+#undef REL
+	chpf_maxb = 0;
+	chp_gdp_mt = 0;
+	chp_dsa_sc_cap = 0;
+	chp_dsa_sel_cap = 0;
+	chp_tile_cap = 0;
+	chp_moe_maxb = 0;
+	chp_moe_maxp = 0;
+	chp_xsrc = NULL;
+}
+
 int
 gpuchonkpfinit(int maxb)
 {
@@ -8364,6 +8397,8 @@ gpuchonkpfinit(int maxb)
 		pthread_mutex_unlock(&gpulock);
 		return 0;
 	}
+	if(chpf_maxb > 0)
+		chpffree_locked();
 	chp_wr = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)chcfg.nres * (size_t)d * 4, NULL, "chp_wr");
 	chp_u = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)d * 4, NULL, "chp_u");
 	chp_xnorm = clbufnew(CL_MEM_READ_WRITE, (size_t)maxb * (size_t)d * 4, NULL, "chp_xnorm");
@@ -9304,31 +9339,6 @@ gpuchonkpffree(void)
 	if(!chready || chpf_maxb <= 0)
 		return;
 	pthread_mutex_lock(&gpulock);
-	clFinish(gpuq);
-#define REL(b) do { if((b) != NULL){ clReleaseMemObject(b); (b) = NULL; } } while(0)
-	REL(chp_wr); REL(chp_u); REL(chp_xnorm); REL(chp_scnorm);
-	REL(chp_gq); REL(chp_gk); REL(chp_gv); REL(chp_ggate);
-	REL(chp_gdecay); REL(chp_gbeta); REL(chp_gy);
-	REL(chp_gw); REL(chp_gu); REL(chp_gqdec); REL(chp_gkdec);
-	REL(chp_gqk); REL(chp_gglast);
-	REL(chp_aq); REL(chp_aattno); REL(chp_aqin);
-	REL(chp_aiq); REL(chp_aiw); REL(chp_dfh);
-	REL(chp_mglog); REL(chp_mlatx); REL(chp_mlatsum);
-	REL(chp_msh); REL(chp_mtmp);
-	REL(chp_xqs); REL(chp_xds); REL(chp_xxsums);
-	REL(chp_dsa_sc); REL(chp_dsa_sel);
-	REL(chp_act); REL(chp_eoff); REL(chp_ecnt); REL(chp_etok);
-	REL(chp_ewt); REL(chp_tslot); REL(chp_meh_csr); REL(chp_meout_csr);
-	REL(chp_tile_ai); REL(chp_tile_jb);
-	REL(chp_mxq1); REL(chp_mxd1); REL(chp_mxq2); REL(chp_mxd2);
-#undef REL
-	chpf_maxb = 0;
-	chp_gdp_mt = 0;
-	chp_dsa_sc_cap = 0;
-	chp_dsa_sel_cap = 0;
-	chp_tile_cap = 0;
-	chp_moe_maxb = 0;
-	chp_moe_maxp = 0;
-	chp_xsrc = NULL;
+	chpffree_locked();
 	pthread_mutex_unlock(&gpulock);
 }
