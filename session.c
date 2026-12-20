@@ -202,7 +202,7 @@ aisessionreset(AISession *s)
 	s->rep_pos = 0;
 	memset(s->mtp_drafted_pos, 0, sizeof(s->mtp_drafted_pos));
 	memset(s->mtp_accepted_pos, 0, sizeof(s->mtp_accepted_pos));
-	if(s->gpusessid > 0 && gpu.sessreset != nil)
+	if(s->ai->arch != ACHONK && s->gpusessid > 0 && gpu.sessreset != nil)
 		gpu.sessreset(s);
 	if(s->state.gdn_state.data != nil)
 		memset(s->state.gdn_state.data, 0, (vlong)s->state.gdn_state.rows * s->state.gdn_state.cols * sizeof(float));
@@ -226,7 +226,6 @@ aisessionreset(AISession *s)
 void
 aisessionfree(AISession *s)
 {
-	chonkfree(s);
 	if(s->ai != nil && s->ai->arch == ACHONK)
 		chonkfree(s);
 	else if(s->gpusessid > 0 && gpu.sessfree != nil)
@@ -683,6 +682,8 @@ aisnapinitmodel(AI *ai, AIRunState *st, AISessionSnapshot *snap)
 static int
 snapxferbufs(AISession *s, AISessionSnapshot *snap, int save)
 {
+	if(s->ai != nil && s->ai->arch == ACHONK)
+		return -1;
 	if(s->gpusessid > 0){
 		if(save){
 			if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
