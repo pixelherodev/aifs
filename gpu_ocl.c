@@ -7965,10 +7965,19 @@ chsessensure(ChonkSess *cs, int needpos)
 	}
 	if(needpos > cs->capseq){
 		int ncap = cs->capseq ? cs->capseq : 1024;
-		while(ncap < needpos) ncap *= 2;
-		cl_mem nk = clbufnew(CL_MEM_READ_WRITE, (size_t)chcfg.nfull * ncap * chcfg.dhead * 4, NULL, "ch kcache");
-		cl_mem nv = clbufnew(CL_MEM_READ_WRITE, (size_t)chcfg.nfull * ncap * chcfg.dhead * 4, NULL, "ch vcache");
-		cl_mem ni = clbufnew(CL_MEM_READ_WRITE, (size_t)chcfg.nfull * ncap * chcfg.dsa_dhead * 4, NULL, "ch idxcache");
+		size_t kbsz, ibsz;
+		cl_mem nk, nv, ni;
+		if(needpos <= 32768){
+			while(ncap < needpos) ncap *= 2;
+		} else {
+			ncap = (needpos + 8191) & ~8191;
+		}
+		kbsz = (size_t)chcfg.nfull * ncap * chcfg.dhead * 4;
+		ibsz = (size_t)chcfg.nfull * ncap * chcfg.dsa_dhead * 4;
+		chmoecacheshrink((long long)(kbsz * 2 + ibsz));
+		nk = clbufnew(CL_MEM_READ_WRITE, kbsz, NULL, "ch kcache");
+		nv = clbufnew(CL_MEM_READ_WRITE, kbsz, NULL, "ch vcache");
+		ni = clbufnew(CL_MEM_READ_WRITE, ibsz, NULL, "ch idxcache");
 		if(cs->capseq > 0){
 			int f;
 			for(f = 0; f < chcfg.nfull; f++){
