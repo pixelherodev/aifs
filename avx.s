@@ -2494,3 +2494,199 @@ mxa2_blk:
 mxa2_done:
 	VZEROUPPER
 	RET
+
+/* void lamqq4g64_avx2(float *out, uchar *data, int rows, int cols, float *x, int r0, int r1) */
+TEXT lamqq4g64_avx2(SB), 0, $48
+	MOVQ	BP, DI			/* out */
+	MOVQ	data+8(FP), SI		/* data */
+	MOVL	rows+16(FP), AX		/* rows (vlong stride base) */
+	MOVL	cols+24(FP), R10	/* cols */
+	MOVQ	x+32(FP), R8		/* x */
+	MOVL	r0+40(FP), R9		/* r = r0 */
+	MOVL	r1+48(FP), R11		/* r1 */
+	CMPL	R9, R11
+	JGE	lq4_done
+	TESTL	R10, R10
+	JLE	lq4_done
+
+	/* ng = cols >> 6, rb = cols >> 1 */
+	MOVQ	R10, R12
+	SHRQ	$6, R12			/* ng */
+	MOVQ	R10, R13
+	SHRQ	$1, R13			/* rb = ng * 32 */
+
+	/* scales = data + rows * rb; biases = scales + rows * ng * 2 */
+	MOVQ	AX, CX
+	IMULQ	R13, CX
+	ADDQ	SI, CX			/* scales base */
+	MOVQ	AX, DX
+	IMULQ	R12, DX
+	SHLQ	$1, DX
+	ADDQ	CX, DX			/* biases base */
+
+	/* advance out, data, scales, biases to row r0 */
+	MOVQ	R9, AX
+	SHLQ	$2, AX
+	ADDQ	AX, DI			/* out + r0 */
+	MOVQ	R9, AX
+	IMULQ	R13, AX
+	ADDQ	AX, SI			/* row data ptr */
+	MOVQ	R9, AX
+	IMULQ	R12, AX
+	SHLQ	$1, AX
+	ADDQ	AX, CX			/* row scales ptr */
+	ADDQ	AX, DX			/* row biases ptr */
+
+	/* X15 = 0x0f * 16 */
+	MOVQ	$0x0f0f0f0f0f0f0f0f, AX
+	MOVQ	AX, 0(SP)
+	MOVQ	AX, 8(SP)
+	LEAQ	0(SP), AX
+	VMOVDQU_XLD0(15, R_AX)
+
+	MOVQ	R12, 0(SP)		/* save ng */
+	MOVQ	R13, 8(SP)		/* save rb */
+	MOVQ	R8, 16(SP)		/* save x */
+	MOVQ	CX, 24(SP)		/* save scales row ptr */
+	MOVQ	DX, 32(SP)		/* save biases row ptr */
+	MOVL	R11, 40(SP)		/* save r1 */
+	MOVL	R9, 44(SP)		/* save r */
+
+lq4_row:
+	VXORPS_Y(13, 13, 13)		/* row acc */
+	MOVQ	SI, R14			/* group byte ptr */
+	MOVQ	16(SP), R8		/* x ptr */
+	MOVQ	24(SP), CX		/* sr ptr */
+	MOVQ	32(SP), DX		/* br ptr */
+	MOVQ	0(SP), R12		/* g counter = ng */
+
+lq4_grp:
+	VXORPS_Y(0, 0, 0)		/* gs0 */
+	VXORPS_Y(1, 1, 1)		/* gs1 */
+	VXORPS_Y(2, 2, 2)		/* gs2 */
+	VXORPS_Y(3, 3, 3)		/* gs3 */
+	VXORPS_Y(4, 4, 4)		/* xs */
+
+	/* First 16 bytes -> 32 weights */
+	VMOVDQU_XLD0(6, R_R14)
+	VPAND_X(7, 6, 15)		/* lo nibbles */
+	VPSRLW_X(6, 6, 4)
+	VPAND_X(6, 6, 15)		/* hi nibbles */
+	VPUNPCKLBW_X(8, 7, 6)		/* weights 0..15 */
+	VPUNPCKHBW_X(9, 7, 6)		/* weights 16..31 */
+
+	VPMOVZXBD_YX(10, 8)
+	VCVTDQ2PS_Y(10, 10)
+	VMOVUPS_YLD0(11, R_R8)
+	VFMADD231PS_Y(0, 10, 11)
+	VADDPS_Y(4, 4, 11)
+
+	VPSRLDQ_X(8, 8, 8)
+	VPMOVZXBD_YX(10, 8)
+	VCVTDQ2PS_Y(10, 10)
+	VMOVUPS_YLD8(11, R_R8, 32)
+	VFMADD231PS_Y(1, 10, 11)
+	VADDPS_Y(4, 4, 11)
+
+	VPMOVZXBD_YX(10, 9)
+	VCVTDQ2PS_Y(10, 10)
+	VMOVUPS_YLD8(11, R_R8, 64)
+	VFMADD231PS_Y(2, 10, 11)
+	VADDPS_Y(4, 4, 11)
+
+	VPSRLDQ_X(9, 9, 8)
+	VPMOVZXBD_YX(10, 9)
+	VCVTDQ2PS_Y(10, 10)
+	VMOVUPS_YLD8(11, R_R8, 96)
+	VFMADD231PS_Y(3, 10, 11)
+	VADDPS_Y(4, 4, 11)
+
+	/* Second 16 bytes -> 32 weights */
+	ADDQ	$16, R14
+	ADDQ	$128, R8
+	VMOVDQU_XLD0(6, R_R14)
+	VPAND_X(7, 6, 15)
+	VPSRLW_X(6, 6, 4)
+	VPAND_X(6, 6, 15)
+	VPUNPCKLBW_X(8, 7, 6)		/* weights 32..47 */
+	VPUNPCKHBW_X(9, 7, 6)		/* weights 48..63 */
+
+	VPMOVZXBD_YX(10, 8)
+	VCVTDQ2PS_Y(10, 10)
+	VMOVUPS_YLD0(11, R_R8)
+	VFMADD231PS_Y(0, 10, 11)
+	VADDPS_Y(4, 4, 11)
+
+	VPSRLDQ_X(8, 8, 8)
+	VPMOVZXBD_YX(10, 8)
+	VCVTDQ2PS_Y(10, 10)
+	VMOVUPS_YLD8(11, R_R8, 32)
+	VFMADD231PS_Y(1, 10, 11)
+	VADDPS_Y(4, 4, 11)
+
+	VPMOVZXBD_YX(10, 9)
+	VCVTDQ2PS_Y(10, 10)
+	VMOVUPS_YLD8(11, R_R8, 64)
+	VFMADD231PS_Y(2, 10, 11)
+	VADDPS_Y(4, 4, 11)
+
+	VPSRLDQ_X(9, 9, 8)
+	VPMOVZXBD_YX(10, 9)
+	VCVTDQ2PS_Y(10, 10)
+	VMOVUPS_YLD8(11, R_R8, 96)
+	VFMADD231PS_Y(3, 10, 11)
+	VADDPS_Y(4, 4, 11)
+
+	/* hsum gs (Y0..Y3) -> X0 */
+	VADDPS_Y(0, 0, 1)
+	VADDPS_Y(2, 2, 3)
+	VADDPS_Y(0, 0, 2)
+	VEXTRACTF128(1, 0, 1)
+	VADDPS_X(0, 0, 1)
+	VMOVHLPS_X(1, 0, 0)
+	VADDPS_X(0, 0, 1)
+	VSHUFPS_X(1, 0, 0, 0x55)
+	VADDSS_X(0, 0, 1)
+
+	/* hsum xs (Y4) -> X4 */
+	VEXTRACTF128(1, 4, 1)
+	VADDPS_X(4, 4, 1)
+	VMOVHLPS_X(1, 4, 4)
+	VADDPS_X(4, 4, 1)
+	VSHUFPS_X(1, 4, 4, 0x55)
+	VADDSS_X(4, 4, 1)
+
+	/* scale (bf16 -> f32) and bias (bf16 -> f32) */
+	MOVWLZX	(CX), AX
+	SHLL	$16, AX
+	MOVL	AX, X12
+	MULSS	X12, X0
+	MOVWLZX	(DX), AX
+	SHLL	$16, AX
+	MOVL	AX, X12
+	MULSS	X12, X4
+	ADDSS	X0, X13
+	ADDSS	X4, X13
+
+	ADDQ	$16, R14
+	ADDQ	$128, R8
+	ADDQ	$2, CX
+	ADDQ	$2, DX
+	DECQ	R12
+	JNZ	lq4_grp
+
+	MOVSS	X13, (DI)
+	ADDQ	$4, DI
+	ADDQ	8(SP), SI
+	MOVQ	0(SP), AX
+	SHLQ	$1, AX
+	ADDQ	AX, 24(SP)
+	ADDQ	AX, 32(SP)
+	INCL	44(SP)
+	MOVL	44(SP), AX
+	CMPL	AX, 40(SP)
+	JL	lq4_row
+
+lq4_done:
+	VZEROUPPER
+	RET

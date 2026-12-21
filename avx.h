@@ -167,6 +167,7 @@
 #define VPUNPCKHBW_X(d,a,b)      VRR(1,0,0,1,0x68, d, a, b)
 #define VPSHUFB_X(d,a,b)         VRR(2,0,0,1,0x00, d, a, b)
 #define VPMOVSXBD_YX(d,s)        VRR(2,0,1,1,0x21, d, 0, s)
+#define VPMOVZXBD_YX(d,s)        VRR(2,0,1,1,0x31, d, 0, s)
 #define VPSRLDQ_X(d,s,i)         VRRI(1,0,0,1,0x73, 3, d, s, i)
 #define VPSLLD_Y(d,s,i)          VRRI(1,0,1,1,0x72, 6, d, s, i)
 #define VPSRLD_Y(d,s,i)          VRRI(1,0,1,1,0x72, 2, d, s, i)

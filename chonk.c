@@ -100,10 +100,184 @@ struct LamqSign {
 	float *signs;
 };
 
-extern void lamq_q4g64_avx2(float *out, uchar *data, int rows, int cols, float *x, int r0, int r1);
-extern void lamq_lm6_avx2(float *out, uchar *data, int rows, int cols, float *xrot, float *cb, float (*cb2)[2], int r0, int r1);
-extern void lamq_rtr_avx2(float *out, uchar *data, int rows, int cols, int nw, int rate, float *xrot, float *cb, int r0, int r1);
-extern void lamq_rhtfwd_avx2(float *out, float *x, float *signs, int n, float paley12[12][12]);
+#ifdef ARCH6
+extern void lamqq4g64_avx2(float *out, uchar *data, int rows, int cols, float *x, int r0, int r1);
+#endif
+
+static void
+lamq_lm6_fast(float *out, uchar *data, int rows, int cols, float *xrot, float *cb, float (*cb2)[2], int r0, int r1)
+{
+	int rb = (cols * 3) >> 2;
+	ushort *sc = (ushort*)(data + (vlong)rows * rb);
+	int r;
+
+	/* 4-row unroll + 12-bit 2-weight L1 LUT avoids microcoded Zen vgatherdps. */
+	for(r = r0; r + 3 < r1; r += 4){
+		uchar *p0 = data + (vlong)r * rb;
+		uchar *p1 = p0 + rb;
+		uchar *p2 = p1 + rb;
+		uchar *p3 = p2 + rb;
+		float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+		float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+		int c = 0, j = 0;
+
+		for(; c + 4 <= rb; c += 3, j += 4){
+			float x0 = xrot[j], x1 = xrot[j + 1], x2 = xrot[j + 2], x3 = xrot[j + 3];
+			u32int v0, v1, v2, v3;
+			float *p;
+			memmove(&v0, p0 + c, 4); memmove(&v1, p1 + c, 4);
+			memmove(&v2, p2 + c, 4); memmove(&v3, p3 + c, 4);
+			p = cb2[v0 & 4095u]; a0 += p[0] * x0 + p[1] * x1;
+			p = cb2[(v0 >> 12) & 4095u]; b0 += p[0] * x2 + p[1] * x3;
+			p = cb2[v1 & 4095u]; a1 += p[0] * x0 + p[1] * x1;
+			p = cb2[(v1 >> 12) & 4095u]; b1 += p[0] * x2 + p[1] * x3;
+			p = cb2[v2 & 4095u]; a2 += p[0] * x0 + p[1] * x1;
+			p = cb2[(v2 >> 12) & 4095u]; b2 += p[0] * x2 + p[1] * x3;
+			p = cb2[v3 & 4095u]; a3 += p[0] * x0 + p[1] * x1;
+			p = cb2[(v3 >> 12) & 4095u]; b3 += p[0] * x2 + p[1] * x3;
+		}
+		for(; c < rb; c += 3, j += 4){
+			float x0 = xrot[j], x1 = xrot[j + 1], x2 = xrot[j + 2], x3 = xrot[j + 3];
+			u32int v0 = (u32int)p0[c] | ((u32int)p0[c + 1] << 8) | ((u32int)p0[c + 2] << 16);
+			u32int v1 = (u32int)p1[c] | ((u32int)p1[c + 1] << 8) | ((u32int)p1[c + 2] << 16);
+			u32int v2 = (u32int)p2[c] | ((u32int)p2[c + 1] << 8) | ((u32int)p2[c + 2] << 16);
+			u32int v3 = (u32int)p3[c] | ((u32int)p3[c + 1] << 8) | ((u32int)p3[c + 2] << 16);
+			a0 += cb[v0 & 63u] * x0 + cb[(v0 >> 6) & 63u] * x1;
+			b0 += cb[(v0 >> 12) & 63u] * x2 + cb[(v0 >> 18) & 63u] * x3;
+			a1 += cb[v1 & 63u] * x0 + cb[(v1 >> 6) & 63u] * x1;
+			b1 += cb[(v1 >> 12) & 63u] * x2 + cb[(v1 >> 18) & 63u] * x3;
+			a2 += cb[v2 & 63u] * x0 + cb[(v2 >> 6) & 63u] * x1;
+			b2 += cb[(v2 >> 12) & 63u] * x2 + cb[(v2 >> 18) & 63u] * x3;
+			a3 += cb[v3 & 63u] * x0 + cb[(v3 >> 6) & 63u] * x1;
+			b3 += cb[(v3 >> 12) & 63u] * x2 + cb[(v3 >> 18) & 63u] * x3;
+		}
+		out[r]     = (a0 + b0) * f16f(sc[r]);
+		out[r + 1] = (a1 + b1) * f16f(sc[r + 1]);
+		out[r + 2] = (a2 + b2) * f16f(sc[r + 2]);
+		out[r + 3] = (a3 + b3) * f16f(sc[r + 3]);
+	}
+	for(; r < r1; r++){
+		uchar *rr = data + (vlong)r * rb;
+		float a = 0.0f, b = 0.0f;
+		int c = 0, j = 0;
+
+		for(; c + 4 <= rb; c += 3, j += 4){
+			u32int v;
+			float *p;
+			memmove(&v, rr + c, 4);
+			p = cb2[v & 4095u]; a += p[0] * xrot[j] + p[1] * xrot[j + 1];
+			p = cb2[(v >> 12) & 4095u]; b += p[0] * xrot[j + 2] + p[1] * xrot[j + 3];
+		}
+		for(; c < rb; c += 3, j += 4){
+			u32int v = (u32int)rr[c] | ((u32int)rr[c + 1] << 8) | ((u32int)rr[c + 2] << 16);
+			a += cb[v & 63u] * xrot[j] + cb[(v >> 6) & 63u] * xrot[j + 1];
+			b += cb[(v >> 12) & 63u] * xrot[j + 2] + cb[(v >> 18) & 63u] * xrot[j + 3];
+		}
+		out[r] = (a + b) * f16f(sc[r]);
+	}
+}
+
+static void
+lamq_rtr_fast(float *out, uchar *data, int rows, int cols, int nw, int rate,
+              float *xrot, float *cb, int r0, int r1)
+{
+	static const int kseqs[7][4] = {
+		{ 1, 1, 1, 1 },
+		{ 1, 1, 1, 2 },
+		{ 1, 2, 1, 2 },
+		{ 1, 2, 2, 2 },
+		{ 2, 2, 2, 2 },
+		{ 2, 2, 2, 3 },
+		{ 2, 3, 2, 3 },
+	};
+	const int *kseq = kseqs[rate];
+	int k0 = kseq[0], k1 = kseq[1], k2 = kseq[2], k3 = kseq[3];
+	int ksum = k0 + k1 + k2 + k3;
+	int s0 = k1 + k2 + k3, s1 = k2 + k3, s2 = k3;
+	int total = nw * 32;
+	vlong rb = (vlong)nw * 4;
+	ushort *sc = (ushort*)(data + (vlong)rows * rb);
+	int r;
+
+	for(r = r0; r + 3 < r1; r += 4){
+		uchar *p0 = data + (vlong)r * rb;
+		uchar *p1 = p0 + rb;
+		uchar *p2 = p1 + rb;
+		uchar *p3 = p2 + rb;
+		float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+		int bit = total, j = 0;
+
+		for(; j < cols && bit > total - 64; j += 4){
+			int s;
+			for(s = 0; s < 4; s++){
+				int wi, sh;
+				u32int *w;
+				float xv = xrot[j + s];
+				bit -= kseq[s];
+				wi = bit >> 5;
+				sh = bit & 31;
+				w = (u32int*)p0; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a0 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
+				w = (u32int*)p1; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a1 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
+				w = (u32int*)p2; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a2 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
+				w = (u32int*)p3; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a3 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
+			}
+		}
+		for(; j + 3 < cols && bit >= ksum + 64; j += 4){
+			int lo = bit - ksum;
+			int boff = lo >> 3, bsh = lo & 7;
+			uvlong v0, v1, v2, v3;
+			float x0 = xrot[j], x1 = xrot[j + 1], x2 = xrot[j + 2], x3 = xrot[j + 3];
+			memmove(&v0, p0 + boff, 8); memmove(&v1, p1 + boff, 8);
+			memmove(&v2, p2 + boff, 8); memmove(&v3, p3 + boff, 8);
+			v0 >>= bsh; v1 >>= bsh; v2 >>= bsh; v3 >>= bsh;
+			a0 += cb[(v0 >> s0) & 0xfffu] * x0 + cb[(v0 >> s1) & 0xfffu] * x1 + cb[(v0 >> s2) & 0xfffu] * x2 + cb[v0 & 0xfffu] * x3;
+			a1 += cb[(v1 >> s0) & 0xfffu] * x0 + cb[(v1 >> s1) & 0xfffu] * x1 + cb[(v1 >> s2) & 0xfffu] * x2 + cb[v1 & 0xfffu] * x3;
+			a2 += cb[(v2 >> s0) & 0xfffu] * x0 + cb[(v2 >> s1) & 0xfffu] * x1 + cb[(v2 >> s2) & 0xfffu] * x2 + cb[v2 & 0xfffu] * x3;
+			a3 += cb[(v3 >> s0) & 0xfffu] * x0 + cb[(v3 >> s1) & 0xfffu] * x1 + cb[(v3 >> s2) & 0xfffu] * x2 + cb[v3 & 0xfffu] * x3;
+			bit = lo;
+		}
+		for(; j < cols; j += 4){
+			int s;
+			for(s = 0; s < 4; s++){
+				int wi, sh;
+				u32int *w;
+				float xv = xrot[j + s];
+				bit -= kseq[s];
+				wi = bit >> 5;
+				sh = bit & 31;
+				w = (u32int*)p0; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a0 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
+				w = (u32int*)p1; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a1 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
+				w = (u32int*)p2; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a2 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
+				w = (u32int*)p3; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a3 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
+			}
+		}
+		out[r]     = a0 * f16f(sc[r]);
+		out[r + 1] = a1 * f16f(sc[r + 1]);
+		out[r + 2] = a2 * f16f(sc[r + 2]);
+		out[r + 3] = a3 * f16f(sc[r + 3]);
+	}
+	for(; r < r1; r++){
+		uchar *p = data + (vlong)r * rb;
+		float a0 = 0.0f;
+		int bit = total, j = 0;
+
+		for(; j < cols; j += 4){
+			int s;
+			for(s = 0; s < 4; s++){
+				int wi, sh;
+				u32int *w = (u32int*)p;
+				u32int w0, w1;
+				bit -= kseq[s];
+				wi = bit >> 5;
+				sh = bit & 31;
+				w0 = w[wi];
+				w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
+				a0 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xrot[j + s];
+			}
+		}
+		out[r] = a0 * f16f(sc[r]);
+	}
+}
 
 static struct {
 	int inited;
@@ -435,18 +609,17 @@ lamqgemvrows(float *out, Tensor *w, float *x, int r0, int r1, int tid)
 	float *signs;
 
 	if(w->kind == Q4_G64){
+#ifdef ARCH6
 		if(lamq.useavx2)
-			lamq_q4g64_avx2(out, (uchar*)w->data, w->rows, w->cols, x, r0, r1);
+			lamqq4g64_avx2(out, (uchar*)w->data, w->rows, w->cols, x, r0, r1);
 		else
+#endif
 			lamqq4g64rows(out, (uchar*)w->data, w->rows, w->cols, x, r0, r1);
 		return;
 	}
 	if(lamq.xrot_src_t[tid] != x || lamq.xrot_seed_t[tid] != w->seed || lamq.xrot_n_t[tid] != w->cols){
 		signs = lamqgetsigns(w->seed, w->cols);
-		if(lamq.useavx2)
-			lamq_rhtfwd_avx2(lamq.xrot_t[tid], x, signs, w->cols, lamq.paley12);
-		else
-			lamqrhtfwd(lamq.xrot_t[tid], x, signs, w->cols);
+		lamqrhtfwd(lamq.xrot_t[tid], x, signs, w->cols);
 		lamq.xrot_src_t[tid] = x;
 		lamq.xrot_seed_t[tid] = w->seed;
 		lamq.xrot_n_t[tid] = w->cols;
@@ -454,14 +627,14 @@ lamqgemvrows(float *out, Tensor *w, float *x, int r0, int r1, int tid)
 	xrot = lamq.xrot_t[tid];
 	if(w->kind == LM6){
 		if(lamq.useavx2)
-			lamq_lm6_avx2(out, (uchar*)w->data, w->rows, w->cols, xrot, lamq.cblm6, lamq.cblm6_2, r0, r1);
+			lamq_lm6_fast(out, (uchar*)w->data, w->rows, w->cols, xrot, lamq.cblm6, lamq.cblm6_2, r0, r1);
 		else
 			lamqlm6rows(out, (uchar*)w->data, w->rows, w->cols, xrot, r0, r1);
 	} else {
 		int rate = w->kind - RTR1;
 		if(lamq.useavx2){
 			int nw = (w->cols == 768) ? lamq.rtrnwords[rate] : ((lamq.rtrnwords[rate] * 16) / 3);
-			lamq_rtr_avx2(out, (uchar*)w->data, w->rows, w->cols, nw, rate, xrot, lamq.cbrtr, r0, r1);
+			lamq_rtr_fast(out, (uchar*)w->data, w->rows, w->cols, nw, rate, xrot, lamq.cbrtr, r0, r1);
 		} else
 			lamqrtrrows(out, (uchar*)w->data, w->rows, w->cols, rate, xrot, r0, r1);
 	}
@@ -1228,12 +1401,8 @@ chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, in
 		/* Row-parallel RTR across ALL threads eliminates idle T10..T11 and mixed-rate skew. */
 		int tot1 = topk * edff, g0, g1;
 		int tot2 = topk * lat;
-		if(tid == 0){
-			if(lamq.useavx2)
-				lamq_rhtfwd_avx2(lamq.moexrot1, latx, lamq.rtrsigns768, lat, lamq.paley12);
-			else
-				lamqrhtfwd(lamq.moexrot1, latx, lamq.rtrsigns768, lat);
-		}
+		if(tid == 0)
+			lamqrhtfwd(lamq.moexrot1, latx, lamq.rtrsigns768, lat);
 		barriersync(tid, nactive, sense, nil, &m->syncrouter);
 		chrowslice(tot1, 1, tid, nactive, &g0, &g1);
 		while(g0 < g1){
@@ -1244,7 +1413,7 @@ chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, in
 			Tensor *w1t = &lw->mxw1[eid];
 			int rate = w1t->kind - RTR1;
 			if(lamq.useavx2)
-				lamq_rtr_avx2(lamq.moeh[k], (uchar*)w1t->data, edff, lat, lamq.rtrnwords[rate], rate,
+				lamq_rtr_fast(lamq.moeh[k], (uchar*)w1t->data, edff, lat, lamq.rtrnwords[rate], rate,
 					lamq.moexrot1, lamq.cbrtr, r0w, r1w);
 			else
 				lamqrtrrows(lamq.moeh[k], (uchar*)w1t->data, edff, lat, rate, lamq.moexrot1, r0w, r1w);
@@ -1253,10 +1422,7 @@ chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, in
 		barriersync(tid, nactive, sense, nil, &m->syncswiglu);
 		for(i = tid; i < topk; i += nactive){
 			chclampedrelu2(lamq.moeh[i], edff, ai->sqreluclamp);
-			if(lamq.useavx2)
-				lamq_rhtfwd_avx2(lamq.moehrot[i], lamq.moeh[i], lamq.rtrsigns4096, edff, lamq.paley12);
-			else
-				lamqrhtfwd(lamq.moehrot[i], lamq.moeh[i], lamq.rtrsigns4096, edff);
+			lamqrhtfwd(lamq.moehrot[i], lamq.moeh[i], lamq.rtrsigns4096, edff);
 		}
 		barriersync(tid, nactive, sense, nil, &m->syncswiglu);
 		chrowslice(tot2, 1, tid, nactive, &g0, &g1);
@@ -1270,7 +1436,7 @@ chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, in
 			int rate = w2t->kind - RTR1;
 			int nw2 = (lamq.rtrnwords[rate] * 16) / 3;
 			if(lamq.useavx2)
-				lamq_rtr_avx2(eout, (uchar*)w2t->data, lat, edff, nw2, rate,
+				lamq_rtr_fast(eout, (uchar*)w2t->data, lat, edff, nw2, rate,
 					lamq.moehrot[k], lamq.cbrtr, r0w, r1w);
 			else
 				lamqrtrrows(eout, (uchar*)w2t->data, lat, edff, rate, lamq.moehrot[k], r0w, r1w);
