@@ -3562,6 +3562,25 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 					pool.wall.w13 += nsec() - w0;
 					pool.wall.bytes_w13 += ebytes;
 				} else {
+					if(ai->ch_quantfmt == 1){
+						int rates[512];
+						for(i = 0; i < nact; i++){
+							int eid = cw.pf_act[i];
+							w1ptrs[i] = lw->mxw1[eid].data;
+							w2ptrs[i] = lw->mxw2[eid].data;
+							rates[i] = lw->mxw1[eid].kind - RTR1;
+						}
+						pool.wall.moehook += nsec() - w0;
+						w0 = nsec();
+						gpuchonklamqpfmoe(sid, l, nt, nact, topk, cw.pf_act, cw.pf_eoff, cw.pf_ecnt,
+							cw.pf_etok, cw.pf_ewt, cw.pf_tslot, w1ptrs, w2ptrs, rates);
+						pool.wall.w13 += nsec() - w0;
+						pool.wall.bytes_w13 += ebytes;
+						w0 = nsec();
+						gpuchonkpfmoepost(sid, l, nt, nil);
+						pool.wall.moepromo += nsec() - w0;
+						continue;
+					}
 					if(!usecache && ai->ch_quantfmt == 0){
 						for(i = 0; i < nact; i++){
 							int eid = cw.pf_act[i];
