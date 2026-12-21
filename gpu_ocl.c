@@ -7508,8 +7508,8 @@ gpuchonklamqinit(float *cblm6, float *cbrtr, float *paley12, float *signs768, fl
 		ch_lamq_s4096 = clbufnew(CL_MEM_READ_WRITE, 4096 * 4, NULL, "lamq s4096");
 		ch_lamq_xrot = clbufnew(CL_MEM_READ_WRITE, 4096 * 4, NULL, "lamq xrot");
 		ch_lamq_ehrot = clbufnew(CL_MEM_READ_WRITE, 16 * 4096 * 4, NULL, "lamq ehrot");
-		ch_lamq_slbuf = clbufnew(CL_MEM_READ_ONLY, 64 * 16 * sizeof(int), NULL, "lamq sl");
-		ch_lamq_wtbuf = clbufnew(CL_MEM_READ_ONLY, 64 * 16 * sizeof(float), NULL, "lamq wt");
+		ch_lamq_slbuf = clbufnew(CL_MEM_READ_ONLY, 512 * 16 * sizeof(int), NULL, "lamq sl");
+		ch_lamq_wtbuf = clbufnew(CL_MEM_READ_ONLY, 512 * 16 * sizeof(float), NULL, "lamq wt");
 	}
 	clwrite(ch_lamq_cblm6, CL_FALSE, 0, 64 * 4, cblm6, "lamq cblm6 wr");
 	clwrite(ch_lamq_cbrtr, CL_FALSE, 0, 4096 * 4, cbrtr, "lamq cbrtr wr");
@@ -8528,18 +8528,23 @@ gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **
 			int slotbase = si * chmoeperslab;
 			while(off0 < cnt[si]){
 				int nh = cnt[si] - off0;
-				static int sl_ring[64][16];
-				static float wt_ring[64][16];
+				static int sl_ring[512][16];
+				static float wt_ring[512][16];
 				static int ringidx;
-				int rslot = ringidx;
-				int sloff = rslot * 16;
+				int rslot;
+				int sloff;
 				size_t l1[2] = { 256, 1 }, g1[2];
 				size_t l2 = 256, g2 = (size_t)((chmoelat + 15) >> 4) * 256;
 				size_t rhtg;
 				cl_ulong stride = (cl_ulong)chmoestride;
 				cl_ulong w2off = (cl_ulong)chmoew1b;
 				int k;
-				ringidx = (ringidx + 1) & 63;
+				if(ringidx >= 512){
+					clFinish(gpuq);
+					ringidx = 0;
+				}
+				rslot = ringidx++;
+				sloff = rslot * 16;
 				if(nh > 16) nh = 16;
 				rhtg = (size_t)nh * rl;
 				for(k = 0; k < nh; k++){
