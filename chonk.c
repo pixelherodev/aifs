@@ -279,6 +279,8 @@ lamq_rtr_fast(float *out, uchar *data, int rows, int cols, int nw, int rate,
 	}
 }
 
+#define LAMQ_MAXB 16
+
 static struct {
 	int inited;
 	int useavx2;
@@ -302,6 +304,24 @@ static struct {
 	float moexrot1[768];
 	float moeh[32][4096];
 	float moehrot[32][4096];
+	/* Batched prefill / MTP verify scratch (LAMQ_MAXB tokens). */
+	int bready;
+	float *bwr[LAMQ_MAXB];
+	float *bxnorm[LAMQ_MAXB], *bscnorm[LAMQ_MAXB], *bu[LAMQ_MAXB], *bxrot[LAMQ_MAXB];
+	float *bq[LAMQ_MAXB], *bk[LAMQ_MAXB], *bv[LAMQ_MAXB], *bgate[LAMQ_MAXB];
+	float *bdecay[LAMQ_MAXB], *bbeta[LAMQ_MAXB], *by[LAMQ_MAXB];
+	float *baq[LAMQ_MAXB], *battno[LAMQ_MAXB], *baqin[LAMQ_MAXB], *baiq[LAMQ_MAXB], *baiw[LAMQ_MAXB];
+	float *bdfh[LAMQ_MAXB];
+	float *bglog[LAMQ_MAXB], *blatx[LAMQ_MAXB], *blatxr[LAMQ_MAXB], *blatsum[LAMQ_MAXB];
+	float *bsh[LAMQ_MAXB], *btmp[LAMQ_MAXB];
+	float *beh[LAMQ_MAXB * 10], *behr[LAMQ_MAXB * 10];
+	int bsel[LAMQ_MAXB][32];
+	float bw[LAMQ_MAXB][32];
+	/* Grouped expert lists for batched RTR MoE. */
+	int beact[512], nbeact;
+	int behoff[512], behcnt[512];
+	int bepair_t[LAMQ_MAXB * 32], bepair_s[LAMQ_MAXB * 32];
+	float bepair_w[LAMQ_MAXB * 32];
 } lamq;
 
 static void
@@ -1611,6 +1631,898 @@ chmxfp4rows(float *out, Tensor *w, float *x, int r0, int r1)
 }
 #endif
 
+static void
+lamq_lm6_batch(float **outs, uchar *data, int rows, int cols, float **xrots, int nt,
+               float *cb, float (*cb2)[2], int r0, int r1)
+{
+	int rb = (cols * 3) >> 2;
+	ushort *sc = (ushort*)(data + (vlong)rows * rb);
+	int r, b0;
+
+	assert(nt <= LAMQ_MAXB);
+	if(nt == 1){
+		lamq_lm6_fast(outs[0], data, rows, cols, xrots[0], cb, cb2, r0, r1);
+		return;
+	}
+	/* Process 4 tokens per weight pass with direct local pointers and scalar registers. */
+	for(b0 = 0; b0 < nt; b0 += 4){
+		int bn = nt - b0;
+		if(bn > 4) bn = 4;
+		if(bn == 4){
+			float *x0 = xrots[b0], *x1 = xrots[b0 + 1], *x2 = xrots[b0 + 2], *x3 = xrots[b0 + 3];
+			float *o0 = outs[b0], *o1 = outs[b0 + 1], *o2 = outs[b0 + 2], *o3 = outs[b0 + 3];
+			for(r = r0; r < r1; r++){
+				uchar *rr = data + (vlong)r * rb;
+				float s = f16f(sc[r]);
+				float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+				int c = 0, j = 0;
+				for(; c + 4 <= rb; c += 3, j += 4){
+					u32int v;
+					float *p0, *p1;
+					float w0, w1, w2, w3;
+					memmove(&v, rr + c, 4);
+					p0 = cb2[v & 4095u]; p1 = cb2[(v >> 12) & 4095u];
+					w0 = p0[0]; w1 = p0[1]; w2 = p1[0]; w3 = p1[1];
+					a0 += w0 * x0[j] + w1 * x0[j + 1] + w2 * x0[j + 2] + w3 * x0[j + 3];
+					a1 += w0 * x1[j] + w1 * x1[j + 1] + w2 * x1[j + 2] + w3 * x1[j + 3];
+					a2 += w0 * x2[j] + w1 * x2[j + 1] + w2 * x2[j + 2] + w3 * x2[j + 3];
+					a3 += w0 * x3[j] + w1 * x3[j + 1] + w2 * x3[j + 2] + w3 * x3[j + 3];
+				}
+				for(; c < rb; c += 3, j += 4){
+					u32int v = (u32int)rr[c] | ((u32int)rr[c + 1] << 8) | ((u32int)rr[c + 2] << 16);
+					float w0 = cb[v & 63u], w1 = cb[(v >> 6) & 63u], w2 = cb[(v >> 12) & 63u], w3 = cb[(v >> 18) & 63u];
+					a0 += w0 * x0[j] + w1 * x0[j + 1] + w2 * x0[j + 2] + w3 * x0[j + 3];
+					a1 += w0 * x1[j] + w1 * x1[j + 1] + w2 * x1[j + 2] + w3 * x1[j + 3];
+					a2 += w0 * x2[j] + w1 * x2[j + 1] + w2 * x2[j + 2] + w3 * x2[j + 3];
+					a3 += w0 * x3[j] + w1 * x3[j + 1] + w2 * x3[j + 2] + w3 * x3[j + 3];
+				}
+				o0[r] = a0 * s; o1[r] = a1 * s; o2[r] = a2 * s; o3[r] = a3 * s;
+			}
+		} else {
+			int b;
+			float acc[4];
+			for(r = r0; r < r1; r++){
+				uchar *rr = data + (vlong)r * rb;
+				float s = f16f(sc[r]);
+				int c = 0, j = 0;
+				for(b = 0; b < bn; b++) acc[b] = 0.0f;
+				for(; c + 4 <= rb; c += 3, j += 4){
+					u32int v;
+					float *p0, *p1, w0, w1, w2, w3;
+					memmove(&v, rr + c, 4);
+					p0 = cb2[v & 4095u]; p1 = cb2[(v >> 12) & 4095u];
+					w0 = p0[0]; w1 = p0[1]; w2 = p1[0]; w3 = p1[1];
+					for(b = 0; b < bn; b++){
+						float *xb = xrots[b0 + b] + j;
+						acc[b] += w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3];
+					}
+				}
+				for(; c < rb; c += 3, j += 4){
+					u32int v = (u32int)rr[c] | ((u32int)rr[c + 1] << 8) | ((u32int)rr[c + 2] << 16);
+					float w0 = cb[v & 63u], w1 = cb[(v >> 6) & 63u], w2 = cb[(v >> 12) & 63u], w3 = cb[(v >> 18) & 63u];
+					for(b = 0; b < bn; b++){
+						float *xb = xrots[b0 + b] + j;
+						acc[b] += w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3];
+					}
+				}
+				for(b = 0; b < bn; b++) outs[b0 + b][r] = acc[b] * s;
+			}
+		}
+	}
+}
+
+static void
+lamq_q4g64_batch(float **outs, uchar *data, int rows, int cols, float **xs, int nt, int r0, int r1)
+{
+	int ng = cols >> 6;
+	int rb = cols >> 1;
+	ushort *sc = (ushort*)(data + (vlong)rows * rb);
+	ushort *bi = sc + (vlong)rows * ng;
+	int r, g, c, b0;
+
+	assert(nt <= LAMQ_MAXB);
+	if(nt == 1){
+#ifdef ARCH6
+		if(lamq.useavx2)
+			lamqq4g64_avx2(outs[0], data, rows, cols, xs[0], r0, r1);
+		else
+#endif
+			lamqq4g64rows(outs[0], data, rows, cols, xs[0], r0, r1);
+		return;
+	}
+	for(b0 = 0; b0 < nt; b0 += 4){
+		int bn = nt - b0;
+		if(bn > 4) bn = 4;
+		if(bn == 4){
+			float *x0 = xs[b0], *x1 = xs[b0 + 1], *x2 = xs[b0 + 2], *x3 = xs[b0 + 3];
+			float *o0 = outs[b0], *o1 = outs[b0 + 1], *o2 = outs[b0 + 2], *o3 = outs[b0 + 3];
+			for(r = r0; r < r1; r++){
+				uchar *rr = data + (vlong)r * rb;
+				ushort *sr = sc + (vlong)r * ng;
+				ushort *br = bi + (vlong)r * ng;
+				float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+				for(g = 0; g < ng; g++){
+					float s = bf16f(sr[g]), bias = bf16f(br[g]);
+					uchar *rg = rr + (g << 5);
+					int gc = g << 6;
+					float g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+					float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+					for(c = 0; c < 32; c++){
+						uchar byte = rg[c];
+						float w0 = (float)(byte & 15u), w1 = (float)(byte >> 4);
+						int j = gc + c * 2;
+						g0 += w0 * x0[j] + w1 * x0[j + 1]; s0 += x0[j] + x0[j + 1];
+						g1 += w0 * x1[j] + w1 * x1[j + 1]; s1 += x1[j] + x1[j + 1];
+						g2 += w0 * x2[j] + w1 * x2[j + 1]; s2 += x2[j] + x2[j + 1];
+						g3 += w0 * x3[j] + w1 * x3[j + 1]; s3 += x3[j] + x3[j + 1];
+					}
+					a0 += g0 * s + s0 * bias; a1 += g1 * s + s1 * bias;
+					a2 += g2 * s + s2 * bias; a3 += g3 * s + s3 * bias;
+				}
+				o0[r] = a0; o1[r] = a1; o2[r] = a2; o3[r] = a3;
+			}
+		} else {
+			int b;
+			float acc[4], gs[4], xsum[4];
+			for(r = r0; r < r1; r++){
+				uchar *rr = data + (vlong)r * rb;
+				ushort *sr = sc + (vlong)r * ng;
+				ushort *br = bi + (vlong)r * ng;
+				for(b = 0; b < bn; b++) acc[b] = 0.0f;
+				for(g = 0; g < ng; g++){
+					float s = bf16f(sr[g]), bias = bf16f(br[g]);
+					uchar *rg = rr + (g << 5);
+					int gc = g << 6;
+					for(b = 0; b < bn; b++) { gs[b] = 0.0f; xsum[b] = 0.0f; }
+					for(c = 0; c < 32; c++){
+						uchar byte = rg[c];
+						float w0 = (float)(byte & 15u), w1 = (float)(byte >> 4);
+						int j = gc + c * 2;
+						for(b = 0; b < bn; b++){
+							float xv0 = xs[b0 + b][j], xv1 = xs[b0 + b][j + 1];
+							gs[b] += w0 * xv0 + w1 * xv1;
+							xsum[b] += xv0 + xv1;
+						}
+					}
+					for(b = 0; b < bn; b++) acc[b] += gs[b] * s + xsum[b] * bias;
+				}
+				for(b = 0; b < bn; b++) outs[b0 + b][r] = acc[b];
+			}
+		}
+	}
+}
+
+static void
+lamq_rtr_batch(float **outs, uchar *data, int rows, int cols, int nw, int rate,
+               float **xrots, int nt, float *cb, int r0, int r1)
+{
+	static const int kseqs[7][4] = {
+		{ 1, 1, 1, 1 },
+		{ 1, 1, 1, 2 },
+		{ 1, 2, 1, 2 },
+		{ 1, 2, 2, 2 },
+		{ 2, 2, 2, 2 },
+		{ 2, 2, 2, 3 },
+		{ 2, 3, 2, 3 },
+	};
+	const int *kseq = kseqs[rate];
+	int ksum = kseq[0] + kseq[1] + kseq[2] + kseq[3];
+	int s0 = kseq[1] + kseq[2] + kseq[3], s1 = kseq[2] + kseq[3], s2 = kseq[3];
+	int total = nw * 32;
+	vlong rb = (vlong)nw * 4;
+	ushort *sc = (ushort*)(data + (vlong)rows * rb);
+	int r, b;
+	float acc[LAMQ_MAXB];
+
+	assert(nt <= LAMQ_MAXB);
+	if(nt == 1){
+		lamq_rtr_fast(outs[0], data, rows, cols, nw, rate, xrots[0], cb, r0, r1);
+		return;
+	}
+	if(nt == 2){
+		float *x0 = xrots[0], *x1 = xrots[1], *o0 = outs[0], *o1 = outs[1];
+		for(r = r0; r < r1; r++){
+			uchar *p = data + (vlong)r * rb;
+			float scale = f16f(sc[r]), a0 = 0.0f, a1 = 0.0f;
+			int bit = total, j = 0;
+			for(; j < cols && bit > total - 64; j += 4){
+				int s;
+				for(s = 0; s < 4; s++){
+					int wi, sh; u32int *w = (u32int*)p; u32int w0, w1; float wv;
+					bit -= kseq[s]; wi = bit >> 5; sh = bit & 31;
+					w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
+					wv = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
+					a0 += wv * x0[j + s]; a1 += wv * x1[j + s];
+				}
+			}
+			for(; j + 3 < cols && bit >= ksum + 64; j += 4){
+				int lo = bit - ksum; uvlong v;
+				float w0, w1, w2, w3;
+				memmove(&v, p + (lo >> 3), 8); v >>= (lo & 7);
+				w0 = cb[(v >> s0) & 0xfffu]; w1 = cb[(v >> s1) & 0xfffu];
+				w2 = cb[(v >> s2) & 0xfffu]; w3 = cb[v & 0xfffu];
+				a0 += w0 * x0[j] + w1 * x0[j + 1] + w2 * x0[j + 2] + w3 * x0[j + 3];
+				a1 += w0 * x1[j] + w1 * x1[j + 1] + w2 * x1[j + 2] + w3 * x1[j + 3];
+				bit = lo;
+			}
+			for(; j < cols; j += 4){
+				int s;
+				for(s = 0; s < 4; s++){
+					int wi, sh; u32int *w = (u32int*)p; u32int w0, w1; float wv;
+					bit -= kseq[s]; wi = bit >> 5; sh = bit & 31;
+					w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
+					wv = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
+					a0 += wv * x0[j + s]; a1 += wv * x1[j + s];
+				}
+			}
+			o0[r] = a0 * scale; o1[r] = a1 * scale;
+		}
+		return;
+	}
+	for(r = r0; r < r1; r++){
+		uchar *p = data + (vlong)r * rb;
+		float scale = f16f(sc[r]);
+		int bit = total, j = 0;
+
+		for(b = 0; b < nt; b++)
+			acc[b] = 0.0f;
+		for(; j < cols && bit > total - 64; j += 4){
+			int s;
+			for(s = 0; s < 4; s++){
+				int wi, sh;
+				u32int *w = (u32int*)p;
+				u32int w0, w1;
+				float wv;
+				bit -= kseq[s];
+				wi = bit >> 5; sh = bit & 31;
+				w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
+				wv = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
+				for(b = 0; b < nt; b++)
+					acc[b] += wv * xrots[b][j + s];
+			}
+		}
+		for(; j + 3 < cols && bit >= ksum + 64; j += 4){
+			int lo = bit - ksum;
+			int boff = lo >> 3, bsh = lo & 7;
+			uvlong v;
+			float w0, w1, w2, w3;
+			memmove(&v, p + boff, 8);
+			v >>= bsh;
+			w0 = cb[(v >> s0) & 0xfffu];
+			w1 = cb[(v >> s1) & 0xfffu];
+			w2 = cb[(v >> s2) & 0xfffu];
+			w3 = cb[v & 0xfffu];
+			for(b = 0; b < nt; b++){
+				float *xb = xrots[b] + j;
+				acc[b] += w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3];
+			}
+			bit = lo;
+		}
+		for(; j < cols; j += 4){
+			int s;
+			for(s = 0; s < 4; s++){
+				int wi, sh;
+				u32int *w = (u32int*)p;
+				u32int w0, w1;
+				float wv;
+				bit -= kseq[s];
+				wi = bit >> 5; sh = bit & 31;
+				w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
+				wv = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
+				for(b = 0; b < nt; b++)
+					acc[b] += wv * xrots[b][j + s];
+			}
+		}
+		for(b = 0; b < nt; b++)
+			outs[b][r] = acc[b] * scale;
+	}
+}
+
+static void
+lamq_dense_batch(float **outs, Tensor *w, float **xs, int nt, int r0, int r1)
+{
+	int r, c, b, cols = w->cols;
+	float acc[LAMQ_MAXB];
+
+	assert(nt <= LAMQ_MAXB);
+	if(w->kind == BF16){
+		ushort *wd = (ushort*)w->data;
+		for(r = r0; r < r1; r++){
+			ushort *wr = wd + (vlong)r * cols;
+			for(b = 0; b < nt; b++)
+				acc[b] = 0.0f;
+			for(c = 0; c < cols; c++){
+				float wv = bf16f(wr[c]);
+				for(b = 0; b < nt; b++)
+					acc[b] += wv * xs[b][c];
+			}
+			for(b = 0; b < nt; b++)
+				outs[b][r] = acc[b];
+		}
+	} else if(w->kind == F32){
+		float *wd = (float*)w->data;
+		for(r = r0; r < r1; r++){
+			float *wr = wd + (vlong)r * cols;
+			for(b = 0; b < nt; b++)
+				acc[b] = 0.0f;
+			for(c = 0; c < cols; c++){
+				float wv = wr[c];
+				for(b = 0; b < nt; b++)
+					acc[b] += wv * xs[b][c];
+			}
+			for(b = 0; b < nt; b++)
+				outs[b][r] = acc[b];
+		}
+	} else {
+		sysfatal("lamq_dense_batch: unsupported kind %d", w->kind);
+	}
+}
+
+static void
+lamqbatchbufinit(AI *ai)
+{
+	int d = (int)ai->dmodel, nres = (int)ai->nresiduals;
+	int qdim = (int)(ai->gdp_nqkheads * ai->gdp_dk);
+	int kdim = qdim * (int)ai->gdp_nhouseholder;
+	int vdim = (int)(ai->gdp_nvheads * ai->gdp_dv * ai->gdp_nhouseholder);
+	int gdim = (int)(ai->gdp_nvheads * ai->gdp_dv);
+	int adim = (int)(ai->nheads * ai->dhead);
+	int dff = (int)ai->dff, lat = (int)ai->moe_latentdim, edff = (int)ai->moe_dff;
+	int ne = (int)ai->nexperts, topk = (int)ai->nexperts_used;
+	int b;
+
+	if(lamq.bready)
+		return;
+	lock(&lamq.slk);
+	if(lamq.bready){
+		unlock(&lamq.slk);
+		return;
+	}
+	for(b = 0; b < LAMQ_MAXB; b++){
+		lamq.bwr[b] = calloc((ulong)nres * d, sizeof(float));
+		lamq.bxnorm[b] = calloc((ulong)d, sizeof(float));
+		lamq.bscnorm[b] = calloc((ulong)d, sizeof(float));
+		lamq.bu[b] = calloc((ulong)d, sizeof(float));
+		lamq.bxrot[b] = calloc(4096, sizeof(float));
+		lamq.bq[b] = calloc((ulong)qdim, sizeof(float));
+		lamq.bk[b] = calloc((ulong)kdim, sizeof(float));
+		lamq.bv[b] = calloc((ulong)vdim, sizeof(float));
+		lamq.bgate[b] = calloc((ulong)gdim, sizeof(float));
+		lamq.bdecay[b] = calloc((ulong)ai->gdp_nvheads, sizeof(float));
+		lamq.bbeta[b] = calloc((ulong)(ai->gdp_nvheads * ai->gdp_nhouseholder), sizeof(float));
+		lamq.by[b] = calloc((ulong)gdim, sizeof(float));
+		lamq.baq[b] = calloc((ulong)adim, sizeof(float));
+		lamq.battno[b] = calloc((ulong)adim, sizeof(float));
+		lamq.baqin[b] = calloc((ulong)ai->dmodel, sizeof(float));
+		lamq.baiq[b] = calloc((ulong)(ai->dsa_nheads * ai->dsa_dhead), sizeof(float));
+		lamq.baiw[b] = calloc((ulong)ai->dsa_nheads, sizeof(float));
+		lamq.bdfh[b] = calloc((ulong)dff, sizeof(float));
+		lamq.bglog[b] = calloc((ulong)ne, sizeof(float));
+		lamq.blatx[b] = calloc((ulong)lat, sizeof(float));
+		lamq.blatxr[b] = calloc((ulong)lat, sizeof(float));
+		lamq.blatsum[b] = calloc((ulong)lat, sizeof(float));
+		lamq.bsh[b] = calloc((ulong)ai->shared_dff, sizeof(float));
+		lamq.btmp[b] = calloc((ulong)d, sizeof(float));
+		assert(lamq.bwr[b] != nil && lamq.bdfh[b] != nil && lamq.bxrot[b] != nil);
+	}
+	for(b = 0; b < LAMQ_MAXB * topk; b++){
+		lamq.beh[b] = calloc((ulong)edff, sizeof(float));
+		lamq.behr[b] = calloc((ulong)edff, sizeof(float));
+		assert(lamq.beh[b] != nil && lamq.behr[b] != nil);
+	}
+	lamq.bready = 1;
+	unlock(&lamq.slk);
+}
+
+static void
+lamqgemvbatchpar(float **outs, Tensor *w, float **xs, int nt, int tid, int nactive, int *sense, uvlong *syncslot)
+{
+	int r0, r1, b;
+
+	if(w->kind == LM6){
+		float *signs = lamqgetsigns(w->seed, w->cols);
+		for(b = tid; b < nt; b += nactive)
+			lamqrhtfwd(lamq.bxrot[b], xs[b], signs, w->cols);
+		barriersync(tid, nactive, sense, nil, syncslot);
+		chrowslice(w->rows, 1, tid, nactive, &r0, &r1);
+		if(r0 < r1)
+			lamq_lm6_batch(outs, (uchar*)w->data, w->rows, w->cols, lamq.bxrot, nt, lamq.cblm6, lamq.cblm6_2, r0, r1);
+		return;
+	}
+	chrowslice(w->rows, 1, tid, nactive, &r0, &r1);
+	if(r0 >= r1)
+		return;
+	if(w->kind == Q4_G64)
+		lamq_q4g64_batch(outs, (uchar*)w->data, w->rows, w->cols, xs, nt, r0, r1);
+	else
+		lamq_dense_batch(outs, w, xs, nt, r0, r1);
+}
+
+static void
+lamqbatchpar(int tid, int nactive, int *sense)
+{
+	AISession *s = cw.s;
+	AI *ai = s->ai;
+	int d = (int)ai->dmodel, nres = (int)ai->nresiduals;
+	int nv = (int)ai->gdp_nvheads, dk = (int)ai->gdp_dk, dv = (int)ai->gdp_dv;
+	int nh = (int)ai->gdp_nhouseholder, K = (int)ai->gdp_convk;
+	int qdim = (int)(ai->gdp_nqkheads * dk), kdim = qdim * nh, vdim = nv * dv * nh;
+	int cdim = qdim + kdim + vdim;
+	int nheads = (int)ai->nheads, dhead = (int)ai->dhead;
+	int ne = (int)ai->nexperts, topk = (int)ai->nexperts_used;
+	int lat = (int)ai->moe_latentdim, edff = (int)ai->moe_dff, sdff = (int)ai->shared_dff;
+	float qscale = 1.0f / sqrtf((float)dk);
+	float attscale = 1.0f / sqrtf((float)dhead);
+	ThreadMetric *m = &pool.metrics[tid];
+	int base, nt, t, l, k, h, r, c, j, i;
+	vlong w0, w1;
+	uvlong tc;
+
+	for(base = 0; base < cw.ntokens; base += LAMQ_MAXB){
+		nt = cw.ntokens - base;
+		if(nt > LAMQ_MAXB)
+			nt = LAMQ_MAXB;
+
+		w0 = wallstart(tid);
+		if(tid == 0){
+			for(t = 0; t < nt; t++){
+				u32int tok = cw.tokens[base + t];
+				Tensor erow = tensorsliceoffset(&ai->tokenembeddingtable, (vlong)tok * d, d);
+				tensorcopyf32(lamq.bu[t], erow.data, erow.kind, d);
+				for(k = 0; k < nres; k++)
+					memmove(lamq.bwr[t] + (vlong)k * d, lamq.bu[t], (ulong)d * sizeof(float));
+			}
+		}
+		barriersync(tid, nactive, sense, nil, &m->syncnormred);
+		if(tid == 0){
+			pool.wall.embed += nsec() - w0;
+			pool.wall.bytes_embed += (vlong)nt * tensorbytes(ai->tokenembeddingtable.kind, 1, d);
+		}
+
+		for(l = 0; l < (int)ai->nlayers; l++){
+			LayerWeights *lw = &ai->layers[l];
+			w0 = wallstart(tid);
+			for(t = tid; t < nt; t += nactive){
+				if(lw->is_moe){
+					chwrread(lamq.bscnorm[t], lamq.bwr[t], &lw->lat_reader, nres, d);
+					chrmsnorm(lamq.bscnorm[t], lamq.bscnorm[t], &lw->lat_prenorm, d, ai->rmsnormε);
+				}
+				if(lw->type != LAYER_DENSE_FFN){
+					chwrread(lamq.bxnorm[t], lamq.bwr[t], &lw->wr_aread, nres, d);
+					chrmsnorm(lamq.bxnorm[t], lamq.bxnorm[t], &lw->rmsattweight, d, ai->rmsnormε);
+				}
+			}
+			barriersync(tid, nactive, sense, nil, &m->syncnorm);
+			if(tid == 0){
+				pool.wall.norm += nsec() - w0;
+				if(lw->is_moe) pool.wall.bytes_norm += tbytes(&lw->lat_prenorm);
+				if(lw->type != LAYER_DENSE_FFN) pool.wall.bytes_norm += tbytes(&lw->rmsattweight);
+			}
+
+			if(lw->type == LAYER_LINEAR_ATTN){
+				int gidx = ai->ch_gdpidx[l];
+				float *cs = s->ch_gdpconv + (vlong)gidx * cdim * (K - 1);
+				float *st = s->ch_gdpstate + (vlong)gidx * nv * dv * dk;
+
+				w0 = wallstart(tid);
+				cycles(&tc);
+				lamqgemvbatchpar(lamq.bq, &lw->gdp_wq, lamq.bxnorm, nt, tid, nactive, sense, &m->syncgdnproj);
+				barriersync(tid, nactive, sense, nil, &m->syncgdnproj);
+				lamqgemvbatchpar(lamq.bk, &lw->gdp_wk, lamq.bxnorm, nt, tid, nactive, sense, &m->syncgdnproj);
+				barriersync(tid, nactive, sense, nil, &m->syncgdnproj);
+				lamqgemvbatchpar(lamq.bv, &lw->gdp_wv, lamq.bxnorm, nt, tid, nactive, sense, &m->syncgdnproj);
+				barriersync(tid, nactive, sense, nil, &m->syncgdnproj);
+				lamqgemvbatchpar(lamq.bgate, &lw->gdp_wogate, lamq.bxnorm, nt, tid, nactive, sense, &m->syncgdnproj);
+				barriersync(tid, nactive, sense, nil, &m->syncgdnproj);
+				lamqgemvbatchpar(lamq.bdecay, &lw->gdp_wdecay, lamq.bxnorm, nt, tid, nactive, sense, &m->syncgdnproj);
+				lamqgemvbatchpar(lamq.bbeta, &lw->gdp_wbeta, lamq.bxnorm, nt, tid, nactive, sense, &m->syncgdnproj);
+				cycleadd(&m->cyclesgdnproj, tc);
+				barriersync(tid, nactive, sense, nil, &m->syncgdnproj);
+				if(tid == 0){
+					w1 = nsec();
+					pool.wall.gdn_proj += w1 - w0;
+					pool.wall.bytes_gdn_proj += tbytes(&lw->gdp_wq) + tbytes(&lw->gdp_wk) + tbytes(&lw->gdp_wv) +
+						tbytes(&lw->gdp_wogate) + tbytes(&lw->gdp_wdecay) + tbytes(&lw->gdp_wbeta);
+					w0 = w1;
+				}
+				cycles(&tc);
+				for(t = 0; t < nt; t++){
+					chconv1dpar(lamq.bq[t], cs, &lw->gdp_qconv, qdim, K, tid, nactive);
+					chconv1dpar(lamq.bk[t], cs + (vlong)qdim * (K - 1), &lw->gdp_kconv, kdim, K, tid, nactive);
+					chconv1dpar(lamq.bv[t], cs + (vlong)(qdim + kdim) * (K - 1), &lw->gdp_vconv, vdim, K, tid, nactive);
+					for(h = tid; h < nv; h += nactive){
+						float *S = st + (vlong)h * dv * dk;
+						float alog = chload1(&lw->gdp_alog, h);
+						float dtb = chload1(&lw->gdp_dtbias, h);
+						float logdec = -expf(alog) * chsoftplus(lamq.bdecay[t][h] + dtb);
+						float dec0 = expf(logdec);
+						float *qh = lamq.bq[t] + (vlong)h * dk;
+						float qn = 0.0f, ss = 0.0f, inv;
+						float *yh, *gh;
+						for(c = 0; c < dk; c++) qn += qh[c] * qh[c];
+						qn = qscale / sqrtf(qn + 1e-6f);
+						for(j = 0; j < nh; j++){
+							float *kj = lamq.bk[t] + ((vlong)h * nh + j) * dk;
+							float *vj = lamq.bv[t] + ((vlong)h * nh + j) * dv;
+							float beta = chsig(lamq.bbeta[t][h * nh + j]);
+							float kn = 0.0f;
+							for(c = 0; c < dk; c++) kn += kj[c] * kj[c];
+							kn = 1.0f / sqrtf(kn + 1e-6f);
+							if(j == 0)
+								for(r = 0; r < dv * dk; r++) S[r] *= dec0;
+							for(r = 0; r < dv; r++){
+								float *Sr = S + (vlong)r * dk;
+								float dot = 0.0f, vp;
+								for(c = 0; c < dk; c++) dot += Sr[c] * (kj[c] * kn);
+								vp = vj[r] - dot;
+								for(c = 0; c < dk; c++) Sr[c] += beta * vp * (kj[c] * kn);
+							}
+						}
+						yh = lamq.by[t] + h * dv;
+						gh = lamq.bgate[t] + h * dv;
+						for(r = 0; r < dv; r++){
+							float *Sr = S + (vlong)r * dk;
+							float acc = 0.0f;
+							for(c = 0; c < dk; c++) acc += Sr[c] * (qh[c] * qn);
+							yh[r] = acc * chsilu(gh[r]);
+							ss += yh[r] * yh[r];
+						}
+						inv = 1.0f / sqrtf(ss / (float)dv + ai->rmsnormε);
+						for(r = 0; r < dv; r++)
+							yh[r] = yh[r] * inv * chload1(&lw->gdp_onorm, h * dv + r);
+					}
+					barriersync(tid, nactive, sense, nil, &m->syncgdnrec);
+				}
+				cycleadd(&m->cyclesgdnrec, tc);
+				if(tid == 0){
+					w1 = nsec();
+					pool.wall.gdn_rec += w1 - w0;
+					pool.wall.bytes_gdn_rec += (vlong)nt * (tbytes(&lw->gdp_alog) + tbytes(&lw->gdp_dtbias) + tbytes(&lw->gdp_onorm));
+					pool.wall.bytes_gdn_rec_state += (vlong)nt * nv * dv * dk * 2 * sizeof(float);
+					w0 = w1;
+				}
+				cycles(&tc);
+				lamqgemvbatchpar(lamq.bu, &lw->gdp_wo, lamq.by, nt, tid, nactive, sense, &m->syncgdnproj);
+				cycleadd(&m->cyclesgdnout, tc);
+				barriersync(tid, nactive, sense, nil, &m->syncgdnproj);
+				if(tid == 0){
+					pool.wall.gdn_out += nsec() - w0;
+					pool.wall.bytes_gdn_out += tbytes(&lw->gdp_wo);
+					for(t = 0; t < nt; t++)
+						chwrwrite(lamq.bwr[t], lamq.bu[t], &lw->wr_awrite, &lw->wr_aretain, nres, d);
+				}
+				barriersync(tid, nactive, sense, nil, &m->syncnormred);
+			} else if(lw->type == LAYER_FULL_ATTN){
+				int fidx = ai->ch_fullidx[l];
+				int sl = s->ch_capseq;
+				float *kbase = s->ch_kcache + (vlong)fidx * sl * dhead;
+				float *vbase = s->ch_vcache + (vlong)fidx * sl * dhead;
+				float *ibase = s->ch_idxcache + (vlong)fidx * sl * ai->dsa_dhead;
+				int idxh = (int)ai->dsa_nheads, idxd = (int)ai->dsa_dhead;
+				float *kcarr[LAMQ_MAXB], *vcarr[LAMQ_MAXB], *ikarr[LAMQ_MAXB];
+
+				for(t = 0; t < nt; t++){
+					u32int pos = cw.startpos + (u32int)(base + t);
+					kcarr[t] = kbase + (vlong)pos * dhead;
+					vcarr[t] = vbase + (vlong)pos * dhead;
+					ikarr[t] = ibase + (vlong)pos * idxd;
+				}
+				w0 = wallstart(tid);
+				cycles(&tc);
+				lamqgemvbatchpar(lamq.baq, &lw->wq, lamq.bxnorm, nt, tid, nactive, sense, &m->syncproj);
+				barriersync(tid, nactive, sense, nil, &m->syncproj);
+				lamqgemvbatchpar(kcarr, &lw->wk, lamq.bxnorm, nt, tid, nactive, sense, &m->syncproj);
+				lamqgemvbatchpar(vcarr, &lw->wv, lamq.bxnorm, nt, tid, nactive, sense, &m->syncproj);
+				barriersync(tid, nactive, sense, nil, &m->syncproj);
+				for(t = tid; t < nt; t += nactive)
+					chlayernorm(lamq.baqin[t], lamq.bxnorm[t], &lw->dsa_qinw, &lw->dsa_qinb, d, ai->dsa_normeps);
+				barriersync(tid, nactive, sense, nil, &m->syncproj);
+				lamqgemvbatchpar(lamq.baiq, &lw->dsa_wqb, lamq.baqin, nt, tid, nactive, sense, &m->syncproj);
+				lamqgemvbatchpar(lamq.baiw, &lw->dsa_wproj, lamq.bxnorm, nt, tid, nactive, sense, &m->syncproj);
+				lamqgemvbatchpar(ikarr, &lw->dsa_wk, lamq.bxnorm, nt, tid, nactive, sense, &m->syncproj);
+				barriersync(tid, nactive, sense, nil, &m->syncproj);
+				if(tid == 0){
+					for(t = 0; t < nt; t++)
+						chlayernorm(ikarr[t], ikarr[t], &lw->dsa_knormw, &lw->dsa_knormb, idxd, ai->dsa_normeps);
+					w1 = nsec();
+					pool.wall.qkv += w1 - w0;
+					pool.wall.bytes_qkv += tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) +
+						tbytes(&lw->dsa_wqb) + tbytes(&lw->dsa_wproj) + tbytes(&lw->dsa_wk);
+					w0 = w1;
+				}
+				barriersync(tid, nactive, sense, nil, &m->syncproj);
+				cycles(&tc);
+				for(t = 0; t < nt; t++){
+					int pos = (int)cw.startpos + base + t;
+					int len = pos + 1;
+					int topm = (int)ai->dsa_topk;
+					if(topm > len) topm = len;
+					if(len > topm){
+						for(j = tid; j < len; j += nactive){
+							float *ikj = ibase + (vlong)j * idxd;
+							float sc = 0.0f;
+							for(h = 0; h < idxh; h++){
+								float *iqh = lamq.baiq[t] + h * idxd;
+								float dot = 0.0f;
+								for(c = 0; c < idxd; c++) dot += iqh[c] * ikj[c];
+								if(dot > 0.0f) sc += lamq.baiw[t][h] * dot;
+							}
+							cw.asc[j] = sc;
+						}
+						barriersync(tid, nactive, sense, nil, &m->syncattncore);
+						if(tid == 0){
+							for(i = 0; i < topm; i++){
+								float bv = -1e30f;
+								int bi = 0;
+								for(j = 0; j < len; j++){
+									if(cw.asc[j] > bv){ bv = cw.asc[j]; bi = j; }
+								}
+								cw.asel[i] = bi;
+								cw.asc[bi] = -1e30f;
+							}
+						}
+						barriersync(tid, nactive, sense, nil, &m->syncattncore);
+					}
+					for(h = tid; h < nheads; h += nactive){
+						float *qh = lamq.baq[t] + h * dhead;
+						float *oh = lamq.battno[t] + h * dhead;
+						float maxs = -1e30f, sum = 0.0f;
+						int idx;
+						for(c = 0; c < dhead; c++) oh[c] = 0.0f;
+						for(i = 0; i < topm; i++){
+							float *kj, *vj, dot = 0.0f, p, sc;
+							idx = (len > topm) ? cw.asel[i] : i;
+							kj = kbase + (vlong)idx * dhead;
+							vj = vbase + (vlong)idx * dhead;
+							for(c = 0; c < dhead; c++) dot += qh[c] * kj[c];
+							sc = dot * attscale;
+							if(sc > maxs){
+								float corr = expf(maxs - sc);
+								sum *= corr;
+								for(c = 0; c < dhead; c++) oh[c] *= corr;
+								maxs = sc;
+							}
+							p = expf(sc - maxs);
+							sum += p;
+							for(c = 0; c < dhead; c++) oh[c] += p * vj[c];
+						}
+						if(sum > 0.0f){
+							float inv = 1.0f / sum;
+							for(c = 0; c < dhead; c++) oh[c] *= inv;
+						}
+					}
+					barriersync(tid, nactive, sense, nil, &m->syncattncore);
+				}
+				cycleadd(&m->cyclesattn, tc);
+				if(tid == 0){
+					w1 = nsec();
+					pool.wall.attn += w1 - w0;
+					w0 = w1;
+				}
+				cycles(&tc);
+				lamqgemvbatchpar(lamq.bu, &lw->wo, lamq.battno, nt, tid, nactive, sense, &m->syncattncore);
+				cycleadd(&m->cycleswo, tc);
+				barriersync(tid, nactive, sense, nil, &m->syncattncore);
+				if(tid == 0){
+					pool.wall.wo += nsec() - w0;
+					pool.wall.bytes_wo += tbytes(&lw->wo);
+					for(t = 0; t < nt; t++)
+						chwrwrite(lamq.bwr[t], lamq.bu[t], &lw->wr_awrite, &lw->wr_aretain, nres, d);
+				}
+				barriersync(tid, nactive, sense, nil, &m->syncnormred);
+			}
+
+			if(lw->is_moe || lw->type == LAYER_DENSE_FFN){
+				w0 = wallstart(tid);
+				for(t = tid; t < nt; t += nactive){
+					chwrread(lamq.bxnorm[t], lamq.bwr[t], &lw->wr_fread, nres, d);
+					chrmsnorm(lamq.bxnorm[t], lamq.bxnorm[t], &lw->rmsffnweight, d, ai->rmsnormε);
+				}
+				barriersync(tid, nactive, sense, nil, &m->syncnorm);
+				if(tid == 0){
+					pool.wall.norm += nsec() - w0;
+					pool.wall.bytes_norm += tbytes(&lw->rmsffnweight);
+					w0 = nsec();
+				}
+
+				if(lw->is_moe){
+					vlong ebytes = 0;
+					cycles(&tc);
+					lamqgemvbatchpar(lamq.bglog, &lw->gate, lamq.bscnorm, nt, tid, nactive, sense, &m->syncrouter);
+					lamqgemvbatchpar(lamq.blatx, &lw->lat_down, lamq.bscnorm, nt, tid, nactive, sense, &m->syncrouter);
+					lamqgemvbatchpar(lamq.bsh, &lw->shr_w1, lamq.bxnorm, nt, tid, nactive, sense, &m->syncrouter);
+					cycleadd(&m->cyclesrouter, tc);
+					barriersync(tid, nactive, sense, nil, &m->syncrouter);
+					if(tid == 0){
+						int nact = 0, ppos = 0;
+						for(t = 0; t < nt; t++){
+							float wsum = 0.0f;
+							for(i = 0; i < ne; i++)
+								cw.msig[i] = chsig(lamq.bglog[t][i]);
+							for(i = 0; i < topk; i++){
+								float bv = -1e30f;
+								int bi = 0;
+								for(j = 0; j < ne; j++){
+									float key = cw.msig[j] + chload1(&lw->lat_biases, j);
+									int used = 0;
+									for(k = 0; k < i; k++){
+										if(lamq.bsel[t][k] == j){ used = 1; break; }
+									}
+									if(!used && key > bv){ bv = key; bi = j; }
+								}
+								lamq.bsel[t][i] = bi;
+								lamq.bw[t][i] = cw.msig[bi];
+								wsum += lamq.bw[t][i];
+							}
+							for(i = 0; i < topk; i++)
+								lamq.bw[t][i] = (lamq.bw[t][i] / wsum) * ai->moe_routedscale;
+							lamqrhtfwd(lamq.blatxr[t], lamq.blatx[t], lamq.rtrsigns768, lat);
+							chclampedrelu2(lamq.bsh[t], sdff, ai->sqreluclamp);
+						}
+						/* Group token-expert pairs by unique expert id so each RTR expert is read ONCE! */
+						memset(lamq.behcnt, 0, (ulong)ne * sizeof(int));
+						for(t = 0; t < nt; t++)
+							for(i = 0; i < topk; i++)
+								lamq.behcnt[lamq.bsel[t][i]]++;
+						for(i = 0; i < ne; i++){
+							if(lamq.behcnt[i] > 0){
+								lamq.beact[nact++] = i;
+								lamq.behoff[i] = ppos;
+								ppos += lamq.behcnt[i];
+								lamq.behcnt[i] = 0;
+							}
+						}
+						lamq.nbeact = nact;
+						for(t = 0; t < nt; t++){
+							for(i = 0; i < topk; i++){
+								int eid = lamq.bsel[t][i];
+								int dst = lamq.behoff[eid] + lamq.behcnt[eid]++;
+								lamq.bepair_t[dst] = t;
+								lamq.bepair_s[dst] = i;
+								lamq.bepair_w[dst] = lamq.bw[t][i];
+							}
+						}
+						w1 = nsec();
+						pool.wall.router += w1 - w0;
+						pool.wall.bytes_router += tbytes(&lw->gate) + tbytes(&lw->lat_down) + tbytes(&lw->shr_w1) + tbytes(&lw->lat_biases);
+						w0 = w1;
+					}
+					barriersync(tid, nactive, sense, nil, &m->syncrouter);
+
+					cycles(&tc);
+					for(t = tid; t < nt; t += nactive)
+						memset(lamq.blatsum[t], 0, (ulong)lat * sizeof(float));
+					barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+
+					/* Parallel across active unique experts: each expert read ONCE for all tokens hitting it! */
+					for(i = tid; i < lamq.nbeact; i += nactive){
+						int eid = lamq.beact[i];
+						int off = lamq.behoff[eid];
+						int cnt = lamq.behcnt[eid];
+						Tensor *w1t = &lw->mxw1[eid];
+						Tensor *w2t = &lw->mxw2[eid];
+						int rate = w1t->kind - RTR1;
+						int nw1 = lamq.rtrnwords[rate];
+						int nw2 = (nw1 * 16) / 3;
+						float *x1p[LAMQ_MAXB], *h1p[LAMQ_MAXB], *h2p[LAMQ_MAXB], *o2p[LAMQ_MAXB];
+						int p;
+						for(p = 0; p < cnt; p++){
+							int tp = lamq.bepair_t[off + p];
+							int sp = lamq.bepair_s[off + p];
+							int slot = tp * topk + sp;
+							x1p[p] = lamq.blatxr[tp];
+							h1p[p] = lamq.beh[slot];
+							h2p[p] = lamq.behr[slot];
+							o2p[p] = lamq.beh[slot];
+						}
+						lamq_rtr_batch(h1p, (uchar*)w1t->data, edff, lat, nw1, rate, x1p, cnt, lamq.cbrtr, 0, edff);
+						for(p = 0; p < cnt; p++){
+							chclampedrelu2(h1p[p], edff, ai->sqreluclamp);
+							lamqrhtfwd(h2p[p], h1p[p], lamq.rtrsigns4096, edff);
+						}
+						lamq_rtr_batch(o2p, (uchar*)w2t->data, lat, edff, nw2, rate, h2p, cnt, lamq.cbrtr, 0, lat);
+					}
+					lamqgemvbatchpar(lamq.btmp, &lw->shr_w2, lamq.bsh, nt, tid, nactive, sense, &m->syncswiglu);
+					cycleadd(&m->cyclesswiglu, tc);
+					barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+					if(tid == 0){
+						for(i = 0; i < lamq.nbeact; i++){
+							int eid = lamq.beact[i];
+							ebytes += tbytes(&lw->mxw1[eid]) + tbytes(&lw->mxw2[eid]);
+						}
+						for(i = 0; i < lamq.nbeact; i++){
+							int eid = lamq.beact[i];
+							int off = lamq.behoff[eid];
+							int cnt = lamq.behcnt[eid];
+							int p;
+							for(p = 0; p < cnt; p++){
+								int tp = lamq.bepair_t[off + p];
+								int sp = lamq.bepair_s[off + p];
+								float wi = lamq.bepair_w[off + p];
+								float *src = lamq.beh[tp * topk + sp];
+								float *dst = lamq.blatsum[tp];
+								for(j = 0; j < lat; j++)
+									dst[j] += wi * src[j];
+							}
+						}
+						for(t = 0; t < nt; t++)
+							chrmsnorm(lamq.blatsum[t], lamq.blatsum[t], &lw->lat_norm, lat, ai->rmsnormε);
+						w1 = nsec();
+						pool.wall.w13 += w1 - w0;
+						pool.wall.bytes_w13 += ebytes + tbytes(&lw->shr_w2);
+						w0 = w1;
+					}
+					barriersync(tid, nactive, sense, nil, &m->syncffn);
+					cycles(&tc);
+					lamqgemvbatchpar(lamq.bu, &lw->lat_up, lamq.blatsum, nt, tid, nactive, sense, &m->syncffn);
+					barriersync(tid, nactive, sense, nil, &m->syncffn);
+					cycleadd(&m->cyclesw2, tc);
+					if(tid == 0){
+						for(t = 0; t < nt; t++){
+							for(j = 0; j < d; j++)
+								lamq.bu[t][j] += lamq.btmp[t][j];
+							chwrwrite(lamq.bwr[t], lamq.bu[t], &lw->wr_fwrite, &lw->wr_fretain, nres, d);
+						}
+						pool.wall.w2 += nsec() - w0;
+						pool.wall.bytes_w2 += tbytes(&lw->lat_up);
+					}
+					barriersync(tid, nactive, sense, nil, &m->syncnormred);
+				} else {
+					cycles(&tc);
+					lamqgemvbatchpar(lamq.bdfh, &lw->w1, lamq.bxnorm, nt, tid, nactive, sense, &m->syncswiglu);
+					barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+					for(t = tid; t < nt; t += nactive)
+						chclampedrelu2(lamq.bdfh[t], (int)ai->dff, ai->sqreluclamp);
+					barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+					if(tid == 0){
+						w1 = nsec();
+						pool.wall.w13 += w1 - w0;
+						pool.wall.bytes_w13 += tbytes(&lw->w1);
+						w0 = w1;
+					}
+					lamqgemvbatchpar(lamq.bu, &lw->w2, lamq.bdfh, nt, tid, nactive, sense, &m->syncffn);
+					cycleadd(&m->cyclesw2, tc);
+					barriersync(tid, nactive, sense, nil, &m->syncffn);
+					if(tid == 0){
+						for(t = 0; t < nt; t++)
+							chwrwrite(lamq.bwr[t], lamq.bu[t], &lw->wr_fwrite, &lw->wr_fretain, nres, d);
+						pool.wall.w2 += nsec() - w0;
+						pool.wall.bytes_w2 += tbytes(&lw->w2);
+					}
+					barriersync(tid, nactive, sense, nil, &m->syncnormred);
+				}
+			}
+		}
+
+		if(tid == 0)
+			memmove(s->ch_wrstreams, lamq.bwr[nt - 1], (ulong)nres * d * sizeof(float));
+		barriersync(tid, nactive, sense, nil, &m->syncnormred);
+	}
+
+	if(cw.logitsout != nil){
+		w0 = wallstart(tid);
+		if(tid == 0){
+			chwrread(cw.xnorm, s->ch_wrstreams, &ai->wr_readout, nres, d);
+			chrmsnorm(cw.xnorm, cw.xnorm, &ai->rmsfinalweight, d, ai->rmsnormε);
+		}
+		barriersync(tid, nactive, sense, nil, &m->syncnorm);
+		if(tid == 0){
+			vlong w1l = nsec();
+			pool.wall.norm += w1l - w0;
+			pool.wall.bytes_norm += tbytes(&ai->rmsfinalweight);
+			w0 = w1l;
+		}
+		cycles(&tc);
+		chgemvpar(cw.logitsout, &ai->wcls, cw.xnorm, tid, nactive);
+		cycleadd(&m->cyclescls, tc);
+		barriersync(tid, nactive, sense, nil, &m->synccls);
+		if(tid == 0){
+			pool.wall.cls += nsec() - w0;
+			pool.wall.bytes_cls += tbytes(&ai->wcls);
+		}
+	}
+}
+
 void
 chonksteppar(int tid, int nactive, int *sense)
 {
@@ -1622,6 +2534,11 @@ chonksteppar(int tid, int nactive, int *sense)
 	ThreadMetric *m = &pool.metrics[tid];
 	vlong w0;
 	uvlong tc;
+
+	if(ai->ch_quantfmt == 1 && cw.ntokens >= 2 && lamq.useavx2){
+		lamqbatchpar(tid, nactive, sense);
+		return;
+	}
 
 #ifdef USE_GPU
 	if(cw.gpupf == 4){
@@ -2793,8 +3710,11 @@ chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *
 	if(ntokens <= 0)
 		return 0;
 	chonkbufinit(s->ai, nactive);
-	if(s->ai->ch_quantfmt == 1)
+	if(s->ai->ch_quantfmt == 1){
 		lamqinit(s->ai);
+		if(ntokens >= 2 && lamq.useavx2)
+			lamqbatchbufinit(s->ai);
+	}
 #ifdef USE_GPU
 	if(chonkgpuinit(s->ai) == 0 && gpuchonkready())
 		return chonkgpuforward(s, tokens, ntokens, startpos, logitsout);
