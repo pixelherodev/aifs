@@ -1601,6 +1601,7 @@ headeremit(void)
 		PBIT64(p, ai.plevocabs[layer]);
 		p += 8;
 	}
+	putu32s(&p, 1, ai.ch_quantfmt);
 	expect(p <= buf + sizeof(buf), "header overflow");
 
 	expect(write(outfd, buf, sizeof buf) == sizeof buf, "headeremit write failed: %r");
@@ -3349,6 +3350,459 @@ dflashmaybeconvert(void)
 	return 1;
 }
 
+typedef struct C24ST C24ST;
+struct C24ST {
+	char name[128];
+	int dt;		/* BF16, F32, F16, I8, I32 */
+	int ndim;
+	int shape[4];
+	vlong off;
+	vlong len;
+};
+
+static struct {
+	int spinefd;
+	vlong datastart;
+	C24ST *ents;
+	int nents;
+	JSON *manifest;
+	JSON *spinemats;
+	uchar *iobuf;
+	vlong iobsz;
+	vlong outpos;
+} c24;
+
+static C24ST*
+c24find(char *name)
+{
+	int i;
+
+	for(i = 0; i < c24.nents; i++)
+		if(strcmp(c24.ents[i].name, name) == 0)
+			return &c24.ents[i];
+	return nil;
+}
+
+static void
+c24align64(void)
+{
+	static uchar zero64[64];
+	vlong pad = ((c24.outpos + 63) & ~63LL) - c24.outpos;
+
+	if(pad > 0){
+		expect(write(outfd, zero64, pad) == pad, "c24 align write failed: %r");
+		c24.outpos += pad;
+	}
+}
+
+static void
+c24hdr(int kind, int rows, int cols, u32int seed)
+{
+	uchar hdr[64];
+
+	c24align64();
+	memset(hdr, 0, sizeof hdr);
+	PBIT32(hdr, (u32int)kind);
+	PBIT32(hdr + 4, (u32int)rows);
+	PBIT32(hdr + 8, (u32int)cols);
+	PBIT32(hdr + 12, seed);
+	expect(write(outfd, hdr, sizeof hdr) == sizeof hdr, "c24 hdr write failed: %r");
+	c24.outpos += 64;
+}
+
+static void
+c24copyfd(int fd, vlong off, vlong nbytes)
+{
+	while(nbytes > 0){
+		vlong chunk = (nbytes > c24.iobsz) ? c24.iobsz : nbytes;
+		expect(preadfull(fd, c24.iobuf, chunk, off) == 0, "c24 pread failed: %r");
+		expect(write(outfd, c24.iobuf, chunk) == chunk, "c24 write failed: %r");
+		off += chunk;
+		nbytes -= chunk;
+		c24.outpos += chunk;
+	}
+}
+
+static void
+c24codebooks(char *path, uchar cblm6[128], uchar cbrtr[8192])
+{
+	int fd, got0 = 0, got4 = 0;
+	Dir *d;
+	uchar *buf;
+	vlong sz, off;
+
+	fd = open(path, OREAD);
+	expect(fd >= 0, "c24 open %s failed: %r", path);
+	d = dirfstat(fd);
+	expect(d != nil, "c24 dirfstat %s failed: %r", path);
+	sz = d->length;
+	free(d);
+	buf = malloc(sz);
+	expect(buf != nil, "c24 oom codebooks");
+	expect(preadfull(fd, buf, sz, 0) == 0, "c24 read %s failed: %r", path);
+	close(fd);
+
+	for(off = 0; off + 46 <= sz; off++){
+		u32int sig = GBIT32(buf + off), csz, lh;
+		u16int meth, nlen, xlen, clen, lnlen, lxlen;
+		char name[128];
+
+		if(sig != 0x02014b50u)
+			continue;
+		meth = GBIT16(buf + off + 10);
+		csz = GBIT32(buf + off + 20);
+		nlen = GBIT16(buf + off + 28);
+		xlen = GBIT16(buf + off + 30);
+		clen = GBIT16(buf + off + 32);
+		lh = GBIT32(buf + off + 42);
+		if(nlen == 0 || nlen >= sizeof name || off + 46 + nlen > sz)
+			continue;
+		memmove(name, buf + off + 46, nlen);
+		name[nlen] = '\0';
+		expect(meth == 0, "c24 codebooks.pt entry %s is compressed", name);
+		if(strcmp(name, "archive/data/0") == 0 || strcmp(name, "archive/data/4") == 0){
+			expect((vlong)lh + 30 <= sz, "c24 bad local header in codebooks.pt");
+			lnlen = GBIT16(buf + lh + 26);
+			lxlen = GBIT16(buf + lh + 28);
+			if(strcmp(name, "archive/data/0") == 0){
+				expect(csz == 128 && (vlong)lh + 30 + lnlen + lxlen + 128 <= sz, "c24 bad lm6 codebook");
+				memmove(cblm6, buf + lh + 30 + lnlen + lxlen, 128);
+				got0 = 1;
+			} else {
+				expect(csz == 8192 && (vlong)lh + 30 + lnlen + lxlen + 8192 <= sz, "c24 bad rtr codebook");
+				memmove(cbrtr, buf + lh + 30 + lnlen + lxlen, 8192);
+				got4 = 1;
+			}
+		}
+		off += 45 + nlen + xlen + clen;
+	}
+	free(buf);
+	expect(got0 && got4, "c24 missing codebooks in %s (got0=%d got4=%d)", path, got0, got4);
+}
+
+static void
+c24spineinit(char *path)
+{
+	uchar lenbuf[8];
+	uvlong hlen;
+	char *hdr;
+	JSON *j;
+	JSONEl *e;
+	int cap = 0;
+
+	c24.spinefd = open(path, OREAD);
+	expect(c24.spinefd >= 0, "c24 open %s failed: %r", path);
+	expect(preadfull(c24.spinefd, lenbuf, 8, 0) == 0, "c24 read spine header len failed: %r");
+	hlen = (uvlong)GBIT64(lenbuf);
+	hdr = malloc(hlen + 1);
+	expect(hdr != nil, "c24 oom spine header");
+	expect(preadfull(c24.spinefd, (uchar*)hdr, (vlong)hlen, 8) == 0, "c24 read spine header failed: %r");
+	hdr[hlen] = '\0';
+	c24.datastart = 8 + (vlong)hlen;
+
+	j = jsonparse(hdr);
+	free(hdr);
+	expect(j != nil && j->t == JSONObject, "c24 bad spine safetensors JSON");
+	for(e = j->first; e != nil; e = e->next){
+		JSONEl *dte, *she, *ofe, *se;
+		C24ST *t;
+		vlong s0, s1;
+
+		if(strcmp(e->name, "__metadata__") == 0)
+			continue;
+		if(c24.nents >= cap){
+			cap = cap ? cap * 2 : 512;
+			c24.ents = realloc(c24.ents, cap * sizeof(C24ST));
+			expect(c24.ents != nil, "c24 oom spine ents");
+		}
+		t = &c24.ents[c24.nents++];
+		memset(t, 0, sizeof *t);
+		snprint(t->name, sizeof t->name, "%s", e->name);
+		dte = listget(e->val->first, "dtype", e->name);
+		if(strcmp(dte->val->s, "BF16") == 0) t->dt = BF16;
+		else if(strcmp(dte->val->s, "F32") == 0) t->dt = F32;
+		else if(strcmp(dte->val->s, "F16") == 0) t->dt = F16;
+		else if(strcmp(dte->val->s, "U8") == 0) t->dt = I8;
+		else if(strcmp(dte->val->s, "I32") == 0) t->dt = I32;
+		else sysfatal("c24 unsupported dtype %s for %s", dte->val->s, e->name);
+		she = listget(e->val->first, "shape", e->name);
+		for(se = she->val->first; se != nil; se = se->next){
+			expect(t->ndim < 4, "c24 >4 dims for %s", e->name);
+			t->shape[t->ndim++] = (int)se->val->n;
+		}
+		ofe = listget(e->val->first, "data_offsets", e->name);
+		s0 = (vlong)ofe->val->first->val->n;
+		s1 = (vlong)ofe->val->first->next->val->n;
+		t->off = c24.datastart + s0;
+		t->len = s1 - s0;
+	}
+	jsonfree(j);
+}
+
+static void
+c24emitmat(char *fmt, ...)
+{
+	va_list arg;
+	char name[128], aux[160];
+	C24ST *t, *ts, *tb;
+	int rows, cols;
+	JSONEl *me;
+
+	va_start(arg, fmt);
+	vsnprint(name, sizeof name, fmt, arg);
+	va_end(arg);
+
+	t = c24find(name);
+	if(t != nil){
+		if(t->ndim == 1){
+			rows = 1;
+			cols = t->shape[0];
+		} else if(t->ndim == 2){
+			rows = t->shape[0];
+			cols = t->shape[1];
+		} else if(t->ndim == 3){
+			rows = t->shape[0];
+			cols = t->shape[1] * t->shape[2];
+		} else {
+			sysfatal("c24 unsupported ndim %d for %s", t->ndim, name);
+			return;
+		}
+		expect(t->len == tensorbytes(t->dt, rows, cols), "c24 size mismatch for %s", name);
+		c24hdr(t->dt, rows, cols, 0);
+		c24copyfd(c24.spinefd, t->off, t->len);
+		return;
+	}
+
+	/* Both q4_g64 and lm6 store <name>.codes and <name>.scales; q4_g64 adds <name>.biases. */
+	snprint(aux, sizeof aux, "%s.codes", name);
+	t = c24find(aux);
+	expect(t != nil, "c24 missing spine tensor %s", name);
+
+	snprint(aux, sizeof aux, "%s.scales", name);
+	ts = c24find(aux);
+	expect(ts != nil, "c24 missing scales for %s", name);
+
+	snprint(aux, sizeof aux, "%s.biases", name);
+	tb = c24find(aux);
+	if(tb != nil){
+		/* q4_g64: codes[rows*cols/2] | bf16 scales | bf16 biases */
+		rows = ts->shape[0];
+		cols = ts->shape[1] * 64;
+		expect(t->len + ts->len + tb->len == tensorbytes(Q4_G64, rows, cols),
+			"c24 q4_g64 size mismatch for %s (%dx%d)", name, rows, cols);
+		c24hdr(Q4_G64, rows, cols, 0);
+		c24copyfd(c24.spinefd, t->off, t->len);
+		c24copyfd(c24.spinefd, ts->off, ts->len);
+		c24copyfd(c24.spinefd, tb->off, tb->len);
+		return;
+	}
+
+	/* lm6: codes[rows*cols*3/4] | f16 scales[rows*2], seed from manifest.spine.matrices */
+	rows = t->shape[0];
+	cols = (t->shape[1] * 4) / 3;
+	me = jsonfind(c24.spinemats->first, name);
+	expect(me != nil && me->val->t == JSONObject, "c24 missing manifest spine.matrices entry for %s", name);
+	{
+		u32int seed = (u32int)listnum(me->val->first, "seed", name);
+		expect(t->len + ts->len == tensorbytes(LM6, rows, cols),
+			"c24 lm6 size mismatch for %s (%dx%d)", name, rows, cols);
+		c24hdr(LM6, rows, cols, seed);
+		c24copyfd(c24.spinefd, t->off, t->len);
+		c24copyfd(c24.spinefd, ts->off, ts->len);
+	}
+}
+
+static void
+c24emitconn(u32int cl, char *kind)
+{
+	c24emitmat("layers.%ud.%s.reader.read_logit", cl, kind);
+	c24emitmat("layers.%ud.%s.writer.write_logit", cl, kind);
+	c24emitmat("layers.%ud.%s.writer.discount.retention_logit", cl, kind);
+}
+
+static void
+c24emitexperts(u32int cl)
+{
+	char kbuf[16], path[512];
+	JSONEl *lo, *eo, *er, *oe, *re;
+	int fd, e;
+	u32int *offs;
+	uchar *rates;
+
+	snprint(kbuf, sizeof kbuf, "%ud", cl);
+	lo = listget(jsonfind(c24.manifest->first, "layers")->val->first, kbuf, "manifest.layers");
+	eo = listget(lo->val->first, "expert_offsets", kbuf);
+	er = listget(lo->val->first, "expert_rate_ids", kbuf);
+
+	offs = malloc(ai.nexperts * sizeof(u32int));
+	rates = malloc(ai.nexperts);
+	expect(offs != nil && rates != nil, "c24 oom expert index");
+	oe = eo->val->first;
+	re = er->val->first;
+	for(e = 0; e < (int)ai.nexperts; e++){
+		expect(oe != nil && re != nil, "c24 short expert index for layer %ud", cl);
+		offs[e] = (u32int)oe->val->n;
+		rates[e] = (uchar)re->val->n;
+		expect(rates[e] <= 6, "c24 bad expert rate %d in layer %ud", rates[e], cl);
+		oe = oe->next;
+		re = re->next;
+	}
+
+	snprint(path, sizeof path, "%s/experts_layer_%02ud.bin", inpath, cl);
+	fd = open(path, OREAD);
+	expect(fd >= 0, "c24 open %s failed: %r", path);
+	for(e = 0; e < (int)ai.nexperts; e++){
+		int r = rates[e];
+		int kind = RTR1 + r;
+		vlong w1b = tensorbytes(kind, (int)ai.moe_dff, (int)ai.moe_latentdim);
+		vlong w2b = tensorbytes(kind, (int)ai.moe_latentdim, (int)ai.moe_dff);
+		c24hdr(kind, (int)ai.moe_dff, (int)ai.moe_latentdim, 0);
+		c24copyfd(fd, (vlong)offs[e], w1b);
+		c24hdr(kind, (int)ai.moe_latentdim, (int)ai.moe_dff, 0);
+		c24copyfd(fd, (vlong)offs[e] + w1b, w2b);
+	}
+	close(fd);
+	free(offs);
+	free(rates);
+}
+
+static int
+chonk24maybeconvert(void)
+{
+	char path[512];
+	JSONEl *fe, *se;
+	uchar cblm6[128], cbrtr[8192];
+	u32int layer;
+	int efd;
+	vlong t0;
+
+	snprint(path, sizeof path, "%s/manifest.json", inpath);
+	if(access(path, AEXIST) < 0)
+		return 0;
+	jsonfileload("manifest", &c24.manifest);
+	fe = jsonfind(c24.manifest->first, "format");
+	if(fe == nil || fe->val->t != JSONString || strcmp(fe->val->s, "mistral5-nano-lamq-mixed-v1") != 0){
+		jsonfree(c24.manifest);
+		c24.manifest = nil;
+		return 0;
+	}
+	expect(outpath != nil, "chonk24 conversion requires output path");
+
+	t0 = nsec();
+	modelinit();
+	configparse();
+	configvalidate();
+	ai.ch_quantfmt = 1;
+	se = listget(c24.manifest->first, "spine", "manifest");
+	c24.spinemats = listget(se->val->first, "matrices", "manifest.spine")->val;
+
+	tokenizerparse();
+	c24.iobsz = 16 * 1024 * 1024;
+	c24.iobuf = malloc(c24.iobsz);
+	expect(c24.iobuf != nil, "c24 oom iobuf");
+
+	snprint(path, sizeof path, "%s/codebooks.pt", inpath);
+	c24codebooks(path, cblm6, cbrtr);
+	snprint(path, sizeof path, "%s/spine.safetensors", inpath);
+	c24spineinit(path);
+
+	headeremit();
+	vocabemit();
+	bytetableemit();
+	mergesemit();
+	c24.outpos = seek(outfd, 0, 1);
+
+	/* Embeddings */
+	print("emitting CHONK24 embeddings...\n");
+	snprint(path, sizeof path, "%s/embed_bf16/embed.bin", inpath);
+	efd = open(path, OREAD);
+	expect(efd >= 0, "c24 open %s failed: %r", path);
+	c24hdr(BF16, (int)ai.nvocab, (int)ai.dmodel, 0);
+	c24copyfd(efd, 0, tensorbytes(BF16, (int)ai.nvocab, (int)ai.dmodel));
+	close(efd);
+
+	/* Codebooks */
+	c24hdr(F16, 1, 64, 0);
+	expect(write(outfd, cblm6, sizeof cblm6) == sizeof cblm6, "c24 write lm6 cb failed: %r");
+	c24.outpos += sizeof cblm6;
+	c24hdr(F16, 1, 4096, 0);
+	expect(write(outfd, cbrtr, sizeof cbrtr) == sizeof cbrtr, "c24 write rtr cb failed: %r");
+	c24.outpos += sizeof cbrtr;
+
+	/* Layers in exact aichonklayerread() order */
+	print("emitting CHONK24 %ud layers...\n", ai.nlayers);
+	for(layer = 0; layer < ai.nlayers; layer++){
+		u32int cl = achonkckpt[layer];
+		int ltype = ai.layer_types[layer];
+		int is_moe = ai.layer_moe[layer];
+
+		if(ltype != LAYER_DENSE_FFN){
+			c24emitmat("layers.%ud.attention_norm.weight", cl);
+			if(ltype == LAYER_LINEAR_ATTN){
+				c24emitmat("layers.%ud.attention.q_conv1d.weight", cl);
+				c24emitmat("layers.%ud.attention.k_conv1d.weight", cl);
+				c24emitmat("layers.%ud.attention.v_conv1d.weight", cl);
+				c24emitmat("layers.%ud.attention.decay.A_log", cl);
+				c24emitmat("layers.%ud.attention.decay.dt_bias", cl);
+				c24emitmat("layers.%ud.attention.w_decay.weight", cl);
+				c24emitmat("layers.%ud.attention.w_beta.weight", cl);
+				c24emitmat("layers.%ud.attention.wq.weight", cl);
+				c24emitmat("layers.%ud.attention.wk.weight", cl);
+				c24emitmat("layers.%ud.attention.wv.weight", cl);
+				c24emitmat("layers.%ud.attention.o_norm.weight", cl);
+				c24emitmat("layers.%ud.attention.wo_gate.weight", cl);
+				c24emitmat("layers.%ud.attention.wo.weight", cl);
+			} else {
+				c24emitmat("layers.%ud.attention.wq.weight", cl);
+				c24emitmat("layers.%ud.attention.wk.weight", cl);
+				c24emitmat("layers.%ud.attention.wv.weight", cl);
+				c24emitmat("layers.%ud.attention.wo.weight", cl);
+				c24emitmat("layers.%ud.attention.indexer.k_norm.weight", cl);
+				c24emitmat("layers.%ud.attention.indexer.k_norm.bias", cl);
+				c24emitmat("layers.%ud.attention.indexer.q_input_norm.weight", cl);
+				c24emitmat("layers.%ud.attention.indexer.q_input_norm.bias", cl);
+				c24emitmat("layers.%ud.attention.indexer.weights_proj.weight", cl);
+				c24emitmat("layers.%ud.attention.indexer.wk.weight", cl);
+				c24emitmat("layers.%ud.attention.indexer.wq_b.weight", cl);
+			}
+			c24emitconn(cl, "attention_connection");
+		}
+		if(!is_moe && ltype != LAYER_DENSE_FFN)
+			continue;
+		c24emitmat("layers.%ud.ffn_norm.weight", cl);
+		if(is_moe){
+			c24emitmat("layers.%ud.shortcut_moe_pre_norm.weight", cl);
+			c24emitmat("layers.%ud.shortcut_moe_reader.read_logit", cl);
+			c24emitmat("layers.%ud.gate.weight", cl);
+			c24emitmat("layers.%ud.router_biases", cl);
+			c24emitmat("layers.%ud.routed_expert_down_proj.weight", cl);
+			c24emitmat("layers.%ud.routed_expert_norm.weight", cl);
+			c24emitmat("layers.%ud.routed_expert_up_proj.weight", cl);
+			c24emitexperts(cl);
+			c24emitmat("layers.%ud.shared_experts.w1.weight", cl);
+			c24emitmat("layers.%ud.shared_experts.w2.weight", cl);
+			print("  layer %ud (ckpt %ud, MoE) done\n", layer, cl);
+		} else {
+			c24emitmat("layers.%ud.ffn.ffn.w1.weight", cl);
+			c24emitmat("layers.%ud.ffn.ffn.w2.weight", cl);
+		}
+		c24emitconn(cl, "ffn_connection");
+	}
+
+	print("emitting CHONK24 final norm & head...\n");
+	c24emitmat("norm.weight");
+	c24emitmat("wide_residual_readout.read_logit");
+	c24emitmat("output.weight");
+	close(outfd);
+	close(c24.spinefd);
+	free(c24.ents);
+	free(c24.iobuf);
+	jsonfree(c24.manifest);
+	print("CHONK24 conversion done in %.1fs -> %s (%.2f GiB)\n",
+		(double)(nsec() - t0) / 1e9, outpath, (double)c24.outpos / (1024.0 * 1024.0 * 1024.0));
+	return 1;
+}
+
 int mainstacksize = 1024*1024;
 void
 threadmain(int argc, char **argv)
@@ -3356,6 +3810,8 @@ threadmain(int argc, char **argv)
 	argparse(argc, argv);
 	inpathresolve();
 	if(dflashmaybeconvert())
+		threadexitsall(nil);
+	if(chonk24maybeconvert())
 		threadexitsall(nil);
 	modelinit();
 	configparse();

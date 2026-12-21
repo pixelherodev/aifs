@@ -35,6 +35,19 @@ static KindInfo kindinfo[Nkind] = {
 	 * codes[rows * cols/2] | scales[rows * cols/32] so safetensors.c copies
 	 * both tensors directly with no interleave. Never quantized. */
 	[MXFP4]     = { 32, 17,  0, 0, nil },
+	/* LAMQ mixed formats (zero-loss raw copies from Nano/24):
+	 * Q4_G64: weight[rows*cols/2] | bf16 scales[rows*cols/64*2] | bf16 biases[rows*cols/64*2]
+	 * LM6:    packed[rows*cols*3/4] | f16 scales[rows*2]  (hdr+12 holds u32 seed)
+	 * RTR*:   codes[rows*cols*(4+r)/32] | f16 scales[rows*2] */
+	[Q4_G64]    = { 0, 0, 0, 0, nil },
+	[LM6]       = { 0, 0, 0, 0, nil },
+	[RTR1]      = { 0, 0, 0, 0, nil },
+	[RTR1P25]   = { 0, 0, 0, 0, nil },
+	[RTR1P5]    = { 0, 0, 0, 0, nil },
+	[RTR1P75]   = { 0, 0, 0, 0, nil },
+	[RTR2]      = { 0, 0, 0, 0, nil },
+	[RTR2P25]   = { 0, 0, 0, 0, nil },
+	[RTR2P5]    = { 0, 0, 0, 0, nil },
 };
 
 void
@@ -74,6 +87,19 @@ tensorbytes(int kind, int rows, int cols)
 	ki = &kindinfo[kind];
 	if(ki->blkelems > 0)
 		return (((vlong)rows * cols + ki->blkelems - 1) / ki->blkelems) * ki->blkbytes;
+	if(kind == Q4_G64){
+		assert((cols & 63) == 0);
+		return ((vlong)rows * cols * 9) / 16;
+	}
+	if(kind == LM6){
+		assert((cols & 3) == 0);
+		return ((vlong)rows * cols * 3) / 4 + (vlong)rows * 2;
+	}
+	if(kind >= RTR1 && kind <= RTR2P5){
+		int r = kind - RTR1;
+		assert((cols & 127) == 0);
+		return ((vlong)rows * cols * (4 + r)) / 32 + (vlong)rows * 2;
+	}
 	if(ki->v3cols > 0){
 		assert((rows & 15) == 0 && (cols & (ki->v3cols - 1)) == 0);
 		v3geom(kind, rows, cols, nil, &ngroups, &blkbytes);

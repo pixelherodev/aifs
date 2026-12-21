@@ -67,6 +67,15 @@ enum {
 	Z7_K128,
 	D2_5H_K64,
 	MXFP4,
+	Q4_G64,
+	LM6,
+	RTR1,
+	RTR1P25,
+	RTR1P5,
+	RTR1P75,
+	RTR2,
+	RTR2P25,
+	RTR2P5,
 	Nkind
 };
 
@@ -96,6 +105,7 @@ struct Tensor {
 	ushort *d;
 	Tensor *shards;
 	int gpuid;
+	u32int seed;
 };
 #pragma pack off
 
@@ -221,6 +231,8 @@ struct AI {
 	u32int dsa_topk, dsa_nheads, dsa_dhead, dsa_nope;
 	u32int moe_latentdim, moe_renorm;
 	float dsa_normeps, moe_routedscale, sqreluclamp;
+	u32int ch_quantfmt;		/* 0 = MXFP4 lossless, 1 = LAMQ mixed (q4_g64/lm6/rtr*) */
+	Tensor ch_cblm6, ch_cbrtr;	/* LAMQ codebooks (F16 [1,64] and [1,4096]) */
 	int ch_fullidx[128], ch_gdpidx[128];
 	int ch_nfull, ch_ngdp;
 

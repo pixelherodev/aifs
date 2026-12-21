@@ -501,6 +501,7 @@ streamreadtensor(Tensor *out, int mode)
 		out->kind = GBIT32(hdr);
 		out->rows = GBIT32(hdr + 4);
 		out->cols = GBIT32(hdr + 8);
+		out->seed = GBIT32(hdr + 12);
 		loadctx.foff += 64;
 		loadctx.rpos = 0;
 		loadctx.rlen = 0;
@@ -513,6 +514,7 @@ streamreadtensor(Tensor *out, int mode)
 		out->kind = GBIT32(hdr);
 		out->rows = GBIT32(hdr + 4);
 		out->cols = GBIT32(hdr + 8);
+		out->seed = GBIT32(hdr + 12);
 		loadctx.rpos += 64;
 		loadctx.foff += 64;
 	}
@@ -721,8 +723,17 @@ aichonklayerread(AI *ai, int layer, int ismtp, int is_moe, LayerWeights *lw)
 			return -1;
 		}
 		for(e = 0; e < (int)ai->nexperts; e++){
-			if(lw->mxw1[e].kind != MXFP4 || lw->mxw2[e].kind != MXFP4 ||
-			   (lw->mxw1[e].cols & 31) != 0 || (lw->mxw2[e].cols & 31) != 0){
+			if(ai->ch_quantfmt == 1){
+				if(lw->mxw1[e].kind < RTR1 || lw->mxw1[e].kind > RTR2P5 ||
+				   lw->mxw2[e].kind < RTR1 || lw->mxw2[e].kind > RTR2P5 ||
+				   (lw->mxw1[e].cols & 127) != 0 || (lw->mxw2[e].cols & 127) != 0){
+					werrstr("ACHONK LAMQ expert %d in layer %d is not RTR or has ragged cols: w1 %d %dx%d w2 %d %dx%d",
+						e, layer, lw->mxw1[e].kind, lw->mxw1[e].rows, lw->mxw1[e].cols,
+						lw->mxw2[e].kind, lw->mxw2[e].rows, lw->mxw2[e].cols);
+					return -1;
+				}
+			} else if(lw->mxw1[e].kind != MXFP4 || lw->mxw2[e].kind != MXFP4 ||
+			          (lw->mxw1[e].cols & 31) != 0 || (lw->mxw2[e].cols & 31) != 0){
 				werrstr("ACHONK expert %d in layer %d is not MXFP4 or has ragged cols: w1 %d %dx%d w2 %d %dx%d",
 					e, layer, lw->mxw1[e].kind, lw->mxw1[e].rows, lw->mxw1[e].cols,
 					lw->mxw2[e].kind, lw->mxw2[e].rows, lw->mxw2[e].cols);
@@ -1228,6 +1239,16 @@ loadheader(AI *ai, int fd, char *aifile, int *hasbiasout, int *hasqknormout)
 		}
 	}
 	if(ai->arch == ACHONK){
+		for(l = 0; l < 128; l++)
+			ptr++;
+		for(l = 0; l < nelem(ai->plemult) + nelem(ai->pleoffsets) + nelem(ai->plevocabs); l++)
+			r64(&ptr);
+		if(ver == 4)
+			ai->ch_quantfmt = r32(&ptr);
+		if(ai->ch_quantfmt > 1){
+			werrstr("unsupported ACHONK ch_quantfmt %ud in %s", ai->ch_quantfmt, aifile);
+			return -1;
+		}
 		if(ver != 4 || ai->nresiduals != 3 || ai->nkvheads != 1 ||
 		   ai->gdp_nqkheads == 0 || ai->gdp_nvheads == 0 || ai->gdp_dk == 0 ||
 		   ai->gdp_dv == 0 || ai->gdp_convk == 0 || ai->gdp_nhouseholder == 0 ||
@@ -1611,6 +1632,18 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 	} else {
 		if(streamreadtensor(&ai->tokenembeddingtable, SHARD_NONE) < 0)
 			return -1;
+	}
+	if(ai->arch == ACHONK && ai->ch_quantfmt == 1){
+		if(streamreadtensor(&ai->ch_cblm6, SHARD_NONE) < 0 ||
+		   streamreadtensor(&ai->ch_cbrtr, SHARD_NONE) < 0)
+			return -1;
+		if(ai->ch_cblm6.kind != F16 || ai->ch_cblm6.rows != 1 || ai->ch_cblm6.cols != 64 ||
+		   ai->ch_cbrtr.kind != F16 || ai->ch_cbrtr.rows != 1 || ai->ch_cbrtr.cols != 4096){
+			werrstr("invalid ACHONK LAMQ codebooks: lm6 %d %dx%d rtr %d %dx%d",
+				ai->ch_cblm6.kind, ai->ch_cblm6.rows, ai->ch_cblm6.cols,
+				ai->ch_cbrtr.kind, ai->ch_cbrtr.rows, ai->ch_cbrtr.cols);
+			return -1;
+		}
 	}
 
 	if(loadlayers(ai, &ai->layers, (int)ai->nlayers, 0, hasbias, hasqknorm) < 0)
