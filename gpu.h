@@ -208,6 +208,8 @@ struct GpuChonkLayerCfg {
 };
 
 int gpuchonkupload(int isf32, long long nbytes, void *src);
+int gpuchonkupload_lm6(long long nbytes, void *src, int cols, float *signs);
+void gpuchonklamqinit(float *cblm6, float *cbrtr, float *paley12, float *signs768, float *signs4096);
 int gpuchonkinit(GpuChonkCfg *cfg);
 void gpuchonklayerreg(int layer, GpuChonkLayerCfg *lc);
 int gpuchonkready(void);
@@ -221,6 +223,7 @@ void gpuchonkdense(int sessid, int layer);
 void gpuchonkmoepre(int sessid, int layer, float *mglog, float *latx, float *shtmp);
 void gpuchonkmoecacheinit(int nlayers, int nexperts, int moe_lat, int moe_dff, long long w1bytes, long long w2bytes);
 unsigned int gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs);
+unsigned int gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs, int *rates);
 int gpuchonkmoeseed(int layer, int eid, void *w1ptr, void *w2ptr);
 void gpuchonkmoepost(int sessid, int layer, float *latsum);
 void gpuchonkmoestats(long long *hits, long long *total, int *used, int *cap, long long *bytes);

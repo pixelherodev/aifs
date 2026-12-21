@@ -2682,6 +2682,48 @@ chonksteppar(int tid, int nactive, int *sense)
 		int tot1 = nm * edff;
 		int p0, p1, p;
 
+		if(ai->ch_quantfmt == 1){
+			int mi, j, g0, g1;
+			if(tid == 0)
+				lamqrhtfwd(lamq.moexrot1, cw.mlatx, lamq.rtrsigns768, lat);
+			barriersync(tid, nactive, sense, nil, &m->syncrouter);
+			chrowslice(tot1, 1, tid, nactive, &g0, &g1);
+			while(g0 < g1){
+				int k = g0 / edff;
+				int r0w = g0 - k * edff;
+				int r1w = (g1 - k * edff < edff) ? (g1 - k * edff) : edff;
+				int eid = cw.gpumiss[k];
+				Tensor *w1t = &lw->mxw1[eid];
+				int rate = w1t->kind - RTR1;
+				lamq_rtr_fast(lamq.moeh[k], (uchar*)w1t->data, edff, lat, lamq.rtrnwords[rate], rate,
+					lamq.moexrot1, lamq.cbrtr, r0w, r1w);
+				g0 = k * edff + r1w;
+			}
+			barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+			for(mi = tid; mi < nm; mi += nactive){
+				chclampedrelu2(lamq.moeh[mi], edff, ai->sqreluclamp);
+				lamqrhtfwd(lamq.moehrot[mi], lamq.moeh[mi], lamq.rtrsigns4096, edff);
+			}
+			barriersync(tid, nactive, sense, nil, &m->syncswiglu);
+			chrowslice(lat, 1, tid, nactive, &p0, &p1);
+			for(j = p0; j < p1; j++)
+				cw.mlatsum[j] = 0.0f;
+			for(mi = 0; mi < nm; mi++){
+				int eid = cw.gpumiss[mi];
+				float wi = cw.gpumissw[mi];
+				Tensor *w2t = &lw->mxw2[eid];
+				int rate = w2t->kind - RTR1;
+				int nw2 = (lamq.rtrnwords[rate] * 16) / 3;
+				if(p0 < p1){
+					lamq_rtr_fast(cw.meout_t[tid], (uchar*)w2t->data, lat, edff, nw2, rate,
+						lamq.moehrot[mi], lamq.cbrtr, p0, p1);
+					for(j = p0; j < p1; j++)
+						cw.mlatsum[j] += wi * cw.meout_t[tid][j];
+				}
+			}
+			return;
+		}
+
 		int usevnni = kernels.avx512vnni && (lat & 127) == 0 && (edff & 127) == 0;
 		for(;;){
 			int j = (int)ainc(&cw.gpujob1) - 1;
@@ -2948,6 +2990,10 @@ chtup(Tensor *t)
 		kind = 1;
 	else if(t->kind == Q8_K64)
 		kind = 2;
+	else if(t->kind == Q4_G64)
+		kind = 3;
+	else if(t->kind == LM6)
+		return gpuchonkupload_lm6(tbytes(t), t->data, t->cols, lamqgetsigns(t->seed, t->cols));
 	else
 		sysfatal("chonk gpu: unsupported tensor kind %d (%dx%d)", t->kind, t->rows, t->cols);
 	return gpuchonkupload(kind, tbytes(t), t->data);
@@ -2960,13 +3006,15 @@ chonkgpuinit(AI *ai)
 	GpuChonkLayerCfg lc;
 	int l;
 
-	if(ai->ch_quantfmt != 0)
-		return -1;
 	if(chgpu_inited)
 		return (chgpu_ai == ai && gpuchonkready()) ? 0 : -1;
 	if(!gpuactive())
 		return -1;
 	chgpu_inited = 1;
+	if(ai->ch_quantfmt == 1){
+		lamqinit(ai);
+		gpuchonklamqinit(lamq.cblm6, lamq.cbrtr, &lamq.paley12[0][0], lamq.rtrsigns768, lamq.rtrsigns4096);
+	}
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.nlayers = (int)ai->nlayers;
 	cfg.ngdp = ai->ch_ngdp;
@@ -3062,8 +3110,14 @@ chonkgpuinit(AI *ai)
 	for(l = 0; l < (int)ai->nlayers; l++){
 		LayerWeights *lw = &ai->layers[l];
 		if(lw->is_moe){
-			gpuchonkmoecacheinit((int)ai->nlayers, (int)ai->nexperts, (int)ai->moe_latentdim, (int)ai->moe_dff,
-				tbytes(&lw->mxw1[0]), tbytes(&lw->mxw2[0]));
+			if(ai->ch_quantfmt == 1){
+				long long mw1 = tensorbytes(RTR2P5, (int)ai->moe_dff, (int)ai->moe_latentdim);
+				long long mw2 = tensorbytes(RTR2P5, (int)ai->moe_latentdim, (int)ai->moe_dff);
+				gpuchonkmoecacheinit((int)ai->nlayers, (int)ai->nexperts, (int)ai->moe_latentdim, (int)ai->moe_dff, mw1, mw2);
+			} else {
+				gpuchonkmoecacheinit((int)ai->nlayers, (int)ai->nexperts, (int)ai->moe_latentdim, (int)ai->moe_dff,
+					tbytes(&lw->mxw1[0]), tbytes(&lw->mxw2[0]));
+			}
 			break;
 		}
 	}
@@ -3515,9 +3569,9 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 	u32int targetgen;
 	vlong w0;
 
-	if(ntokens >= 4 && logitsout == nil)
+	if(ai->ch_quantfmt == 0 && ntokens >= 4 && logitsout == nil)
 		return chonkgpuprefill(s, tokens, ntokens, startpos);
-	if(ntokens >= 4 && logitsout != nil){
+	if(ai->ch_quantfmt == 0 && ntokens >= 4 && logitsout != nil){
 		if(chonkgpuprefill(s, tokens, ntokens - 1, startpos) < 0)
 			return -1;
 		gpuchonkpffree();
@@ -3581,7 +3635,14 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 						w1p[i] = lw->mxw1[eid].data;
 						w2p[i] = lw->mxw2[eid].data;
 					}
-					cmask = gpuchonkmoerun(sid, l, cw.msel, cw.mw, topk, w1p, w2p);
+					if(ai->ch_quantfmt == 1){
+						int rates[32];
+						for(i = 0; i < topk; i++)
+							rates[i] = lw->mxw1[cw.msel[i]].kind - RTR1;
+						cmask = gpuchonklamqmoerun(sid, l, cw.msel, cw.mw, topk, w1p, w2p, rates);
+					} else {
+						cmask = gpuchonkmoerun(sid, l, cw.msel, cw.mw, topk, w1p, w2p);
+					}
 					pool.wall.moepromo += nsec() - w0;
 					cw.gpunmiss = 0;
 					for(i = 0; i < topk; i++){
