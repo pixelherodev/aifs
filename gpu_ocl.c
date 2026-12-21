@@ -7224,6 +7224,7 @@ static cl_kernel chk_gemm_q4g64_xmx, chk_gemm_lm6_xmx;
 static cl_kernel chk_moe_rtr_pf_w1_xmx, chk_moe_rtr_pf_w2_xmx;
 static int ch_lamq_mode;
 static cl_mem ch_lamq_cblm6, ch_lamq_cbrtr, ch_lamq_paley12, ch_lamq_s768, ch_lamq_s4096;
+static cl_mem ch_lamq_cblm6_bf16, ch_lamq_cbrtr_bf16;
 static cl_mem ch_lamq_xrot, ch_lamq_ehrot;
 static cl_mem ch_lamq_xrot_b;
 static size_t ch_lamq_xrot_bcap;
@@ -7481,12 +7482,27 @@ gpuchonkupload_lm6(long long nbytes, void *src, int cols, float *signs)
 void
 gpuchonklamqinit(float *cblm6, float *cbrtr, float *paley12, float *signs768, float *signs4096)
 {
+	unsigned short lm6bf[64], rtrbf[4096];
+	int i;
+
 	if(!gpuenabled)
 		return;
+	for(i = 0; i < 64; i++){
+		unsigned int u;
+		memcpy(&u, &cblm6[i], 4);
+		lm6bf[i] = (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+	}
+	for(i = 0; i < 4096; i++){
+		unsigned int u;
+		memcpy(&u, &cbrtr[i], 4);
+		rtrbf[i] = (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+	}
 	pthread_mutex_lock(&gpulock);
 	if(!ch_lamq_cblm6){
 		ch_lamq_cblm6 = clbufnew(CL_MEM_READ_WRITE, 64 * 4, NULL, "lamq cblm6");
 		ch_lamq_cbrtr = clbufnew(CL_MEM_READ_WRITE, 4096 * 4, NULL, "lamq cbrtr");
+		ch_lamq_cblm6_bf16 = clbufnew(CL_MEM_READ_ONLY, 64 * 2, NULL, "lamq cblm6 bf16");
+		ch_lamq_cbrtr_bf16 = clbufnew(CL_MEM_READ_ONLY, 4096 * 2, NULL, "lamq cbrtr bf16");
 		ch_lamq_paley12 = clbufnew(CL_MEM_READ_WRITE, 144 * 4, NULL, "lamq paley12");
 		ch_lamq_s768 = clbufnew(CL_MEM_READ_WRITE, 768 * 4, NULL, "lamq s768");
 		ch_lamq_s4096 = clbufnew(CL_MEM_READ_WRITE, 4096 * 4, NULL, "lamq s4096");
@@ -7497,6 +7513,8 @@ gpuchonklamqinit(float *cblm6, float *cbrtr, float *paley12, float *signs768, fl
 	}
 	clwrite(ch_lamq_cblm6, CL_FALSE, 0, 64 * 4, cblm6, "lamq cblm6 wr");
 	clwrite(ch_lamq_cbrtr, CL_FALSE, 0, 4096 * 4, cbrtr, "lamq cbrtr wr");
+	clwrite(ch_lamq_cblm6_bf16, CL_TRUE, 0, 64 * 2, lm6bf, "lamq cblm6 bf16 wr");
+	clwrite(ch_lamq_cbrtr_bf16, CL_TRUE, 0, 4096 * 2, rtrbf, "lamq cbrtr bf16 wr");
 	clwrite(ch_lamq_paley12, CL_FALSE, 0, 144 * 4, paley12, "lamq paley12 wr");
 	clwrite(ch_lamq_s768, CL_FALSE, 0, 768 * 4, signs768, "lamq s768 wr");
 	clwrite(ch_lamq_s4096, CL_FALSE, 0, 4096 * 4, signs4096, "lamq s4096 wr");
@@ -8865,7 +8883,7 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 			err = clSetKernelArg(chk_gemm_lm6_xmx, 0, sizeof(cl_mem), &out);
 			err |= clSetKernelArg(chk_gemm_lm6_xmx, 1, sizeof(cl_mem), &w);
 			err |= clSetKernelArg(chk_gemm_lm6_xmx, 2, sizeof(cl_mem), &ch_lamq_xrot_b);
-			err |= clSetKernelArg(chk_gemm_lm6_xmx, 3, sizeof(cl_mem), &ch_lamq_cblm6);
+			err |= clSetKernelArg(chk_gemm_lm6_xmx, 3, sizeof(cl_mem), &ch_lamq_cblm6_bf16);
 			err |= clSetKernelArg(chk_gemm_lm6_xmx, 4, sizeof(int), &rows);
 			err |= clSetKernelArg(chk_gemm_lm6_xmx, 5, sizeof(int), &cols);
 			err |= clSetKernelArg(chk_gemm_lm6_xmx, 6, sizeof(int), &nt);
@@ -10152,7 +10170,7 @@ gpuchonklamqpfmoe(int sessid, int layer, int nt, int nact, int topk,
 			err |= clSetKernelArg(chk_moe_rtr_pf_w1_xmx, 2, sizeof(cl_ulong), &w1off);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w1_xmx, 3, sizeof(cl_mem), &chp_rtr_xrot1);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w1_xmx, 4, sizeof(cl_mem), &chp_rtr_etok);
-			err |= clSetKernelArg(chk_moe_rtr_pf_w1_xmx, 5, sizeof(cl_mem), &ch_lamq_cbrtr);
+			err |= clSetKernelArg(chk_moe_rtr_pf_w1_xmx, 5, sizeof(cl_mem), &ch_lamq_cbrtr_bf16);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w1_xmx, 6, sizeof(int), &eo);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w1_xmx, 7, sizeof(int), &nb);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w1_xmx, 8, sizeof(int), &rate);
@@ -10179,7 +10197,7 @@ gpuchonklamqpfmoe(int sessid, int layer, int nt, int nact, int topk,
 			err |= clSetKernelArg(chk_moe_rtr_pf_w2_xmx, 2, sizeof(cl_ulong), &w2off);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w2_xmx, 3, sizeof(cl_mem), &chp_rtr_hrot);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w2_xmx, 4, sizeof(cl_mem), &chp_rtr_ewt);
-			err |= clSetKernelArg(chk_moe_rtr_pf_w2_xmx, 5, sizeof(cl_mem), &ch_lamq_cbrtr);
+			err |= clSetKernelArg(chk_moe_rtr_pf_w2_xmx, 5, sizeof(cl_mem), &ch_lamq_cbrtr_bf16);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w2_xmx, 6, sizeof(int), &eo);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w2_xmx, 7, sizeof(int), &nb);
 			err |= clSetKernelArg(chk_moe_rtr_pf_w2_xmx, 8, sizeof(int), &rate);
