@@ -1686,6 +1686,8 @@ struct ActiveTurn {
 	int pfoff;
 	int pfsysend;
 	int pfcachehit;
+	u64int sysh1;
+	u64int sysh2;
 	vlong tstart;
 	vlong lasttokns;
 	vlong tprefill;
@@ -1864,6 +1866,8 @@ turnbegin(ActiveTurn *at, Session *s, char *pbuf)
 		sys = s->session.config.sysprompt;
 		syslen = sys != nil ? strlen(sys) : 0;
 		prefixhash(s->session.ai, config.model, sys != nil ? sys : "", syslen, &s->turnh1, &s->turnh2);
+		at->sysh1 = s->turnh1;
+		at->sysh2 = s->turnh2;
 		if(sys != nil && sys[0] != '\0'){
 			hit = prefixload(&s->session, sys);
 			if(hit > 0){
@@ -2237,6 +2241,26 @@ schedadmit(ActiveTurn *slots, int *nactive, int maxslots)
 			break;
 		}
 		s = srvstate.workhead;
+		/* Coalesce duplicate sysprompt prefix misses: wait for the active
+		 * prefill to save the snapshot instead of running N duplicate prefills. */
+		if(s->first && !s->closing && !s->stop && !s->session.abort &&
+		   s->session.config.sysprompt != nil && s->session.config.sysprompt[0] != '\0'){
+			u64int h1, h2;
+			int i, dup = 0;
+			prefixhash(s->session.ai, config.model, s->session.config.sysprompt,
+				strlen(s->session.config.sysprompt), &h1, &h2);
+			for(i = 0; i < *nactive; i++){
+				if(slots[i].inprefill && slots[i].pfsysend > 0 &&
+				   slots[i].sysh1 == h1 && slots[i].sysh2 == h2){
+					dup = 1;
+					break;
+				}
+			}
+			if(dup){
+				qunlock(&srvstate.lk);
+				break;
+			}
+		}
 		srvstate.workhead = s->wnext;
 		if(srvstate.workhead == nil)
 			srvstate.worktail = nil;

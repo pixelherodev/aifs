@@ -5428,13 +5428,17 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 	return -1;
 }
 
+static void chmoecacheshrink(long long need);
+
 static void
 moecacheshrink(long long need)
 {
 	int k;
 
-	if(!moecache.enabled || moecache.nslots <= 0)
+	if(!moecache.enabled || moecache.nslots <= 0){
+		chmoecacheshrink(need);
 		return;
+	}
 	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100){
 		int dropk = -1, busy = 0, i;
 		cl_mem mem;
@@ -5482,6 +5486,7 @@ moecacheshrink(long long need)
 		moecache.vramfull = 0;
 		moecache.statshrinks++;
 	}
+	chmoecacheshrink(need);
 }
 
 /* VRAM freed (session finish/evict/demote) - pre-allocate slabs back toward
@@ -7276,6 +7281,7 @@ static cl_mem ch_ver_st[CHVER_MAX - 1], ch_ver_cv[CHVER_MAX - 1], ch_ver_logits,
 
 enum { MAXCHSLABS = 8 };
 static cl_mem chmoeslabs[MAXCHSLABS];
+static long long chmoeslabbytes[MAXCHSLABS];
 static int chmoenslabs, chmoeperslab;
 static int chmoeinitnslabs, chmoeinitcap;
 static int chmoecap, chmoeused, chmoenl, chmoene, chmoelat, chmoedff;
@@ -8296,7 +8302,8 @@ gpuchonkmoecacheinit(int nlayers, int nexperts, int moe_lat, int moe_dff, long l
 	}
 	for(i = 0; i < nslabs; i++){
 		int cnt = (i == nslabs - 1) ? (total - i * perslab) : perslab;
-		chmoeslabs[i] = clbufnew(CL_MEM_READ_WRITE, (size_t)cnt * (size_t)stride, NULL, "ch moe slab");
+		chmoeslabbytes[i] = (long long)cnt * (long long)stride;
+		chmoeslabs[i] = clbufnew(CL_MEM_READ_WRITE, (size_t)chmoeslabbytes[i], NULL, "ch moe slab");
 	}
 	ch_meh = clbufnew(CL_MEM_READ_WRITE, 32UL * (size_t)moe_dff * 4, NULL, "ch_meh");
 	chmoenslabs = nslabs;
@@ -9182,6 +9189,7 @@ gpuchonkpfinit(int maxb)
 		for(si = 2; si < chmoenslabs; si++){
 			clReleaseMemObject(chmoeslabs[si]);
 			chmoeslabs[si] = NULL;
+			chmoeslabbytes[si] = 0;
 		}
 		chmoenslabs = 2;
 		chmoecap = 2 * chmoeperslab;
@@ -10731,7 +10739,8 @@ gpuchonkpffree(void)
 		int si;
 		for(si = chmoenslabs; si < chmoeinitnslabs; si++){
 			int cnt = (si == chmoeinitnslabs - 1) ? (chmoeinitcap - si * chmoeperslab) : chmoeperslab;
-			chmoeslabs[si] = clbufnew(CL_MEM_READ_WRITE, (size_t)cnt * (size_t)chmoestride, NULL, "ch moe slab");
+			chmoeslabbytes[si] = (long long)cnt * (long long)chmoestride;
+			chmoeslabs[si] = clbufnew(CL_MEM_READ_WRITE, (size_t)chmoeslabbytes[si], NULL, "ch moe slab");
 		}
 		chmoenslabs = chmoeinitnslabs;
 		chmoecap = chmoeinitcap;
@@ -10739,4 +10748,36 @@ gpuchonkpffree(void)
 			chmoecap, (double)chmoecap * (double)chmoestride / (1024.0 * 1024.0 * 1024.0));
 	}
 	pthread_mutex_unlock(&gpulock);
+}
+
+static void
+chmoecacheshrink(long long need)
+{
+	while(chready && gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100 && chmoenslabs > 0){
+		int dropk = chmoenslabs - 1;
+		int i;
+		cl_mem mem = chmoeslabs[dropk];
+		if(mem == NULL){
+			chmoeslabbytes[dropk] = 0;
+			chmoenslabs = dropk;
+			continue;
+		}
+		gpufinish("chmoecacheshrink clFinish");
+		for(i = 0; i < chmoecap; i++){
+			int key = chmoeslotkey[i];
+			if(key >= 0){
+				chmoeslot[key] = -1;
+				chmoeslotkey[i] = -1;
+			}
+		}
+		chmoeused = 0;
+		chmoeslabs[dropk] = NULL;
+		gpuvrambytes -= chmoeslabbytes[dropk];
+		chmoeslabbytes[dropk] = 0;
+		chmoenslabs = dropk;
+		chmoecap = dropk * chmoeperslab;
+		clReleaseMemObject(mem);
+		fprintf(stderr, "gpu_ocl: shrunk chonk MoE cache (%d slots = %.2f GiB ring)\n",
+			chmoecap, (double)chmoecap * (double)chmoestride / (1024.0 * 1024.0 * 1024.0));
+	}
 }
