@@ -2556,7 +2556,7 @@ chonksteppar(int tid, int nactive, int *sense)
 			}
 			for(i = 0; i < topk; i++)
 				wt[i] = (wt[i] / wsum) * ai->moe_routedscale;
-			if(usevnni){
+			if(ai->ch_quantfmt == 0 && usevnni){
 				chmxfp4quantx(cw.pf_xq1 + (vlong)t * xq1s,
 					cw.pf_xsum1 + (vlong)t * xsum1s,
 					cw.pf_xs1 + (vlong)t * xs1s,
@@ -2597,6 +2597,42 @@ chonksteppar(int tid, int nactive, int *sense)
 		schar *xq2b = nil;
 		int *xsum2b = nil;
 		float *xs2b = nil;
+
+		if(ai->ch_quantfmt == 1){
+			float xrot1[768], hrot[4096];
+			assert(lat <= 768 && edff <= 4096);
+			memset(ls, 0, (ulong)nt * (ulong)lat * sizeof(float));
+			for(;;){
+				int ai0 = (int)ainc(&cw.gpujob1) - 1;
+				int eid, off, cnt, p, j;
+				Tensor *w1t, *w2t;
+				int rate1, rate2, nw1, nw2;
+				if(ai0 >= nact)
+					break;
+				eid = cw.pf_act[ai0];
+				off = cw.pf_eoff[eid];
+				cnt = cw.pf_ecnt[eid];
+				w1t = &lw->mxw1[eid];
+				w2t = &lw->mxw2[eid];
+				rate1 = w1t->kind - RTR1;
+				rate2 = w2t->kind - RTR1;
+				nw1 = lamq.rtrnwords[rate1];
+				nw2 = (lamq.rtrnwords[rate2] * 16) / 3;
+				for(p = 0; p < cnt; p++){
+					int t = cw.pf_etok[off + p];
+					float wi = cw.pf_ewt[off + p];
+					float *dst = ls + (vlong)t * lat;
+					lamqrhtfwd(xrot1, cw.pf_mlatx + (vlong)t * lat, lamq.rtrsigns768, lat);
+					lamq_rtr_fast(eh, (uchar*)w1t->data, edff, lat, nw1, rate1, xrot1, lamq.cbrtr, 0, edff);
+					chclampedrelu2(eh, edff, ai->sqreluclamp);
+					lamqrhtfwd(hrot, eh, lamq.rtrsigns4096, edff);
+					lamq_rtr_fast(eo, (uchar*)w2t->data, lat, edff, nw2, rate2, hrot, lamq.cbrtr, 0, lat);
+					for(j = 0; j < lat; j++)
+						dst[j] += wi * eo[j];
+				}
+			}
+			return;
+		}
 
 		if(usevnni){
 			eh4 = malloc((ulong)4 * (ulong)edff * sizeof(float));
@@ -2965,7 +3001,15 @@ chonkgpuwarmcache(AI *ai)
 		qsort(ents, (ulong)n, sizeof(ChFreqEnt), chfreqcmp);
 		for(e = 0; e < n; e++){
 			LayerWeights *lw = &ai->layers[ents[e].layer];
-			if(gpuchonkmoeseed(ents[e].layer, ents[e].eid, lw->mxw1[ents[e].eid].data, lw->mxw2[ents[e].eid].data))
+			int ok;
+			if(ai->ch_quantfmt == 1)
+				ok = gpuchonklamqmoeseed(ents[e].layer, ents[e].eid,
+					lw->mxw1[ents[e].eid].data, lw->mxw2[ents[e].eid].data,
+					lw->mxw1[ents[e].eid].kind - RTR1);
+			else
+				ok = gpuchonkmoeseed(ents[e].layer, ents[e].eid,
+					lw->mxw1[ents[e].eid].data, lw->mxw2[ents[e].eid].data);
+			if(ok)
 				seeded++;
 		}
 		if(seeded > 0)
@@ -3276,8 +3320,8 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 		return -1;
 	chonkpfbufinit(ai, chpfb, nactive);
 	cw.s = s;
-	usegpumoe = (ntokens >= 2048) && gpuchonkpfmoeready() && ne <= 512;
-	if(getenv("AIGPU_PFMOE") != nil && getenv("AIGPU_PFMOE")[0] == '1')
+	usegpumoe = (ai->ch_quantfmt == 0) && (ntokens >= 2048) && gpuchonkpfmoeready() && ne <= 512;
+	if(ai->ch_quantfmt == 0 && getenv("AIGPU_PFMOE") != nil && getenv("AIGPU_PFMOE")[0] == '1')
 		usegpumoe = gpuchonkpfmoeready() && ne <= 512;
 	for(pos = 0; pos < ntokens; pos += chpfb){
 		int nt = ntokens - pos;
@@ -3343,7 +3387,7 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 					mwait(&pool.donegen[i], targetgen);
 				pool.taskmode = TASK_FORWARD;
 				cw.gpupf = 0;
-				int usecache = (!usegpumoe && nt <= 4 && chgpu_inited);
+				int usecache = (ai->ch_quantfmt == 0 && !usegpumoe && nt <= 4 && chgpu_inited);
 				float *hotsums = nil;
 				unsigned int cmasks[4];
 				memset(cw.pf_ecnt, 0, (ulong)ne * sizeof(int));
@@ -3490,7 +3534,7 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 					pool.wall.w13 += nsec() - w0;
 					pool.wall.bytes_w13 += ebytes;
 				} else {
-					if(!usecache){
+					if(!usecache && ai->ch_quantfmt == 0){
 						for(i = 0; i < nact; i++){
 							int eid = cw.pf_act[i];
 							if(cw.pf_ecnt[eid] >= 2)
@@ -3569,9 +3613,9 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 	u32int targetgen;
 	vlong w0;
 
-	if(ai->ch_quantfmt == 0 && ntokens >= 4 && logitsout == nil)
+	if(ntokens >= 4 && logitsout == nil)
 		return chonkgpuprefill(s, tokens, ntokens, startpos);
-	if(ai->ch_quantfmt == 0 && ntokens >= 4 && logitsout != nil){
+	if(ntokens >= 4 && logitsout != nil){
 		if(chonkgpuprefill(s, tokens, ntokens - 1, startpos) < 0)
 			return -1;
 		gpuchonkpffree();

@@ -8649,6 +8649,39 @@ gpuchonkmoeseed(int layer, int eid, void *w1ptr, void *w2ptr)
 	return 1;
 }
 
+int
+gpuchonklamqmoeseed(int layer, int eid, void *w1ptr, void *w2ptr, int rate)
+{
+	int key, ns, s, so;
+	long long w1b, w2b;
+	cl_ulong base;
+
+	if(!chready || !ch_lamq_mode || chmoecap <= 0 || chmoeused >= chmoecap || layer < 0 || layer >= chmoenl || eid < 0 || eid >= chmoene)
+		return 0;
+	if(rate < 0 || rate > 6)
+		return 0;
+	pthread_mutex_lock(&gpulock);
+	key = layer * chmoene + eid;
+	if(chmoeslot[key] >= 0 || chmoeused >= chmoecap){
+		pthread_mutex_unlock(&gpulock);
+		return 0;
+	}
+	w1b = ((long long)chmoedff * chmoelat * (4 + rate)) / 32 + (long long)chmoedff * 2;
+	w2b = ((long long)chmoelat * chmoedff * (4 + rate)) / 32 + (long long)chmoelat * 2;
+	ns = chmoeused++;
+	s = ns / chmoeperslab;
+	so = ns % chmoeperslab;
+	base = (cl_ulong)so * (cl_ulong)chmoestride;
+	clwrite(chmoeslabs[s], CL_FALSE, (size_t)base, (size_t)w1b, w1ptr, "lamq seed w1");
+	clwrite(chmoeslabs[s], CL_FALSE, (size_t)(base + (cl_ulong)chmoew1b), (size_t)w2b, w2ptr, "lamq seed w2");
+	ch_lamq_slotrate[ns] = rate;
+	clEnqueueWriteBuffer(gpuq, ch_lamq_slotrate_gpu, CL_FALSE, (size_t)ns * sizeof(int), sizeof(int), &ch_lamq_slotrate[ns], 0, NULL, NULL);
+	chmoeslot[key] = ns;
+	chmoeslotkey[ns] = key;
+	pthread_mutex_unlock(&gpulock);
+	return 1;
+}
+
 void
 gpuchonkmoestats(long long *hits, long long *total, int *used, int *cap, long long *bytes)
 {

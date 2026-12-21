@@ -225,6 +225,7 @@ void gpuchonkmoecacheinit(int nlayers, int nexperts, int moe_lat, int moe_dff, l
 unsigned int gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs);
 unsigned int gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs, int *rates);
 int gpuchonkmoeseed(int layer, int eid, void *w1ptr, void *w2ptr);
+int gpuchonklamqmoeseed(int layer, int eid, void *w1ptr, void *w2ptr, int rate);
 void gpuchonkmoepost(int sessid, int layer, float *latsum);
 void gpuchonkmoestats(long long *hits, long long *total, int *used, int *cap, long long *bytes);
 void gpuchonkcls(int sessid, float *logitsout);
