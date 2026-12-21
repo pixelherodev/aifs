@@ -7486,8 +7486,8 @@ gpuchonklamqinit(float *cblm6, float *cbrtr, float *paley12, float *signs768, fl
 		ch_lamq_s4096 = clbufnew(CL_MEM_READ_WRITE, 4096 * 4, NULL, "lamq s4096");
 		ch_lamq_xrot = clbufnew(CL_MEM_READ_WRITE, 4096 * 4, NULL, "lamq xrot");
 		ch_lamq_ehrot = clbufnew(CL_MEM_READ_WRITE, 16 * 4096 * 4, NULL, "lamq ehrot");
-		ch_lamq_slbuf = clbufnew(CL_MEM_READ_ONLY, 16 * sizeof(int), NULL, "lamq sl");
-		ch_lamq_wtbuf = clbufnew(CL_MEM_READ_ONLY, 16 * sizeof(float), NULL, "lamq wt");
+		ch_lamq_slbuf = clbufnew(CL_MEM_READ_ONLY, 64 * 16 * sizeof(int), NULL, "lamq sl");
+		ch_lamq_wtbuf = clbufnew(CL_MEM_READ_ONLY, 64 * 16 * sizeof(float), NULL, "lamq wt");
 	}
 	clwrite(ch_lamq_cblm6, CL_FALSE, 0, 64 * 4, cblm6, "lamq cblm6 wr");
 	clwrite(ch_lamq_cbrtr, CL_FALSE, 0, 4096 * 4, cbrtr, "lamq cbrtr wr");
@@ -8504,22 +8504,26 @@ gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **
 			int slotbase = si * chmoeperslab;
 			while(off0 < cnt[si]){
 				int nh = cnt[si] - off0;
-				int sl_arr[16];
-				float wt_arr[16];
+				static int sl_ring[64][16];
+				static float wt_ring[64][16];
+				static int ringidx;
+				int rslot = ringidx;
+				int sloff = rslot * 16;
 				size_t l1[2] = { 128, 1 }, g1[2];
 				size_t l2 = 128, g2 = (size_t)((chmoelat + 7) >> 3) * 128;
-				size_t rhtg = (size_t)nh * rl;
+				size_t rhtg;
 				cl_ulong stride = (cl_ulong)chmoestride;
 				cl_ulong w2off = (cl_ulong)chmoew1b;
 				int k;
+				ringidx = (ringidx + 1) & 63;
 				if(nh > 16) nh = 16;
 				rhtg = (size_t)nh * rl;
 				for(k = 0; k < nh; k++){
-					sl_arr[k] = slots_s[si][off0 + k];
-					wt_arr[k] = wts_s[si][off0 + k];
+					sl_ring[rslot][k] = slots_s[si][off0 + k];
+					wt_ring[rslot][k] = wts_s[si][off0 + k];
 				}
-				clEnqueueWriteBuffer(gpuq, ch_lamq_slbuf, CL_TRUE, 0, (size_t)nh * sizeof(int), sl_arr, 0, NULL, NULL);
-				clEnqueueWriteBuffer(gpuq, ch_lamq_wtbuf, CL_TRUE, 0, (size_t)nh * sizeof(float), wt_arr, 0, NULL, NULL);
+				clEnqueueWriteBuffer(gpuq, ch_lamq_slbuf, CL_FALSE, (size_t)sloff * sizeof(int), (size_t)nh * sizeof(int), sl_ring[rslot], 0, NULL, NULL);
+				clEnqueueWriteBuffer(gpuq, ch_lamq_wtbuf, CL_FALSE, (size_t)sloff * sizeof(float), (size_t)nh * sizeof(float), wt_ring[rslot], 0, NULL, NULL);
 				g1[0] = (size_t)((chmoedff + 7) >> 3) * 128;
 				g1[1] = (size_t)nh;
 				err = clSetKernelArg(chk_moe_rtr_w1_relu2, 0, sizeof(cl_mem), &ch_meh);
@@ -8530,9 +8534,10 @@ gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **
 				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 5, sizeof(cl_mem), &ch_lamq_cbrtr);
 				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 6, sizeof(cl_ulong), &stride);
 				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 7, sizeof(int), &slotbase);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 8, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 9, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 10, sizeof(float), &chcfg.sqreluclamp);
+				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 8, sizeof(int), &sloff);
+				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 9, sizeof(int), &chmoedff);
+				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 10, sizeof(int), &chmoelat);
+				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 11, sizeof(float), &chcfg.sqreluclamp);
 				if(err == CL_SUCCESS)
 					err = chenqprof(CHP_MOE_W1, chk_moe_rtr_w1_relu2, 2, g1, l1);
 				if(err != CL_SUCCESS) gpuwarn("lamq rtr w1", err);
@@ -8558,9 +8563,10 @@ gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **
 				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 7, sizeof(cl_ulong), &stride);
 				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 8, sizeof(cl_ulong), &w2off);
 				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 9, sizeof(int), &slotbase);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 10, sizeof(int), &nh);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 11, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 12, sizeof(int), &chmoedff);
+				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 10, sizeof(int), &sloff);
+				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 11, sizeof(int), &nh);
+				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 12, sizeof(int), &chmoelat);
+				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 13, sizeof(int), &chmoedff);
 				if(err == CL_SUCCESS)
 					err = chenqprof(CHP_MOE_W2, chk_moe_rtr_w2_sum, 1, &g2, &l2);
 				if(err != CL_SUCCESS) gpuwarn("lamq rtr w2", err);
