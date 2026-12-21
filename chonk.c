@@ -2599,8 +2599,23 @@ chonksteppar(int tid, int nactive, int *sense)
 		float *xs2b = nil;
 
 		if(ai->ch_quantfmt == 1){
-			float xrot1[768], hrot[4096];
+			enum { PF_RB = 16 };
+			float *xrotb[PF_RB], *ehb[PF_RB], *hrotb[PF_RB], *eob[PF_RB];
+			float *xrotp, *ehp, *hrotp, *eop;
+			int q;
 			assert(lat <= 768 && edff <= 4096);
+			xrotp = malloc((ulong)PF_RB * (ulong)lat * sizeof(float));
+			ehp = malloc((ulong)PF_RB * (ulong)edff * sizeof(float));
+			hrotp = malloc((ulong)PF_RB * (ulong)edff * sizeof(float));
+			eop = malloc((ulong)PF_RB * (ulong)lat * sizeof(float));
+			if(xrotp == nil || ehp == nil || hrotp == nil || eop == nil)
+				sysfatal("chonksteppar: out of memory (lamq pf)");
+			for(q = 0; q < PF_RB; q++){
+				xrotb[q] = xrotp + (vlong)q * lat;
+				ehb[q] = ehp + (vlong)q * edff;
+				hrotb[q] = hrotp + (vlong)q * edff;
+				eob[q] = eop + (vlong)q * lat;
+			}
 			memset(ls, 0, (ulong)nt * (ulong)lat * sizeof(float));
 			for(;;){
 				int ai0 = (int)ainc(&cw.gpujob1) - 1;
@@ -2618,19 +2633,32 @@ chonksteppar(int tid, int nactive, int *sense)
 				rate2 = w2t->kind - RTR1;
 				nw1 = lamq.rtrnwords[rate1];
 				nw2 = (lamq.rtrnwords[rate2] * 16) / 3;
-				for(p = 0; p < cnt; p++){
-					int t = cw.pf_etok[off + p];
-					float wi = cw.pf_ewt[off + p];
-					float *dst = ls + (vlong)t * lat;
-					lamqrhtfwd(xrot1, cw.pf_mlatx + (vlong)t * lat, lamq.rtrsigns768, lat);
-					lamq_rtr_fast(eh, (uchar*)w1t->data, edff, lat, nw1, rate1, xrot1, lamq.cbrtr, 0, edff);
-					chclampedrelu2(eh, edff, ai->sqreluclamp);
-					lamqrhtfwd(hrot, eh, lamq.rtrsigns4096, edff);
-					lamq_rtr_fast(eo, (uchar*)w2t->data, lat, edff, nw2, rate2, hrot, lamq.cbrtr, 0, lat);
-					for(j = 0; j < lat; j++)
-						dst[j] += wi * eo[j];
+				for(p = 0; p < cnt; ){
+					int nb = cnt - p;
+					if(nb > PF_RB)
+						nb = PF_RB;
+					for(q = 0; q < nb; q++){
+						int t = cw.pf_etok[off + p + q];
+						lamqrhtfwd(xrotb[q], cw.pf_mlatx + (vlong)t * lat, lamq.rtrsigns768, lat);
+					}
+					lamq_rtr_batch(ehb, (uchar*)w1t->data, edff, lat, nw1, rate1, xrotb, nb, lamq.cbrtr, 0, edff, lamq.wrow_t[tid]);
+					for(q = 0; q < nb; q++){
+						chclampedrelu2(ehb[q], edff, ai->sqreluclamp);
+						lamqrhtfwd(hrotb[q], ehb[q], lamq.rtrsigns4096, edff);
+					}
+					lamq_rtr_batch(eob, (uchar*)w2t->data, lat, edff, nw2, rate2, hrotb, nb, lamq.cbrtr, 0, lat, lamq.wrow_t[tid]);
+					for(q = 0; q < nb; q++){
+						int t = cw.pf_etok[off + p + q];
+						float wi = cw.pf_ewt[off + p + q];
+						float *dst = ls + (vlong)t * lat;
+						float *eoq = eob[q];
+						for(j = 0; j < lat; j++)
+							dst[j] += wi * eoq[j];
+					}
+					p += nb;
 				}
 			}
+			free(xrotp); free(ehp); free(hrotp); free(eop);
 			return;
 		}
 
