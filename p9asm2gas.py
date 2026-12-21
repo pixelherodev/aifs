@@ -31,6 +31,7 @@ SIGS = {
     "mxfp4gemv_avx2":        "iiiiii",
     "lamqq4g64_avx2":        "iiiiiii",
     "lamqdot4_avx2":         "iiiiiii",
+    "lamqgemm4x3_avx2":      "iiii",
     "gdnchunk_avx512":       "iiiiiiiiff",
     "gemvbf16_8_avx512":     "iiiiii",
     "vecaddscaled_avx512":   "iiif",

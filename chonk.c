@@ -103,6 +103,7 @@ struct LamqSign {
 #ifdef ARCH6
 extern void lamqq4g64_avx2(float *out, uchar *data, int rows, int cols, float *x, int r0, int r1);
 extern void lamqdot4_avx2(float *out4, float *w, float *x0, float *x1, float *x2, float *x3, int cols);
+extern void lamqgemm4x3_avx2(float *out12, float **w4, float **x3, int cols);
 #endif
 
 static void
@@ -305,7 +306,7 @@ static struct {
 	float moexrot1[768];
 	float moeh[32][4096];
 	float moehrot[32][4096];
-	float *wrow_t[MAXTHREADS];
+	float *wrow_t[MAXTHREADS][4];
 	int maxb;
 	/* Batched prefill / MTP verify scratch (LAMQ_MAXB tokens). */
 	int bready;
@@ -1757,8 +1758,38 @@ lamq_apply_dot_batch(float **outs, int r, float *wrow, float **xs, int nt, int c
 }
 
 static void
+lamq_apply_dot4x3_batch(float **outs, int r, float **w4, float **xs, int nt, int cols, float s4[4])
+{
+	int b0, bn, rr;
+	float o12[12];
+
+#ifdef ARCH6
+	if((cols & 7) == 0 && nt >= 3){
+		for(b0 = 0; b0 + 2 < nt; b0 += 3){
+			float *x3[3] = { xs[b0], xs[b0 + 1], xs[b0 + 2] };
+			lamqgemm4x3_avx2(o12, w4, x3, cols);
+			for(rr = 0; rr < 4; rr++){
+				float sc = s4[rr];
+				outs[b0][r + rr]     = o12[rr * 3]     * sc;
+				outs[b0 + 1][r + rr] = o12[rr * 3 + 1] * sc;
+				outs[b0 + 2][r + rr] = o12[rr * 3 + 2] * sc;
+			}
+		}
+		bn = nt - b0;
+		if(bn > 0){
+			for(rr = 0; rr < 4; rr++)
+				lamq_apply_dot_batch(outs, r + rr, w4[rr], xs + b0, bn, cols, s4[rr]);
+		}
+		return;
+	}
+#endif
+	for(rr = 0; rr < 4; rr++)
+		lamq_apply_dot_batch(outs, r + rr, w4[rr], xs, nt, cols, s4[rr]);
+}
+
+static void
 lamq_lm6_batch(float **outs, uchar *data, int rows, int cols, float **xrots, int nt,
-               float *cb, float (*cb2)[2], int r0, int r1, float *wrow)
+               float *cb, float (*cb2)[2], int r0, int r1, float *wrow[4])
 {
 	int rb = (cols * 3) >> 2;
 	ushort *sc = (ushort*)(data + (vlong)rows * rb);
@@ -1769,19 +1800,29 @@ lamq_lm6_batch(float **outs, uchar *data, int rows, int cols, float **xrots, int
 		lamq_lm6_fast(outs[0], data, rows, cols, xrots[0], cb, cb2, r0, r1);
 		return;
 	}
-	for(r = r0; r < r1; r++){
-		lamq_dequant_row_lm6(wrow, data + (vlong)r * rb, cols, cb, cb2);
-		lamq_apply_dot_batch(outs, r, wrow, xrots, nt, cols, f16f(sc[r]));
+	for(r = r0; r + 3 < r1; r += 4){
+		float s4[4];
+		int k;
+		for(k = 0; k < 4; k++){
+			lamq_dequant_row_lm6(wrow[k], data + (vlong)(r + k) * rb, cols, cb, cb2);
+			s4[k] = f16f(sc[r + k]);
+		}
+		lamq_apply_dot4x3_batch(outs, r, wrow, xrots, nt, cols, s4);
+	}
+	for(; r < r1; r++){
+		lamq_dequant_row_lm6(wrow[0], data + (vlong)r * rb, cols, cb, cb2);
+		lamq_apply_dot_batch(outs, r, wrow[0], xrots, nt, cols, f16f(sc[r]));
 	}
 }
 
 static void
-lamq_q4g64_batch(float **outs, uchar *data, int rows, int cols, float **xs, int nt, int r0, int r1, float *wrow)
+lamq_q4g64_batch(float **outs, uchar *data, int rows, int cols, float **xs, int nt, int r0, int r1, float *wrow[4])
 {
 	int ng = cols >> 6;
 	int rb = cols >> 1;
 	ushort *sc = (ushort*)(data + (vlong)rows * rb);
 	ushort *bi = sc + (vlong)rows * ng;
+	float s4[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 	int r;
 
 	assert(nt <= LAMQ_MAXB && cols <= 12288);
@@ -1794,15 +1835,22 @@ lamq_q4g64_batch(float **outs, uchar *data, int rows, int cols, float **xs, int 
 			lamqq4g64rows(outs[0], data, rows, cols, xs[0], r0, r1);
 		return;
 	}
-	for(r = r0; r < r1; r++){
-		lamq_dequant_row_q4g64(wrow, data + (vlong)r * rb, sc + (vlong)r * ng, bi + (vlong)r * ng, cols);
-		lamq_apply_dot_batch(outs, r, wrow, xs, nt, cols, 1.0f);
+	for(r = r0; r + 3 < r1; r += 4){
+		int k;
+		for(k = 0; k < 4; k++)
+			lamq_dequant_row_q4g64(wrow[k], data + (vlong)(r + k) * rb,
+				sc + (vlong)(r + k) * ng, bi + (vlong)(r + k) * ng, cols);
+		lamq_apply_dot4x3_batch(outs, r, wrow, xs, nt, cols, s4);
+	}
+	for(; r < r1; r++){
+		lamq_dequant_row_q4g64(wrow[0], data + (vlong)r * rb, sc + (vlong)r * ng, bi + (vlong)r * ng, cols);
+		lamq_apply_dot_batch(outs, r, wrow[0], xs, nt, cols, 1.0f);
 	}
 }
 
 static void
 lamq_rtr_batch(float **outs, uchar *data, int rows, int cols, int nw, int rate,
-               float **xrots, int nt, float *cb, int r0, int r1, float *wrow)
+               float **xrots, int nt, float *cb, int r0, int r1, float *wrow[4])
 {
 	vlong rb = (vlong)nw * 4;
 	ushort *sc = (ushort*)(data + (vlong)rows * rb);
@@ -1813,47 +1861,56 @@ lamq_rtr_batch(float **outs, uchar *data, int rows, int cols, int nw, int rate,
 		lamq_rtr_fast(outs[0], data, rows, cols, nw, rate, xrots[0], cb, r0, r1);
 		return;
 	}
-	for(r = r0; r < r1; r++){
-		lamq_dequant_row_rtr(wrow, data + (vlong)r * rb, cols, nw, rate, cb);
-		lamq_apply_dot_batch(outs, r, wrow, xrots, nt, cols, f16f(sc[r]));
+	for(r = r0; r + 3 < r1; r += 4){
+		float s4[4];
+		int k;
+		for(k = 0; k < 4; k++){
+			lamq_dequant_row_rtr(wrow[k], data + (vlong)(r + k) * rb, cols, nw, rate, cb);
+			s4[k] = f16f(sc[r + k]);
+		}
+		lamq_apply_dot4x3_batch(outs, r, wrow, xrots, nt, cols, s4);
+	}
+	for(; r < r1; r++){
+		lamq_dequant_row_rtr(wrow[0], data + (vlong)r * rb, cols, nw, rate, cb);
+		lamq_apply_dot_batch(outs, r, wrow[0], xrots, nt, cols, f16f(sc[r]));
 	}
 }
 
 static void
-lamq_dense_batch(float **outs, Tensor *w, float **xs, int nt, int r0, int r1)
+lamq_dense_batch(float **outs, Tensor *w, float **xs, int nt, int r0, int r1, float *wrow[4])
 {
-	int r, c, b, cols = w->cols;
-	float acc[LAMQ_MAXB];
+	float s4[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	int r, c, cols = w->cols, k;
 
-	assert(nt <= LAMQ_MAXB);
+	assert(nt <= LAMQ_MAXB && cols <= 12288);
 	if(w->kind == BF16){
 		ushort *wd = (ushort*)w->data;
-		for(r = r0; r < r1; r++){
-			ushort *wr = wd + (vlong)r * cols;
-			for(b = 0; b < nt; b++)
-				acc[b] = 0.0f;
-			for(c = 0; c < cols; c++){
-				float wv = bf16f(wr[c]);
-				for(b = 0; b < nt; b++)
-					acc[b] += wv * xs[b][c];
+		for(r = r0; r + 3 < r1; r += 4){
+			for(k = 0; k < 4; k++){
+				ushort *wr = wd + (vlong)(r + k) * cols;
+				float *dst = wrow[k];
+				for(c = 0; c < cols; c++)
+					dst[c] = bf16f(wr[c]);
 			}
-			for(b = 0; b < nt; b++)
-				outs[b][r] = acc[b];
+			lamq_apply_dot4x3_batch(outs, r, wrow, xs, nt, cols, s4);
+		}
+		for(; r < r1; r++){
+			ushort *wr = wd + (vlong)r * cols;
+			float *dst = wrow[0];
+			for(c = 0; c < cols; c++)
+				dst[c] = bf16f(wr[c]);
+			lamq_apply_dot_batch(outs, r, dst, xs, nt, cols, 1.0f);
 		}
 	} else if(w->kind == F32){
 		float *wd = (float*)w->data;
-		for(r = r0; r < r1; r++){
-			float *wr = wd + (vlong)r * cols;
-			for(b = 0; b < nt; b++)
-				acc[b] = 0.0f;
-			for(c = 0; c < cols; c++){
-				float wv = wr[c];
-				for(b = 0; b < nt; b++)
-					acc[b] += wv * xs[b][c];
-			}
-			for(b = 0; b < nt; b++)
-				outs[b][r] = acc[b];
+		for(r = r0; r + 3 < r1; r += 4){
+			float *wp[4];
+			for(k = 0; k < 4; k++)
+				wp[k] = wd + (vlong)(r + k) * cols;
+			lamq_apply_dot4x3_batch(outs, r, wp, xs, nt, cols, s4);
 		}
+		for(; r < r1; r++)
+			lamq_apply_dot_batch(outs, r, wd + (vlong)r * cols, xs, nt, cols, 1.0f);
 	} else {
 		sysfatal("lamq_dense_batch: unsupported kind %d", w->kind);
 	}
@@ -1912,8 +1969,11 @@ lamqbatchbufinit(AI *ai)
 		assert(lamq.beh[b] != nil && lamq.behr[b] != nil);
 	}
 	for(b = 0; b < MAXTHREADS; b++){
-		lamq.wrow_t[b] = malloc(12288 * sizeof(float));
-		assert(lamq.wrow_t[b] != nil);
+		int k;
+		for(k = 0; k < 4; k++){
+			lamq.wrow_t[b][k] = malloc(12288 * sizeof(float));
+			assert(lamq.wrow_t[b][k] != nil);
+		}
 	}
 	lamq.bready = 1;
 	unlock(&lamq.slk);
@@ -1940,7 +2000,7 @@ lamqgemvbatchpar(float **outs, Tensor *w, float **xs, int nt, int tid, int nacti
 	if(w->kind == Q4_G64)
 		lamq_q4g64_batch(outs, (uchar*)w->data, w->rows, w->cols, xs, nt, r0, r1, lamq.wrow_t[tid]);
 	else
-		lamq_dense_batch(outs, w, xs, nt, r0, r1);
+		lamq_dense_batch(outs, w, xs, nt, r0, r1, lamq.wrow_t[tid]);
 }
 
 static void
