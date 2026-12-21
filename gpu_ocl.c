@@ -7209,7 +7209,7 @@ struct ChonkBuf {
 
 typedef struct ChonkSess ChonkSess;
 struct ChonkSess {
-	int used, capseq;
+	int used, capseq, kvhost;
 	cl_mem wrstreams, gdpstate, gdpconv;
 	cl_mem kcache, vcache, idxcache;
 };
@@ -7965,6 +7965,8 @@ chsessensure(ChonkSess *cs, int needpos)
 	}
 	if(needpos > cs->capseq){
 		int ncap = cs->capseq ? cs->capseq : 1024;
+		int usehost = (cs->kvhost || needpos > 16384 || getenv("CHONK_KV_HOST") != NULL);
+		cl_mem_flags kvflags = usehost ? (CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR) : CL_MEM_READ_WRITE;
 		size_t kbsz, ibsz;
 		cl_mem nk, nv, ni;
 		if(needpos <= 32768){
@@ -7974,10 +7976,15 @@ chsessensure(ChonkSess *cs, int needpos)
 		}
 		kbsz = (size_t)chcfg.nfull * ncap * chcfg.dhead * 4;
 		ibsz = (size_t)chcfg.nfull * ncap * chcfg.dsa_dhead * 4;
-		chmoecacheshrink((long long)(kbsz * 2 + ibsz));
-		nk = clbufnew(CL_MEM_READ_WRITE, kbsz, NULL, "ch kcache");
-		nv = clbufnew(CL_MEM_READ_WRITE, kbsz, NULL, "ch vcache");
+		chmoecacheshrink((long long)(usehost ? ibsz : (kbsz * 2 + ibsz)));
+		nk = clbufnew(kvflags, kbsz, NULL, usehost ? "ch kcache host" : "ch kcache");
+		nv = clbufnew(kvflags, kbsz, NULL, usehost ? "ch vcache host" : "ch vcache");
 		ni = clbufnew(CL_MEM_READ_WRITE, ibsz, NULL, "ch idxcache");
+		if(usehost && !cs->kvhost){
+			fprintf(stderr, "gpu_ocl: chonk KV offload -> host RAM (cap=%d, %.1f MiB KV, idxcache %.1f MiB VRAM)\n",
+				ncap, (double)(kbsz * 2) / (1024.0 * 1024.0), (double)ibsz / (1024.0 * 1024.0));
+		}
+		cs->kvhost = usehost;
 		if(cs->capseq > 0){
 			int f;
 			for(f = 0; f < chcfg.nfull; f++){
