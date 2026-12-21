@@ -8509,8 +8509,8 @@ gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **
 				static int ringidx;
 				int rslot = ringidx;
 				int sloff = rslot * 16;
-				size_t l1[2] = { 128, 1 }, g1[2];
-				size_t l2 = 128, g2 = (size_t)((chmoelat + 7) >> 3) * 128;
+				size_t l1[2] = { 256, 1 }, g1[2];
+				size_t l2 = 256, g2 = (size_t)((chmoelat + 15) >> 4) * 256;
 				size_t rhtg;
 				cl_ulong stride = (cl_ulong)chmoestride;
 				cl_ulong w2off = (cl_ulong)chmoew1b;
@@ -8524,7 +8524,7 @@ gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **
 				}
 				clEnqueueWriteBuffer(gpuq, ch_lamq_slbuf, CL_FALSE, (size_t)sloff * sizeof(int), (size_t)nh * sizeof(int), sl_ring[rslot], 0, NULL, NULL);
 				clEnqueueWriteBuffer(gpuq, ch_lamq_wtbuf, CL_FALSE, (size_t)sloff * sizeof(float), (size_t)nh * sizeof(float), wt_ring[rslot], 0, NULL, NULL);
-				g1[0] = (size_t)((chmoedff + 7) >> 3) * 128;
+				g1[0] = (size_t)((chmoedff + 15) >> 4) * 256;
 				g1[1] = (size_t)nh;
 				err = clSetKernelArg(chk_moe_rtr_w1_relu2, 0, sizeof(cl_mem), &ch_meh);
 				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 1, sizeof(cl_mem), &chmoeslabs[si]);
