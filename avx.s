@@ -2690,3 +2690,74 @@ lq4_grp:
 lq4_done:
 	VZEROUPPER
 	RET
+
+/* void lamqdot4_avx2(float *out4, float *w, float *x0, float *x1, float *x2, float *x3, int cols) */
+TEXT lamqdot4_avx2(SB), 0, $0
+	MOVQ	BP, DI			/* out4 */
+	MOVQ	w+8(FP), SI		/* w */
+	MOVQ	x0+16(FP), R8		/* x0 */
+	MOVQ	x1+24(FP), R9		/* x1 */
+	MOVQ	x2+32(FP), R10		/* x2 */
+	MOVQ	x3+40(FP), R11		/* x3 */
+	MOVL	cols+48(FP), CX		/* cols */
+	VXORPS_Y(0, 0, 0)
+	VXORPS_Y(1, 1, 1)
+	VXORPS_Y(2, 2, 2)
+	VXORPS_Y(3, 3, 3)
+	SHRL	$3, CX			/* cols / 8 */
+	TESTL	CX, CX
+	JLE	ld4_hsum
+
+ld4_loop:
+	VMOVUPS_YLD0(4, R_SI)		/* w[j..j+7] */
+	VFMADD231PS_YM0(0, 4, R_R8)
+	VFMADD231PS_YM0(1, 4, R_R9)
+	VFMADD231PS_YM0(2, 4, R_R10)
+	VFMADD231PS_YM0(3, 4, R_R11)
+	ADDQ	$32, SI
+	ADDQ	$32, R8
+	ADDQ	$32, R9
+	ADDQ	$32, R10
+	ADDQ	$32, R11
+	DECL	CX
+	JNZ	ld4_loop
+
+ld4_hsum:
+	/* hsum Y0 -> out4[0] */
+	VEXTRACTF128(4, 0, 1)
+	VADDPS_X(0, 0, 4)
+	VMOVHLPS_X(4, 0, 0)
+	VADDPS_X(0, 0, 4)
+	VSHUFPS_X(4, 0, 0, 0x55)
+	VADDSS_X(0, 0, 4)
+	MOVSS	X0, 0(DI)
+
+	/* hsum Y1 -> out4[1] */
+	VEXTRACTF128(4, 1, 1)
+	VADDPS_X(1, 1, 4)
+	VMOVHLPS_X(4, 1, 1)
+	VADDPS_X(1, 1, 4)
+	VSHUFPS_X(4, 1, 1, 0x55)
+	VADDSS_X(1, 1, 4)
+	MOVSS	X1, 4(DI)
+
+	/* hsum Y2 -> out4[2] */
+	VEXTRACTF128(4, 2, 1)
+	VADDPS_X(2, 2, 4)
+	VMOVHLPS_X(4, 2, 2)
+	VADDPS_X(2, 2, 4)
+	VSHUFPS_X(4, 2, 2, 0x55)
+	VADDSS_X(2, 2, 4)
+	MOVSS	X2, 8(DI)
+
+	/* hsum Y3 -> out4[3] */
+	VEXTRACTF128(4, 3, 1)
+	VADDPS_X(3, 3, 4)
+	VMOVHLPS_X(4, 3, 3)
+	VADDPS_X(3, 3, 4)
+	VSHUFPS_X(4, 3, 3, 0x55)
+	VADDSS_X(3, 3, 4)
+	MOVSS	X3, 12(DI)
+
+	VZEROUPPER
+	RET

@@ -102,6 +102,7 @@ struct LamqSign {
 
 #ifdef ARCH6
 extern void lamqq4g64_avx2(float *out, uchar *data, int rows, int cols, float *x, int r0, int r1);
+extern void lamqdot4_avx2(float *out4, float *w, float *x0, float *x1, float *x2, float *x3, int cols);
 #endif
 
 static void
@@ -304,6 +305,7 @@ static struct {
 	float moexrot1[768];
 	float moeh[32][4096];
 	float moehrot[32][4096];
+	float *wrow_t[MAXTHREADS];
 	/* Batched prefill / MTP verify scratch (LAMQ_MAXB tokens). */
 	int bready;
 	float *bwr[LAMQ_MAXB];
@@ -1632,169 +1634,45 @@ chmxfp4rows(float *out, Tensor *w, float *x, int r0, int r1)
 #endif
 
 static void
-lamq_lm6_batch(float **outs, uchar *data, int rows, int cols, float **xrots, int nt,
-               float *cb, float (*cb2)[2], int r0, int r1)
+lamq_dequant_row_lm6(float *wrow, uchar *rr, int cols, float *cb, float (*cb2)[2])
 {
 	int rb = (cols * 3) >> 2;
-	ushort *sc = (ushort*)(data + (vlong)rows * rb);
-	int r, b0;
+	int c = 0, j = 0;
 
-	assert(nt <= LAMQ_MAXB);
-	if(nt == 1){
-		lamq_lm6_fast(outs[0], data, rows, cols, xrots[0], cb, cb2, r0, r1);
-		return;
+	for(; c + 4 <= rb; c += 3, j += 4){
+		u32int v;
+		float *p0, *p1;
+		memmove(&v, rr + c, 4);
+		p0 = cb2[v & 4095u]; p1 = cb2[(v >> 12) & 4095u];
+		wrow[j] = p0[0]; wrow[j + 1] = p0[1];
+		wrow[j + 2] = p1[0]; wrow[j + 3] = p1[1];
 	}
-	/* Process 4 tokens per weight pass with direct local pointers and scalar registers. */
-	for(b0 = 0; b0 < nt; b0 += 4){
-		int bn = nt - b0;
-		if(bn > 4) bn = 4;
-		if(bn == 4){
-			float *x0 = xrots[b0], *x1 = xrots[b0 + 1], *x2 = xrots[b0 + 2], *x3 = xrots[b0 + 3];
-			float *o0 = outs[b0], *o1 = outs[b0 + 1], *o2 = outs[b0 + 2], *o3 = outs[b0 + 3];
-			for(r = r0; r < r1; r++){
-				uchar *rr = data + (vlong)r * rb;
-				float s = f16f(sc[r]);
-				float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-				int c = 0, j = 0;
-				for(; c + 4 <= rb; c += 3, j += 4){
-					u32int v;
-					float *p0, *p1;
-					float w0, w1, w2, w3;
-					memmove(&v, rr + c, 4);
-					p0 = cb2[v & 4095u]; p1 = cb2[(v >> 12) & 4095u];
-					w0 = p0[0]; w1 = p0[1]; w2 = p1[0]; w3 = p1[1];
-					a0 += w0 * x0[j] + w1 * x0[j + 1] + w2 * x0[j + 2] + w3 * x0[j + 3];
-					a1 += w0 * x1[j] + w1 * x1[j + 1] + w2 * x1[j + 2] + w3 * x1[j + 3];
-					a2 += w0 * x2[j] + w1 * x2[j + 1] + w2 * x2[j + 2] + w3 * x2[j + 3];
-					a3 += w0 * x3[j] + w1 * x3[j + 1] + w2 * x3[j + 2] + w3 * x3[j + 3];
-				}
-				for(; c < rb; c += 3, j += 4){
-					u32int v = (u32int)rr[c] | ((u32int)rr[c + 1] << 8) | ((u32int)rr[c + 2] << 16);
-					float w0 = cb[v & 63u], w1 = cb[(v >> 6) & 63u], w2 = cb[(v >> 12) & 63u], w3 = cb[(v >> 18) & 63u];
-					a0 += w0 * x0[j] + w1 * x0[j + 1] + w2 * x0[j + 2] + w3 * x0[j + 3];
-					a1 += w0 * x1[j] + w1 * x1[j + 1] + w2 * x1[j + 2] + w3 * x1[j + 3];
-					a2 += w0 * x2[j] + w1 * x2[j + 1] + w2 * x2[j + 2] + w3 * x2[j + 3];
-					a3 += w0 * x3[j] + w1 * x3[j + 1] + w2 * x3[j + 2] + w3 * x3[j + 3];
-				}
-				o0[r] = a0 * s; o1[r] = a1 * s; o2[r] = a2 * s; o3[r] = a3 * s;
-			}
-		} else {
-			int b;
-			float acc[4];
-			for(r = r0; r < r1; r++){
-				uchar *rr = data + (vlong)r * rb;
-				float s = f16f(sc[r]);
-				int c = 0, j = 0;
-				for(b = 0; b < bn; b++) acc[b] = 0.0f;
-				for(; c + 4 <= rb; c += 3, j += 4){
-					u32int v;
-					float *p0, *p1, w0, w1, w2, w3;
-					memmove(&v, rr + c, 4);
-					p0 = cb2[v & 4095u]; p1 = cb2[(v >> 12) & 4095u];
-					w0 = p0[0]; w1 = p0[1]; w2 = p1[0]; w3 = p1[1];
-					for(b = 0; b < bn; b++){
-						float *xb = xrots[b0 + b] + j;
-						acc[b] += w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3];
-					}
-				}
-				for(; c < rb; c += 3, j += 4){
-					u32int v = (u32int)rr[c] | ((u32int)rr[c + 1] << 8) | ((u32int)rr[c + 2] << 16);
-					float w0 = cb[v & 63u], w1 = cb[(v >> 6) & 63u], w2 = cb[(v >> 12) & 63u], w3 = cb[(v >> 18) & 63u];
-					for(b = 0; b < bn; b++){
-						float *xb = xrots[b0 + b] + j;
-						acc[b] += w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3];
-					}
-				}
-				for(b = 0; b < bn; b++) outs[b0 + b][r] = acc[b] * s;
-			}
-		}
+	for(; c < rb; c += 3, j += 4){
+		u32int v = (u32int)rr[c] | ((u32int)rr[c + 1] << 8) | ((u32int)rr[c + 2] << 16);
+		wrow[j] = cb[v & 63u]; wrow[j + 1] = cb[(v >> 6) & 63u];
+		wrow[j + 2] = cb[(v >> 12) & 63u]; wrow[j + 3] = cb[(v >> 18) & 63u];
 	}
 }
 
 static void
-lamq_q4g64_batch(float **outs, uchar *data, int rows, int cols, float **xs, int nt, int r0, int r1)
+lamq_dequant_row_q4g64(float *wrow, uchar *rr, ushort *sr, ushort *br, int cols)
 {
-	int ng = cols >> 6;
-	int rb = cols >> 1;
-	ushort *sc = (ushort*)(data + (vlong)rows * rb);
-	ushort *bi = sc + (vlong)rows * ng;
-	int r, g, c, b0;
+	int ng = cols >> 6, g, c;
 
-	assert(nt <= LAMQ_MAXB);
-	if(nt == 1){
-#ifdef ARCH6
-		if(lamq.useavx2)
-			lamqq4g64_avx2(outs[0], data, rows, cols, xs[0], r0, r1);
-		else
-#endif
-			lamqq4g64rows(outs[0], data, rows, cols, xs[0], r0, r1);
-		return;
-	}
-	for(b0 = 0; b0 < nt; b0 += 4){
-		int bn = nt - b0;
-		if(bn > 4) bn = 4;
-		if(bn == 4){
-			float *x0 = xs[b0], *x1 = xs[b0 + 1], *x2 = xs[b0 + 2], *x3 = xs[b0 + 3];
-			float *o0 = outs[b0], *o1 = outs[b0 + 1], *o2 = outs[b0 + 2], *o3 = outs[b0 + 3];
-			for(r = r0; r < r1; r++){
-				uchar *rr = data + (vlong)r * rb;
-				ushort *sr = sc + (vlong)r * ng;
-				ushort *br = bi + (vlong)r * ng;
-				float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-				for(g = 0; g < ng; g++){
-					float s = bf16f(sr[g]), bias = bf16f(br[g]);
-					uchar *rg = rr + (g << 5);
-					int gc = g << 6;
-					float g0 = 0, g1 = 0, g2 = 0, g3 = 0;
-					float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-					for(c = 0; c < 32; c++){
-						uchar byte = rg[c];
-						float w0 = (float)(byte & 15u), w1 = (float)(byte >> 4);
-						int j = gc + c * 2;
-						g0 += w0 * x0[j] + w1 * x0[j + 1]; s0 += x0[j] + x0[j + 1];
-						g1 += w0 * x1[j] + w1 * x1[j + 1]; s1 += x1[j] + x1[j + 1];
-						g2 += w0 * x2[j] + w1 * x2[j + 1]; s2 += x2[j] + x2[j + 1];
-						g3 += w0 * x3[j] + w1 * x3[j + 1]; s3 += x3[j] + x3[j + 1];
-					}
-					a0 += g0 * s + s0 * bias; a1 += g1 * s + s1 * bias;
-					a2 += g2 * s + s2 * bias; a3 += g3 * s + s3 * bias;
-				}
-				o0[r] = a0; o1[r] = a1; o2[r] = a2; o3[r] = a3;
-			}
-		} else {
-			int b;
-			float acc[4], gs[4], xsum[4];
-			for(r = r0; r < r1; r++){
-				uchar *rr = data + (vlong)r * rb;
-				ushort *sr = sc + (vlong)r * ng;
-				ushort *br = bi + (vlong)r * ng;
-				for(b = 0; b < bn; b++) acc[b] = 0.0f;
-				for(g = 0; g < ng; g++){
-					float s = bf16f(sr[g]), bias = bf16f(br[g]);
-					uchar *rg = rr + (g << 5);
-					int gc = g << 6;
-					for(b = 0; b < bn; b++) { gs[b] = 0.0f; xsum[b] = 0.0f; }
-					for(c = 0; c < 32; c++){
-						uchar byte = rg[c];
-						float w0 = (float)(byte & 15u), w1 = (float)(byte >> 4);
-						int j = gc + c * 2;
-						for(b = 0; b < bn; b++){
-							float xv0 = xs[b0 + b][j], xv1 = xs[b0 + b][j + 1];
-							gs[b] += w0 * xv0 + w1 * xv1;
-							xsum[b] += xv0 + xv1;
-						}
-					}
-					for(b = 0; b < bn; b++) acc[b] += gs[b] * s + xsum[b] * bias;
-				}
-				for(b = 0; b < bn; b++) outs[b0 + b][r] = acc[b];
-			}
+	for(g = 0; g < ng; g++){
+		float s = bf16f(sr[g]), bias = bf16f(br[g]);
+		uchar *rg = rr + (g << 5);
+		float *wg = wrow + (g << 6);
+		for(c = 0; c < 32; c++){
+			uchar byte = rg[c];
+			wg[c * 2]     = (float)(byte & 15u) * s + bias;
+			wg[c * 2 + 1] = (float)(byte >> 4)  * s + bias;
 		}
 	}
 }
 
 static void
-lamq_rtr_batch(float **outs, uchar *data, int rows, int cols, int nw, int rate,
-               float **xrots, int nt, float *cb, int r0, int r1)
+lamq_dequant_row_rtr(float *wrow, uchar *p, int cols, int nw, int rate, float *cb)
 {
 	static const int kseqs[7][4] = {
 		{ 1, 1, 1, 1 },
@@ -1808,113 +1686,129 @@ lamq_rtr_batch(float **outs, uchar *data, int rows, int cols, int nw, int rate,
 	const int *kseq = kseqs[rate];
 	int ksum = kseq[0] + kseq[1] + kseq[2] + kseq[3];
 	int s0 = kseq[1] + kseq[2] + kseq[3], s1 = kseq[2] + kseq[3], s2 = kseq[3];
-	int total = nw * 32;
+	int total = nw * 32, bit = total, j = 0;
+
+	for(; j < cols && bit > total - 64; j += 4){
+		int s;
+		for(s = 0; s < 4; s++){
+			int wi, sh; u32int *w = (u32int*)p; u32int w0, w1;
+			bit -= kseq[s]; wi = bit >> 5; sh = bit & 31;
+			w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
+			wrow[j + s] = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
+		}
+	}
+	for(; j + 3 < cols && bit >= ksum + 64; j += 4){
+		int lo = bit - ksum; uvlong v;
+		memmove(&v, p + (lo >> 3), 8); v >>= (lo & 7);
+		wrow[j]     = cb[(v >> s0) & 0xfffu];
+		wrow[j + 1] = cb[(v >> s1) & 0xfffu];
+		wrow[j + 2] = cb[(v >> s2) & 0xfffu];
+		wrow[j + 3] = cb[v & 0xfffu];
+		bit = lo;
+	}
+	for(; j < cols; j += 4){
+		int s;
+		for(s = 0; s < 4; s++){
+			int wi, sh; u32int *w = (u32int*)p; u32int w0, w1;
+			bit -= kseq[s]; wi = bit >> 5; sh = bit & 31;
+			w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
+			wrow[j + s] = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
+		}
+	}
+}
+
+static void
+lamq_apply_dot_batch(float **outs, int r, float *wrow, float **xs, int nt, int cols, float scale)
+{
+	int b0, bn, b;
+	float o4[4];
+
+#ifdef ARCH6
+	if((cols & 7) == 0){
+		for(b0 = 0; b0 < nt; b0 += 4){
+			bn = nt - b0;
+			if(bn > 4) bn = 4;
+			lamqdot4_avx2(o4, wrow,
+				xs[b0],
+				xs[b0 + (bn > 1 ? 1 : 0)],
+				xs[b0 + (bn > 2 ? 2 : 0)],
+				xs[b0 + (bn > 3 ? 3 : 0)],
+				cols);
+			for(b = 0; b < bn; b++)
+				outs[b0 + b][r] = o4[b] * scale;
+		}
+		return;
+	}
+#endif
+	for(b = 0; b < nt; b++){
+		float acc = 0.0f, *xb = xs[b];
+		int c;
+		for(c = 0; c < cols; c++)
+			acc += wrow[c] * xb[c];
+		outs[b][r] = acc * scale;
+	}
+}
+
+static void
+lamq_lm6_batch(float **outs, uchar *data, int rows, int cols, float **xrots, int nt,
+               float *cb, float (*cb2)[2], int r0, int r1, float *wrow)
+{
+	int rb = (cols * 3) >> 2;
+	ushort *sc = (ushort*)(data + (vlong)rows * rb);
+	int r;
+
+	assert(nt <= LAMQ_MAXB && cols <= 12288);
+	if(nt == 1){
+		lamq_lm6_fast(outs[0], data, rows, cols, xrots[0], cb, cb2, r0, r1);
+		return;
+	}
+	for(r = r0; r < r1; r++){
+		lamq_dequant_row_lm6(wrow, data + (vlong)r * rb, cols, cb, cb2);
+		lamq_apply_dot_batch(outs, r, wrow, xrots, nt, cols, f16f(sc[r]));
+	}
+}
+
+static void
+lamq_q4g64_batch(float **outs, uchar *data, int rows, int cols, float **xs, int nt, int r0, int r1, float *wrow)
+{
+	int ng = cols >> 6;
+	int rb = cols >> 1;
+	ushort *sc = (ushort*)(data + (vlong)rows * rb);
+	ushort *bi = sc + (vlong)rows * ng;
+	int r;
+
+	assert(nt <= LAMQ_MAXB && cols <= 12288);
+	if(nt == 1){
+#ifdef ARCH6
+		if(lamq.useavx2)
+			lamqq4g64_avx2(outs[0], data, rows, cols, xs[0], r0, r1);
+		else
+#endif
+			lamqq4g64rows(outs[0], data, rows, cols, xs[0], r0, r1);
+		return;
+	}
+	for(r = r0; r < r1; r++){
+		lamq_dequant_row_q4g64(wrow, data + (vlong)r * rb, sc + (vlong)r * ng, bi + (vlong)r * ng, cols);
+		lamq_apply_dot_batch(outs, r, wrow, xs, nt, cols, 1.0f);
+	}
+}
+
+static void
+lamq_rtr_batch(float **outs, uchar *data, int rows, int cols, int nw, int rate,
+               float **xrots, int nt, float *cb, int r0, int r1, float *wrow)
+{
 	vlong rb = (vlong)nw * 4;
 	ushort *sc = (ushort*)(data + (vlong)rows * rb);
-	int r, b;
-	float acc[LAMQ_MAXB];
+	int r;
 
-	assert(nt <= LAMQ_MAXB);
+	assert(nt <= LAMQ_MAXB && cols <= 12288);
 	if(nt == 1){
 		lamq_rtr_fast(outs[0], data, rows, cols, nw, rate, xrots[0], cb, r0, r1);
 		return;
 	}
-	if(nt == 2){
-		float *x0 = xrots[0], *x1 = xrots[1], *o0 = outs[0], *o1 = outs[1];
-		for(r = r0; r < r1; r++){
-			uchar *p = data + (vlong)r * rb;
-			float scale = f16f(sc[r]), a0 = 0.0f, a1 = 0.0f;
-			int bit = total, j = 0;
-			for(; j < cols && bit > total - 64; j += 4){
-				int s;
-				for(s = 0; s < 4; s++){
-					int wi, sh; u32int *w = (u32int*)p; u32int w0, w1; float wv;
-					bit -= kseq[s]; wi = bit >> 5; sh = bit & 31;
-					w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
-					wv = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
-					a0 += wv * x0[j + s]; a1 += wv * x1[j + s];
-				}
-			}
-			for(; j + 3 < cols && bit >= ksum + 64; j += 4){
-				int lo = bit - ksum; uvlong v;
-				float w0, w1, w2, w3;
-				memmove(&v, p + (lo >> 3), 8); v >>= (lo & 7);
-				w0 = cb[(v >> s0) & 0xfffu]; w1 = cb[(v >> s1) & 0xfffu];
-				w2 = cb[(v >> s2) & 0xfffu]; w3 = cb[v & 0xfffu];
-				a0 += w0 * x0[j] + w1 * x0[j + 1] + w2 * x0[j + 2] + w3 * x0[j + 3];
-				a1 += w0 * x1[j] + w1 * x1[j + 1] + w2 * x1[j + 2] + w3 * x1[j + 3];
-				bit = lo;
-			}
-			for(; j < cols; j += 4){
-				int s;
-				for(s = 0; s < 4; s++){
-					int wi, sh; u32int *w = (u32int*)p; u32int w0, w1; float wv;
-					bit -= kseq[s]; wi = bit >> 5; sh = bit & 31;
-					w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
-					wv = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
-					a0 += wv * x0[j + s]; a1 += wv * x1[j + s];
-				}
-			}
-			o0[r] = a0 * scale; o1[r] = a1 * scale;
-		}
-		return;
-	}
 	for(r = r0; r < r1; r++){
-		uchar *p = data + (vlong)r * rb;
-		float scale = f16f(sc[r]);
-		int bit = total, j = 0;
-
-		for(b = 0; b < nt; b++)
-			acc[b] = 0.0f;
-		for(; j < cols && bit > total - 64; j += 4){
-			int s;
-			for(s = 0; s < 4; s++){
-				int wi, sh;
-				u32int *w = (u32int*)p;
-				u32int w0, w1;
-				float wv;
-				bit -= kseq[s];
-				wi = bit >> 5; sh = bit & 31;
-				w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
-				wv = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
-				for(b = 0; b < nt; b++)
-					acc[b] += wv * xrots[b][j + s];
-			}
-		}
-		for(; j + 3 < cols && bit >= ksum + 64; j += 4){
-			int lo = bit - ksum;
-			int boff = lo >> 3, bsh = lo & 7;
-			uvlong v;
-			float w0, w1, w2, w3;
-			memmove(&v, p + boff, 8);
-			v >>= bsh;
-			w0 = cb[(v >> s0) & 0xfffu];
-			w1 = cb[(v >> s1) & 0xfffu];
-			w2 = cb[(v >> s2) & 0xfffu];
-			w3 = cb[v & 0xfffu];
-			for(b = 0; b < nt; b++){
-				float *xb = xrots[b] + j;
-				acc[b] += w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3];
-			}
-			bit = lo;
-		}
-		for(; j < cols; j += 4){
-			int s;
-			for(s = 0; s < 4; s++){
-				int wi, sh;
-				u32int *w = (u32int*)p;
-				u32int w0, w1;
-				float wv;
-				bit -= kseq[s];
-				wi = bit >> 5; sh = bit & 31;
-				w0 = w[wi]; w1 = (wi + 1 < nw) ? w[wi + 1] : 0u;
-				wv = cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)];
-				for(b = 0; b < nt; b++)
-					acc[b] += wv * xrots[b][j + s];
-			}
-		}
-		for(b = 0; b < nt; b++)
-			outs[b][r] = acc[b] * scale;
+		lamq_dequant_row_rtr(wrow, data + (vlong)r * rb, cols, nw, rate, cb);
+		lamq_apply_dot_batch(outs, r, wrow, xrots, nt, cols, f16f(sc[r]));
 	}
 }
 
@@ -2010,6 +1904,10 @@ lamqbatchbufinit(AI *ai)
 		lamq.behr[b] = calloc((ulong)edff, sizeof(float));
 		assert(lamq.beh[b] != nil && lamq.behr[b] != nil);
 	}
+	for(b = 0; b < MAXTHREADS; b++){
+		lamq.wrow_t[b] = malloc(12288 * sizeof(float));
+		assert(lamq.wrow_t[b] != nil);
+	}
 	lamq.bready = 1;
 	unlock(&lamq.slk);
 }
@@ -2026,14 +1924,14 @@ lamqgemvbatchpar(float **outs, Tensor *w, float **xs, int nt, int tid, int nacti
 		barriersync(tid, nactive, sense, nil, syncslot);
 		chrowslice(w->rows, 1, tid, nactive, &r0, &r1);
 		if(r0 < r1)
-			lamq_lm6_batch(outs, (uchar*)w->data, w->rows, w->cols, lamq.bxrot, nt, lamq.cblm6, lamq.cblm6_2, r0, r1);
+			lamq_lm6_batch(outs, (uchar*)w->data, w->rows, w->cols, lamq.bxrot, nt, lamq.cblm6, lamq.cblm6_2, r0, r1, lamq.wrow_t[tid]);
 		return;
 	}
 	chrowslice(w->rows, 1, tid, nactive, &r0, &r1);
 	if(r0 >= r1)
 		return;
 	if(w->kind == Q4_G64)
-		lamq_q4g64_batch(outs, (uchar*)w->data, w->rows, w->cols, xs, nt, r0, r1);
+		lamq_q4g64_batch(outs, (uchar*)w->data, w->rows, w->cols, xs, nt, r0, r1, lamq.wrow_t[tid]);
 	else
 		lamq_dense_batch(outs, w, xs, nt, r0, r1);
 }
@@ -2415,12 +2313,12 @@ lamqbatchpar(int tid, int nactive, int *sense)
 							h2p[p] = lamq.behr[slot];
 							o2p[p] = lamq.beh[slot];
 						}
-						lamq_rtr_batch(h1p, (uchar*)w1t->data, edff, lat, nw1, rate, x1p, cnt, lamq.cbrtr, 0, edff);
+						lamq_rtr_batch(h1p, (uchar*)w1t->data, edff, lat, nw1, rate, x1p, cnt, lamq.cbrtr, 0, edff, lamq.wrow_t[tid]);
 						for(p = 0; p < cnt; p++){
 							chclampedrelu2(h1p[p], edff, ai->sqreluclamp);
 							lamqrhtfwd(h2p[p], h1p[p], lamq.rtrsigns4096, edff);
 						}
-						lamq_rtr_batch(o2p, (uchar*)w2t->data, lat, edff, nw2, rate, h2p, cnt, lamq.cbrtr, 0, lat);
+						lamq_rtr_batch(o2p, (uchar*)w2t->data, lat, edff, nw2, rate, h2p, cnt, lamq.cbrtr, 0, lat, lamq.wrow_t[tid]);
 					}
 					lamqgemvbatchpar(lamq.btmp, &lw->shr_w2, lamq.bsh, nt, tid, nactive, sense, &m->syncswiglu);
 					cycleadd(&m->cyclesswiglu, tc);
