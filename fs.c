@@ -163,7 +163,7 @@ static int maxctx;
 static int mtpk = -1;
 /* ms a decoder may wait without emitting a token before prefill-first yields
  * one decode tick; 0 disables the guard (pure prefill-to-completion). */
-static int pfslo = 500;
+static int pfslo = 0;
 static int usegpu = 0;
 static char *plepath;
 static char *mtpfile;

@@ -9157,12 +9157,12 @@ gpuchonkpfinit(int maxb)
 		int si;
 		for(si = 0; si < chmoecap; si++){
 			int key = chmoeslotkey[si];
-			if(si >= 2 * chmoeperslab && key >= 0){
+			if(key >= 0){
 				chmoeslot[key] = -1;
 				chmoeslotkey[si] = -1;
-				chmoeused--;
 			}
 		}
+		chmoeused = 0;
 		for(si = 2; si < chmoenslabs; si++){
 			clReleaseMemObject(chmoeslabs[si]);
 			chmoeslabs[si] = NULL;
@@ -9172,7 +9172,7 @@ gpuchonkpfinit(int maxb)
 		fprintf(stderr, "gpu_ocl: reclaimed extra MoE slabs for maxb=%d (keeping %d slots = %.2f GiB ring)\n",
 			maxb, chmoecap, (double)chmoecap * (double)chmoestride / (1024.0 * 1024.0 * 1024.0));
 	}
-	if(chmoenslabs >= 2 && chmoeperslab >= chmoene && chmoene > 0 && chmoelat > 0 && chmoedff > 0 && gpudmaq != NULL){
+	if(!ch_lamq_mode && chmoenslabs >= 2 && chmoeperslab >= chmoene && chmoene > 0 && chmoelat > 0 && chmoedff > 0 && gpudmaq != NULL){
 		int maxp = maxb * 10;
 		chp_act = clbufnew(CL_MEM_READ_WRITE, (size_t)chmoene * 4, NULL, "chp_act");
 		chp_eoff = clbufnew(CL_MEM_READ_WRITE, (size_t)chmoene * 4, NULL, "chp_eoff");

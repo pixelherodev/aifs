@@ -3375,8 +3375,8 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 		return -1;
 	chonkpfbufinit(ai, chpfb, nactive);
 	cw.s = s;
-	usegpumoe = (ai->ch_quantfmt == 0) && (ntokens >= 2048) && gpuchonkpfmoeready() && ne <= 512;
-	if(ai->ch_quantfmt == 0 && getenv("AIGPU_PFMOE") != nil && getenv("AIGPU_PFMOE")[0] == '1')
+	usegpumoe = (ai->ch_quantfmt == 0 && !chgpu_rtr_mode) && (ntokens >= 2048) && gpuchonkpfmoeready() && ne <= 512;
+	if(ai->ch_quantfmt == 0 && !chgpu_rtr_mode && getenv("AIGPU_PFMOE") != nil && getenv("AIGPU_PFMOE")[0] == '1')
 		usegpumoe = gpuchonkpfmoeready() && ne <= 512;
 	for(pos = 0; pos < ntokens; pos += chpfb){
 		int nt = ntokens - pos;
