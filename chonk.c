@@ -280,7 +280,7 @@ lamq_rtr_fast(float *out, uchar *data, int rows, int cols, int nw, int rate,
 	}
 }
 
-#define LAMQ_MAXB 16
+#define LAMQ_MAXB 512
 
 static struct {
 	int inited;
@@ -306,6 +306,7 @@ static struct {
 	float moeh[32][4096];
 	float moehrot[32][4096];
 	float *wrow_t[MAXTHREADS];
+	int maxb;
 	/* Batched prefill / MTP verify scratch (LAMQ_MAXB tokens). */
 	int bready;
 	float *bwr[LAMQ_MAXB];
@@ -444,6 +445,12 @@ lamqinit(AI *ai)
 	for(i = 0; i < MAXTHREADS; i++)
 		lamq.xrot_src_t[i] = nil;
 	lamq.useavx2 = (getenv("CHLAMQ_SCALAR") == nil);
+	lamq.maxb = LAMQ_MAXB;
+	if(getenv("CHLAMQ_MAXB") != nil){
+		int v = atoi(getenv("CHLAMQ_MAXB"));
+		if(v >= 1 && v <= LAMQ_MAXB)
+			lamq.maxb = v;
+	}
 	lamq.ai = ai;
 	lamq.inited = 1;
 	unlock(&lamq.slk);
@@ -1956,10 +1963,10 @@ lamqbatchpar(int tid, int nactive, int *sense)
 	vlong w0, w1;
 	uvlong tc;
 
-	for(base = 0; base < cw.ntokens; base += LAMQ_MAXB){
+	for(base = 0; base < cw.ntokens; base += lamq.maxb){
 		nt = cw.ntokens - base;
-		if(nt > LAMQ_MAXB)
-			nt = LAMQ_MAXB;
+		if(nt > lamq.maxb)
+			nt = lamq.maxb;
 
 		w0 = wallstart(tid);
 		if(tid == 0){
