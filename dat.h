@@ -651,6 +651,7 @@ struct ParallelPool {
 	/* Set by the serving scheduler when a prefill chunk runs with decode
 	 * sessions queued, so the GPU final step throttles MoE promote bursts. */
 	int prefillinterleave;
+	int prefillmore;
 
 	int batchn;
 	int batchspec;

@@ -1975,10 +1975,13 @@ turnprefillstep(ActiveTurn *at, int hasdecoders, int interleave)
 		chunk = PREFILLINTERLEAVE;
 
 	pool.prefillinterleave = interleave;
+	pool.prefillmore = (at->pfoff + chunk < at->pfntok);
 	if(aiprefillchunk(&s->session, at->pftoks + at->pfoff, chunk) < 0){
+		pool.prefillmore = 0;
 		turnabortprefill(at, -1);
 		return -1;
 	}
+	pool.prefillmore = 0;
 	at->pfoff += chunk;
 	if(at->pfsysend > 0 && at->pfoff == at->pfsysend){
 		prefixsave(&s->session, s->session.config.sysprompt);

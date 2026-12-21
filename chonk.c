@@ -3689,7 +3689,7 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 	u32int targetgen;
 	vlong w0;
 
-	if(ntokens >= 4 && logitsout == nil)
+	if(ntokens >= 4 && (logitsout == nil || pool.prefillmore))
 		return chonkgpuprefill(s, tokens, ntokens, startpos);
 	if(ntokens >= 4 && logitsout != nil){
 		if(chonkgpuprefill(s, tokens, ntokens - 1, startpos) < 0)
