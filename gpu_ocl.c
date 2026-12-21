@@ -8831,9 +8831,9 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 	if(nt <= 0 || rows <= 0 || cols <= 0)
 		return;
 	if(kd == 3){
-		/* Q4_G64 Xe2 XMX DPAS GEMM: TM=8 tokens x TN=64 rows */
+		/* Q4_G64 Xe2 XMX DPAS GEMM: TM=32 tokens x TN=64 rows */
 		size_t bl[2] = { 64, 1 };
-		gsz[0] = (size_t)((nt + 7) >> 3) * 64;
+		gsz[0] = (size_t)((nt + 31) >> 5) * 64;
 		gsz[1] = (size_t)((rows + 63) >> 6);
 		err = clSetKernelArg(chk_gemm_q4g64_xmx, 0, sizeof(cl_mem), &out);
 		err |= clSetKernelArg(chk_gemm_q4g64_xmx, 1, sizeof(cl_mem), &w);
@@ -8878,7 +8878,7 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 		}
 		{
 			size_t bl[2] = { 64, 1 };
-			gsz[0] = (size_t)((nt + 7) >> 3) * 64;
+			gsz[0] = (size_t)((nt + 31) >> 5) * 64;
 			gsz[1] = (size_t)((rows + 63) >> 6);
 			err = clSetKernelArg(chk_gemm_lm6_xmx, 0, sizeof(cl_mem), &out);
 			err |= clSetKernelArg(chk_gemm_lm6_xmx, 1, sizeof(cl_mem), &w);
