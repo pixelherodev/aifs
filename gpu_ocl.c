@@ -8707,6 +8707,16 @@ gpuchonklamqmoeseed(int layer, int eid, void *w1ptr, void *w2ptr, int rate)
 }
 
 void
+gpuchonkmoesync(void)
+{
+	if(!chready)
+		return;
+	pthread_mutex_lock(&gpulock);
+	clFinish(gpuq);
+	pthread_mutex_unlock(&gpulock);
+}
+
+void
 gpuchonkmoestats(long long *hits, long long *total, int *used, int *cap, long long *bytes)
 {
 	if(hits) *hits = chmoehitcnt;
@@ -9163,6 +9173,7 @@ gpuchonkpfinit(int maxb)
 			}
 		}
 		chmoeused = 0;
+		clFinish(gpuq);
 		for(si = 2; si < chmoenslabs; si++){
 			clReleaseMemObject(chmoeslabs[si]);
 			chmoeslabs[si] = NULL;

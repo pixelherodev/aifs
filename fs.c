@@ -1955,7 +1955,7 @@ turnprefillstep(ActiveTurn *at, int hasdecoders, int interleave)
 #ifdef USE_GPU
 	if(s->session.ai->arch == ACHONK && usegpu){
 		char *pe = getenv("AIGPU_PFB");
-		maxchunk = 8192;
+		maxchunk = 4096;
 		if(pe != nil && atoi(pe) >= 256)
 			maxchunk = atoi(pe);
 		if(maxchunk > 8192)

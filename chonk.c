@@ -3046,9 +3046,11 @@ chonkgpuwarmcache(AI *ai)
 			if(ok)
 				seeded++;
 		}
-		if(seeded > 0)
+		if(seeded > 0){
+			gpuchonkmoesync();
 			fprint(2, "chonk moe prewarm: seeded %d/%d experts in %.3fs\n",
 				seeded, n, (double)(nsec() - t0) * 1e-9);
+		}
 	}
 	free(ents);
 	memset(chpf_freq, 0, sizeof(chpf_freq));
