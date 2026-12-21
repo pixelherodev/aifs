@@ -2488,6 +2488,10 @@ lamqbatchpar(int tid, int nactive, int *sense)
 	}
 }
 
+#ifdef USE_GPU
+static int chgpu_rtr_mode;
+#endif
+
 void
 chonksteppar(int tid, int nactive, int *sense)
 {
@@ -2746,7 +2750,7 @@ chonksteppar(int tid, int nactive, int *sense)
 		int tot1 = nm * edff;
 		int p0, p1, p;
 
-		if(ai->ch_quantfmt == 1){
+		if(ai->ch_quantfmt == 1 || chgpu_rtr_mode){
 			int mi, j, g0, g1;
 			if(tid == 0)
 				lamqrhtfwd(lamq.moexrot1, cw.mlatx, lamq.rtrsigns768, lat);
@@ -2986,6 +2990,8 @@ chonksteppar(int tid, int nactive, int *sense)
 #ifdef USE_GPU
 static int chgpu_inited;
 static AI *chgpu_ai;
+static AI chgpu_rtr_model;
+static AI *chgpu_rtr_ai;
 static int chpf_freq[64 * 512];
 static int chpf_freq_valid;
 
@@ -3028,9 +3034,9 @@ chonkgpuwarmcache(AI *ai)
 		t0 = nsec();
 		qsort(ents, (ulong)n, sizeof(ChFreqEnt), chfreqcmp);
 		for(e = 0; e < n; e++){
-			LayerWeights *lw = &ai->layers[ents[e].layer];
+			LayerWeights *lw = chgpu_rtr_mode ? &chgpu_rtr_ai->layers[ents[e].layer] : &ai->layers[ents[e].layer];
 			int ok;
-			if(ai->ch_quantfmt == 1)
+			if(ai->ch_quantfmt == 1 || chgpu_rtr_mode)
 				ok = gpuchonklamqmoeseed(ents[e].layer, ents[e].eid,
 					lw->mxw1[ents[e].eid].data, lw->mxw2[ents[e].eid].data,
 					lw->mxw1[ents[e].eid].kind - RTR1);
@@ -3086,6 +3092,27 @@ chonkgpuinit(AI *ai)
 	if(ai->ch_quantfmt == 1){
 		lamqinit(ai);
 		gpuchonklamqinit(lamq.cblm6, lamq.cbrtr, &lamq.paley12[0][0], lamq.rtrsigns768, lamq.rtrsigns4096);
+	} else if(getenv("CHONK_RTR_EXPERTS") != nil){
+		char *ep = getenv("CHONK_RTR_EXPERTS");
+		int savent = pool.nthreads;
+		memset(&chgpu_rtr_model, 0, sizeof(chgpu_rtr_model));
+		pool.nthreads = 1;
+		if(aiload(&chgpu_rtr_model, ep, nil) < 0){
+			pool.nthreads = savent;
+			sysfatal("chonk: failed to load CHONK_RTR_EXPERTS %s", ep);
+		}
+		pool.nthreads = savent;
+		if(chgpu_rtr_model.ch_quantfmt != 1 ||
+		   chgpu_rtr_model.nlayers != ai->nlayers ||
+		   chgpu_rtr_model.nexperts != ai->nexperts ||
+		   chgpu_rtr_model.moe_latentdim != ai->moe_latentdim ||
+		   chgpu_rtr_model.moe_dff != ai->moe_dff)
+			sysfatal("chonk: CHONK_RTR_EXPERTS %s geometry/format mismatch", ep);
+		chgpu_rtr_ai = &chgpu_rtr_model;
+		chgpu_rtr_mode = 1;
+		lamqinit(chgpu_rtr_ai);
+		gpuchonklamqinit(lamq.cblm6, lamq.cbrtr, &lamq.paley12[0][0], lamq.rtrsigns768, lamq.rtrsigns4096);
+		fprint(2, "chonk: hybrid mode: lossless spine + RTR experts from %s\n", ep);
 	}
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.nlayers = (int)ai->nlayers;
@@ -3182,7 +3209,7 @@ chonkgpuinit(AI *ai)
 	for(l = 0; l < (int)ai->nlayers; l++){
 		LayerWeights *lw = &ai->layers[l];
 		if(lw->is_moe){
-			if(ai->ch_quantfmt == 1){
+			if(ai->ch_quantfmt == 1 || chgpu_rtr_mode){
 				long long mw1 = tensorbytes(RTR2P5, (int)ai->moe_dff, (int)ai->moe_latentdim);
 				long long mw2 = tensorbytes(RTR2P5, (int)ai->moe_latentdim, (int)ai->moe_dff);
 				gpuchonkmoecacheinit((int)ai->nlayers, (int)ai->nexperts, (int)ai->moe_latentdim, (int)ai->moe_dff, mw1, mw2);
@@ -3415,7 +3442,7 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 					mwait(&pool.donegen[i], targetgen);
 				pool.taskmode = TASK_FORWARD;
 				cw.gpupf = 0;
-				int usecache = (ai->ch_quantfmt == 0 && !usegpumoe && nt <= 4 && chgpu_inited);
+				int usecache = (ai->ch_quantfmt == 0 && !chgpu_rtr_mode && !usegpumoe && nt <= 4 && chgpu_inited);
 				float *hotsums = nil;
 				unsigned int cmasks[4];
 				memset(cw.pf_ecnt, 0, (ulong)ne * sizeof(int));
@@ -3581,7 +3608,7 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 						pool.wall.moepromo += nsec() - w0;
 						continue;
 					}
-					if(!usecache && ai->ch_quantfmt == 0){
+					if(!usecache && ai->ch_quantfmt == 0 && !chgpu_rtr_mode){
 						for(i = 0; i < nact; i++){
 							int eid = cw.pf_act[i];
 							if(cw.pf_ecnt[eid] >= 2)
@@ -3720,16 +3747,17 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 				{
 					void *w1p[32], *w2p[32];
 					unsigned int cmask;
+					LayerWeights *elw = chgpu_rtr_mode ? &chgpu_rtr_ai->layers[l] : lw;
 					w0 = nsec();
 					for(i = 0; i < topk; i++){
 						int eid = cw.msel[i];
-						w1p[i] = lw->mxw1[eid].data;
-						w2p[i] = lw->mxw2[eid].data;
+						w1p[i] = elw->mxw1[eid].data;
+						w2p[i] = elw->mxw2[eid].data;
 					}
-					if(ai->ch_quantfmt == 1){
+					if(ai->ch_quantfmt == 1 || chgpu_rtr_mode){
 						int rates[32];
 						for(i = 0; i < topk; i++)
-							rates[i] = lw->mxw1[cw.msel[i]].kind - RTR1;
+							rates[i] = elw->mxw1[cw.msel[i]].kind - RTR1;
 						cmask = gpuchonklamqmoerun(sid, l, cw.msel, cw.mw, topk, w1p, w2p, rates);
 					} else {
 						cmask = gpuchonkmoerun(sid, l, cw.msel, cw.mw, topk, w1p, w2p);
@@ -3742,17 +3770,19 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 							cw.gpumissw[cw.gpunmiss] = cw.mw[i];
 							cw.gpunmiss++;
 						} else {
-							hbytes += tbytes(&lw->mxw1[cw.msel[i]]) + tbytes(&lw->mxw2[cw.msel[i]]);
+							hbytes += tbytes(&elw->mxw1[cw.msel[i]]) + tbytes(&elw->mxw2[cw.msel[i]]);
 						}
 					}
 				}
 				pool.wall.bytesgpuhotmoe += hbytes;
 				w0 = nsec();
 				if(cw.gpunmiss > 0){
-					if(kernels.avx512vnni && ((int)ai->moe_latentdim & 127) == 0 && ((int)ai->moe_dff & 127) == 0)
+					LayerWeights *elw = chgpu_rtr_mode ? &chgpu_rtr_ai->layers[l] : lw;
+					if(ai->ch_quantfmt == 0 && !chgpu_rtr_mode &&
+					   kernels.avx512vnni && ((int)ai->moe_latentdim & 127) == 0 && ((int)ai->moe_dff & 127) == 0)
 						chmxfp4quantx(cw.mxq1, cw.mxsum1, cw.mxs1, cw.mlatx, (int)ai->moe_latentdim);
 					cw.gpumoe = 1;
-					cw.gpulw = lw;
+					cw.gpulw = elw;
 					cw.gpujob1 = 0;
 					cw.gpujob2 = 0;
 					cw.s = s;
