@@ -27,6 +27,7 @@ ENGINE=\
 	mtp.o\
 	dflash.o\
 	chonk.o\
+	lamq_avx2.o\
 	transformer.o\
 	tensor.o\
 	util.o\
@@ -60,6 +61,9 @@ avx_p9p.o: avx_p9p.c .p9p/dat.h .p9p/fns.h port_p9p.h
 
 gpu_ocl.o: gpu_ocl.c gpu.h gpu_kernels.h chonk_ocl.h
 	cc -O3 -Wall -c gpu_ocl.c -o $target
+
+lamq_avx2.o: lamq_avx2.c
+	cc -O3 -Wall -mavx2 -mfma -mf16c -c lamq_avx2.c -o $target
 
 gputransformer.o: gputransformer.c .p9p/dat.h .p9p/fns.h gpu.h port_p9p.h
 	mkdir -p .p9p
