@@ -10766,10 +10766,31 @@ gpuchonkpffree(void)
 	pthread_mutex_unlock(&gpulock);
 }
 
+static long long
+chvramused(void)
+{
+	long long tot = 0;
+	int i;
+
+	for(i = 0; i < nchtensors; i++)
+		tot += chtensors[i].bytes;
+	for(i = 0; i < chmoenslabs; i++)
+		tot += chmoeslabbytes[i];
+	for(i = 0; i < MAXCHONKSESS; i++){
+		ChonkSess *cs = &chsess[i];
+		if(cs->capseq > 0){
+			tot += (long long)chcfg.nfull * cs->capseq * chcfg.dsa_dhead * 4;
+			if(!cs->kvhost)
+				tot += (long long)chcfg.nfull * cs->capseq * chcfg.dhead * 4 * 2;
+		}
+	}
+	return tot;
+}
+
 static void
 chmoecacheshrink(long long need)
 {
-	while(chready && gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100 && chmoenslabs > 0){
+	while(chready && gpuvramtotal > 0 && gpuvrambytes + chvramused() + need > (gpuvramtotal * MAXUSAGE) / 100 && chmoenslabs > 0){
 		int dropk = chmoenslabs - 1;
 		int i;
 		cl_mem mem = chmoeslabs[dropk];
@@ -10788,7 +10809,6 @@ chmoecacheshrink(long long need)
 		}
 		chmoeused = 0;
 		chmoeslabs[dropk] = NULL;
-		gpuvrambytes -= chmoeslabbytes[dropk];
 		chmoeslabbytes[dropk] = 0;
 		chmoenslabs = dropk;
 		chmoecap = dropk * chmoeperslab;
