@@ -48,8 +48,8 @@ metricnorm(int tid, Tensor *w, int ntokens, vlong *w0)
 	*w0 = w1;
 }
 
-/* Per-turn metric baselines (M1): pool.wall/pool.metrics are monotonic for
- * the life of the process: the old zeroing resets are gone, so a formatter
+/* Per-turn metric baselines (M1): pool.wall and the GPU pfstats are monotonic
+ * for the life of the process: the old zeroing resets are gone, so a formatter
  * that read them raw would report every turn as the sum of all turns. Each
  * turn holds a baseline slot; formatters emit current-minus-baseline.
  * Slots are taken/dropped by the scheduler thread only (turn lifecycle), so
@@ -60,14 +60,12 @@ enum { MAXBASELINE = MAXBATCH };
 typedef struct MetricBaseline MetricBaseline;
 struct MetricBaseline {
 	WallMetric wall;
-	ThreadMetric metrics[MAXTHREADS];
 	double pfstats[11];
 };
 
 static int baselineused[MAXBASELINE];
 static MetricBaseline baselineb[MAXBASELINE];
 static WallMetric dwall;
-static ThreadMetric dmetrics[MAXTHREADS];
 static double dpfstats[11];
 
 int
@@ -89,7 +87,6 @@ metricsbaselinetake(int slot)
 	if(slot < 0 || slot >= MAXBASELINE || !baselineused[slot])
 		return;
 	baselineb[slot].wall = pool.wall;
-	memcpy(baselineb[slot].metrics, pool.metrics, sizeof(baselineb[slot].metrics));
 #ifdef USE_GPU
 	gpuchonkpfstats(&baselineb[slot].pfstats[0], &baselineb[slot].pfstats[1],
 		&baselineb[slot].pfstats[2], &baselineb[slot].pfstats[3],
@@ -109,19 +106,15 @@ metricsbaselinedrop(int slot)
 		baselineused[slot] = 0;
 }
 
-/* WallMetric is all-vlong; ThreadMetric is 34 uvlong fields plus a trailing
- * uchar pad[48] that nothing ever writes (cache-line spacing, dat.h), so a
- * wordwise subtract over the whole struct is exact; the pad words subtract
- * as zero. The build runs -fno-strict-aliasing and metrics.c already puns
- * pointers this way (metricfield). The >= clamp is belt-and-suspenders:
- * counters only ever grow and a baseline is a past snapshot, so it cannot
- * fire in practice. */
+/* WallMetric is all-vlong, so a wordwise subtract over the whole struct is
+ * exact. The build runs -fno-strict-aliasing and metrics.c puns pointers this
+ * way. The >= clamp is belt-and-suspenders: counters only ever grow and a
+ * baseline is a past snapshot, so it cannot fire in practice. */
 static void
 metricsdeltas(int slot)
 {
 	vlong *cw, *bw, *dw;
-	uvlong *cm, *bm, *dm;
-	int i, f, nw, nm;
+	int f, nw;
 
 	cw = (vlong*)&pool.wall;
 	dw = (vlong*)&dwall;
@@ -131,17 +124,6 @@ metricsdeltas(int slot)
 		bw = (vlong*)&baselineb[slot].wall;
 	for(f = 0; f < nw; f++)
 		dw[f] = (bw != nil && cw[f] < bw[f]) ? 0 : (bw != nil ? cw[f] - bw[f] : cw[f]);
-
-	for(i = 0; i < MAXTHREADS; i++){
-		cm = (uvlong*)&pool.metrics[i];
-		dm = (uvlong*)&dmetrics[i];
-		nm = sizeof(ThreadMetric) / sizeof(uvlong);
-		bm = nil;
-		if(bw != nil)
-			bm = (uvlong*)&baselineb[slot].metrics[i];
-		for(f = 0; f < nm; f++)
-			dm[f] = (bm != nil && cm[f] < bm[f]) ? 0 : (bm != nil ? cm[f] - bm[f] : cm[f]);
-	}
 }
 
 
