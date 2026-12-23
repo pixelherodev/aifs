@@ -897,7 +897,7 @@ struct ChonkWork {
 static ChonkWork cw;
 
 static void
-chonkbufinit(AI *ai, int nactive)
+chonkbufinit(AI *ai)
 {
 	int d = (int)ai->dmodel, qdim, kdim, vdim, odim, nv, nh, i;
 	int anh = (int)ai->nheads, ahd = (int)ai->dhead;
@@ -975,7 +975,6 @@ chonkbufinit(AI *ai, int nactive)
 		cw.meh_t[i] = cw.mlat_t[i] + lat;
 		cw.meout_t[i] = cw.meh_t[i] + edff;
 	}
-	USED(nactive);
 	cw.bufai = ai;
 }
 
@@ -3852,7 +3851,7 @@ chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *
 
 	if(ntokens <= 0)
 		return 0;
-	chonkbufinit(s->ai, nactive);
+	chonkbufinit(s->ai);
 	if(s->ai->ch_quantfmt == 1){
 		lamqinit(s->ai);
 		if(ntokens >= 2 && lamq.useavx2)
@@ -3933,7 +3932,7 @@ chonkmtpstep(AISession *s, u32int tok0, int k, u32int *drafts, int *ndraftout)
 	if(ai->mtp_nlayers == 0 || ai->mtp_layers == nil || !s->ch_mtph_valid || s->ch_mtph == nil || k <= 0)
 		return 0;
 
-	chonkbufinit(ai, nactive);
+	chonkbufinit(ai);
 	chonkmtpstateinit(s, (int)s->pos + k + 1);
 	if(cw.mtp_cat == nil){
 		cw.mtp_cat = malloc((ulong)2 * d * sizeof(float));
