@@ -1077,6 +1077,65 @@ chconv1dpar(float *x, float *cs, Tensor *cwgt, int dim, int K, int tid, int nact
 	}
 }
 
+/* Gated-delta-net per-head recurrence: decay the state, run the householder
+ * delta-rule updates, then project + gate + rmsnorm the output. Shared by the
+ * decode path (chgdppar) and the batch path (lamqbatchpar); the two differ
+ * only in the scratch bases passed in. The FP op order is the contract. */
+static void
+chgdprecurrence(float *S, float *qb, float *kb, float *vb, float *betab,
+	float decayin, float *yb, float *gb, AI *ai, LayerWeights *lw,
+	int h, int nh, int dv, int dk, float qscale)
+{
+	float alog = chload1(&lw->gdp_alog, h);
+	float dtb = chload1(&lw->gdp_dtbias, h);
+	float logdec = -expf(alog) * chsoftplus(decayin + dtb);
+	float dec0 = expf(logdec);
+	float *qh = qb + (vlong)h * dk;
+	float qn = 0.0f;
+	float *yh, *gh, ss = 0.0f, inv;
+	int j, r, c;
+
+	for(c = 0; c < dk; c++)
+		qn += qh[c] * qh[c];
+	qn = qscale / sqrtf(qn + 1e-6f);
+
+	for(j = 0; j < nh; j++){
+		float *kj = kb + ((vlong)h * nh + j) * dk;
+		float *vj = vb + ((vlong)h * nh + j) * dv;
+		float beta = chsig(betab[h * nh + j]);
+		float kn = 0.0f;
+		for(c = 0; c < dk; c++)
+			kn += kj[c] * kj[c];
+		kn = 1.0f / sqrtf(kn + 1e-6f);
+		if(j == 0){
+			for(r = 0; r < dv * dk; r++)
+				S[r] *= dec0;
+		}
+		for(r = 0; r < dv; r++){
+			float *Sr = S + (vlong)r * dk;
+			float dot = 0.0f, vp;
+			for(c = 0; c < dk; c++)
+				dot += Sr[c] * (kj[c] * kn);
+			vp = vj[r] - dot;
+			for(c = 0; c < dk; c++)
+				Sr[c] += beta * vp * (kj[c] * kn);
+		}
+	}
+	yh = yb + h * dv;
+	gh = gb + h * dv;
+	for(r = 0; r < dv; r++){
+		float *Sr = S + (vlong)r * dk;
+		float acc = 0.0f;
+		for(c = 0; c < dk; c++)
+			acc += Sr[c] * (qh[c] * qn);
+		yh[r] = acc * chsilu(gh[r]);
+		ss += yh[r] * yh[r];
+	}
+	inv = 1.0f / sqrtf(ss / (float)dv + ai->rmsnormε);
+	for(r = 0; r < dv; r++)
+		yh[r] = yh[r] * inv * chload1(&lw->gdp_onorm, h * dv + r);
+}
+
 static void
 chgdppar(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float *out, int tid, int nactive, int *sense)
 {
@@ -1090,7 +1149,7 @@ chgdppar(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float 
 	float *gate = cw.ggate, *decayl = cw.gdecay, *betal = cw.gbeta, *y = cw.gy;
 	float *cs, *st;
 	float qscale = 1.0f / sqrtf((float)dk);
-	int h, j, r, c;
+	int h;
 	ThreadMetric *m = &pool.metrics[tid];
 	vlong w0, w1;
 	uvlong tc;
@@ -1135,53 +1194,7 @@ chgdppar(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float 
 	cycles(&tc);
 	for(h = tid; h < nv; h += nactive){
 		float *S = st + (vlong)h * dv * dk;
-		float alog = chload1(&lw->gdp_alog, h);
-		float dtb = chload1(&lw->gdp_dtbias, h);
-		float logdec = -expf(alog) * chsoftplus(decayl[h] + dtb);
-		float dec0 = expf(logdec);
-		float *qh = q + (vlong)h * dk;
-		float qn = 0.0f;
-		float *yh, *gh, ss = 0.0f, inv;
-
-		for(c = 0; c < dk; c++)
-			qn += qh[c] * qh[c];
-		qn = qscale / sqrtf(qn + 1e-6f);
-
-		for(j = 0; j < nh; j++){
-			float *kj = k + ((vlong)h * nh + j) * dk;
-			float *vj = v + ((vlong)h * nh + j) * dv;
-			float beta = chsig(betal[h * nh + j]);
-			float kn = 0.0f;
-			for(c = 0; c < dk; c++)
-				kn += kj[c] * kj[c];
-			kn = 1.0f / sqrtf(kn + 1e-6f);
-			if(j == 0){
-				for(r = 0; r < dv * dk; r++)
-					S[r] *= dec0;
-			}
-			for(r = 0; r < dv; r++){
-				float *Sr = S + (vlong)r * dk;
-				float dot = 0.0f, vp;
-				for(c = 0; c < dk; c++)
-					dot += Sr[c] * (kj[c] * kn);
-				vp = vj[r] - dot;
-				for(c = 0; c < dk; c++)
-					Sr[c] += beta * vp * (kj[c] * kn);
-			}
-		}
-		yh = y + h * dv;
-		gh = gate + h * dv;
-		for(r = 0; r < dv; r++){
-			float *Sr = S + (vlong)r * dk;
-			float acc = 0.0f;
-			for(c = 0; c < dk; c++)
-				acc += Sr[c] * (qh[c] * qn);
-			yh[r] = acc * chsilu(gh[r]);
-			ss += yh[r] * yh[r];
-		}
-		inv = 1.0f / sqrtf(ss / (float)dv + ai->rmsnormε);
-		for(r = 0; r < dv; r++)
-			yh[r] = yh[r] * inv * chload1(&lw->gdp_onorm, h * dv + r);
+		chgdprecurrence(S, q, k, v, betal, decayl[h], y, gate, ai, lw, h, nh, dv, dk, qscale);
 	}
 	cycleadd(&m->cyclesgdnrec, tc);
 	barriersync(tid, nactive, sense, nil, &m->syncgdnrec);
@@ -2018,7 +2031,7 @@ lamqbatchpar(int tid, int nactive, int *sense)
 	float qscale = 1.0f / sqrtf((float)dk);
 	float attscale = 1.0f / sqrtf((float)dhead);
 	ThreadMetric *m = &pool.metrics[tid];
-	int base, nt, t, l, k, h, r, c, j, i;
+	int base, nt, t, l, k, h, c, j, i;
 	vlong w0, w1;
 	uvlong tc;
 
@@ -2096,44 +2109,8 @@ lamqbatchpar(int tid, int nactive, int *sense)
 					chconv1dpar(lamq.bv[t], cs + (vlong)(qdim + kdim) * (K - 1), &lw->gdp_vconv, vdim, K, tid, nactive);
 					for(h = tid; h < nv; h += nactive){
 						float *S = st + (vlong)h * dv * dk;
-						float alog = chload1(&lw->gdp_alog, h);
-						float dtb = chload1(&lw->gdp_dtbias, h);
-						float logdec = -expf(alog) * chsoftplus(lamq.bdecay[t][h] + dtb);
-						float dec0 = expf(logdec);
-						float *qh = lamq.bq[t] + (vlong)h * dk;
-						float qn = 0.0f, ss = 0.0f, inv;
-						float *yh, *gh;
-						for(c = 0; c < dk; c++) qn += qh[c] * qh[c];
-						qn = qscale / sqrtf(qn + 1e-6f);
-						for(j = 0; j < nh; j++){
-							float *kj = lamq.bk[t] + ((vlong)h * nh + j) * dk;
-							float *vj = lamq.bv[t] + ((vlong)h * nh + j) * dv;
-							float beta = chsig(lamq.bbeta[t][h * nh + j]);
-							float kn = 0.0f;
-							for(c = 0; c < dk; c++) kn += kj[c] * kj[c];
-							kn = 1.0f / sqrtf(kn + 1e-6f);
-							if(j == 0)
-								for(r = 0; r < dv * dk; r++) S[r] *= dec0;
-							for(r = 0; r < dv; r++){
-								float *Sr = S + (vlong)r * dk;
-								float dot = 0.0f, vp;
-								for(c = 0; c < dk; c++) dot += Sr[c] * (kj[c] * kn);
-								vp = vj[r] - dot;
-								for(c = 0; c < dk; c++) Sr[c] += beta * vp * (kj[c] * kn);
-							}
-						}
-						yh = lamq.by[t] + h * dv;
-						gh = lamq.bgate[t] + h * dv;
-						for(r = 0; r < dv; r++){
-							float *Sr = S + (vlong)r * dk;
-							float acc = 0.0f;
-							for(c = 0; c < dk; c++) acc += Sr[c] * (qh[c] * qn);
-							yh[r] = acc * chsilu(gh[r]);
-							ss += yh[r] * yh[r];
-						}
-						inv = 1.0f / sqrtf(ss / (float)dv + ai->rmsnormε);
-						for(r = 0; r < dv; r++)
-							yh[r] = yh[r] * inv * chload1(&lw->gdp_onorm, h * dv + r);
+						chgdprecurrence(S, lamq.bq[t], lamq.bk[t], lamq.bv[t], lamq.bbeta[t],
+							lamq.bdecay[t][h], lamq.by[t], lamq.bgate[t], ai, lw, h, nh, dv, dk, qscale);
 					}
 					barriersync(tid, nactive, sense, nil, &m->syncgdnrec);
 				}
