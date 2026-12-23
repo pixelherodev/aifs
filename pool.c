@@ -137,8 +137,7 @@ boundsinitai(AI *ai, int nactive)
  * moment the straggler lands. barcount is long because ainc() takes long*.
  * The reset precedes the releasesense store (TSO order), so no thread can
  * re-enter before the reset is visible. The releaser has already published
- * the release, so it skips the redundant wait. struct Barrier's arrive[]
- * slots are left unused; the struct is unchanged so no dat.h edit is needed. */
+ * the release, so it skips the redundant wait. */
 static long barcount;
 
 void

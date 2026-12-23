@@ -8,7 +8,6 @@ typedef struct Tensor Tensor;
 typedef struct HyperConn HyperConn;
 typedef struct Chunk Chunk;
 typedef struct Res Res;
-typedef struct ArrivalSlot ArrivalSlot;
 typedef struct Barrier Barrier;
 typedef struct ThreadMetric ThreadMetric;
 typedef struct WallMetric WallMetric;
@@ -478,13 +477,7 @@ enum {
 	               PRETOK_TKNUM3G | PRETOK_TKNUM2 | PRETOK_TKPUNCT,
 };
 
-struct ArrivalSlot {
-	volatile u32int val;
-	uchar pad[64 - sizeof(u32int)];
-};
-
 struct Barrier {
-	ArrivalSlot arrive[MAXTHREADS];
 	volatile u32int releasesense;
 	uchar padrel[64 - sizeof(u32int)];
 };
