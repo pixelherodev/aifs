@@ -608,10 +608,7 @@ aisessioninitshared(AISession *s, AI *ai, AISessionConfig *cfg, AIRunState *scra
 void
 aisessionfreeshared(AISession *s)
 {
-	if(s->ai != nil && s->ai->arch == ACHONK)
-		chonkfree(s);
-	else if(s->gpusessid > 0 && gpu.sessfree != nil)
-		gpu.sessfree(s);
+	aisessionfree(s);
 	free(s->kcache_raw);
 	free(s->vcache_raw);
 	free(s->gdnstate_raw);
