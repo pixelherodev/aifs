@@ -6442,7 +6442,7 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	GpuModelCfg *m = &gpumodel;
 	int dmodel = moecache.dmodel, moedff = moecache.moedff;
 	int tottoks = moecache.tottoks;
-	int nsb, insb, j, njobs = 0, mask13 = 0, mask2 = 0, same13 = 1, fused13;
+	int nsb, insb, j, njobs = 0, mask13 = 0, mask2 = 0, fused13;
 	int nrg13 = moedff >> 4, nrg2 = dmodel >> 4;
 	size_t outbytes;
 	cl_int err;
@@ -6488,8 +6488,6 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 		base.n128g2 = (hj->ew2.kind == GPU_D2_5H_K64) ? (hj->ew2.gsize >> 6) : (hj->ew2.gsize >> 7);
 		base.ng2 = hj->ew2.ngroups;
 		base.slab = hj->slab;
-		if(hj->ew1.kind != hj->ew3.kind)
-			same13 = 0;
 		mask13 |= (1 << hj->ew1.kind) | (1 << hj->ew3.kind);
 		mask2 |= (1 << hj->ew2.kind);
 
@@ -6509,7 +6507,6 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	/* Unfused grouped EW13 + swiglu_rht32_quant launches 4x more WGs (16*nhot vs 4*nhot)
 	 * with half the register pressure, lifting Hot MoE BW +22-30% over grouped*ew13sw. */
 	fused13 = 0;
-	(void)same13;
 	nsb = (moedff + 127) >> 7;
 	insb = (dmodel + 127) >> 7;
 	outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
