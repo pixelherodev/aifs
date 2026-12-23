@@ -6,6 +6,12 @@
 #include <u.h>
 #include <libc.h>
 
+/* sysfatal() never returns. The portable libc.h declares it without the
+ * attribute, so GCC 16's -Warray-bounds flags guarded array reads such as
+ * kindinfo[kind] after an `if(kind<0||kind>=Nkind) sysfatal(...)` check as
+ * false positives. Declaring it noreturn here restores the invariant. */
+extern void sysfatal(char*, ...) __attribute__((noreturn));
+
 extern void cpupause(void);
 extern uvlong p9pcycles(void);
 
