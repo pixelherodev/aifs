@@ -1531,11 +1531,30 @@ extern void mxfp4vnni_avx512(float *out, uchar *codes, uchar *scales, schar *xq,
 extern void mxfp4vnni4_avx512(float *out, int outstride, uchar *codes, uchar *scales, schar **xq4, int **xsum4, float **xs4, int rows, int cols);
 #endif
 
+/* Quantize 16 floats into 4 groups of 4 (mx-fp4); writes the group sums. */
+static void
+mxfp4q16(const float *src, schar *dst, int *sums, float invd)
+{
+	int j, m;
+	for(j = 0; j < 4; j++){
+		int sm = 0;
+		for(m = 0; m < 4; m++){
+			float t = src[j * 4 + m] * invd;
+			int q = (int)(t + (t >= 0.0f ? 0.5f : -0.5f));
+			if(q > 127) q = 127;
+			if(q < -127) q = -127;
+			dst[j * 4 + m] = (schar)q;
+			sm += q;
+		}
+		sums[j] = -12 * sm;
+	}
+}
+
 static void
 chmxfp4quantx_off(schar *xq, int *xsum, float *xs, float *x, int r0, int n)
 {
 	int b0 = r0 >> 5, nb = n >> 5;
-	int b, i, j, m;
+	int b, i;
 
 	assert((r0 & 127) == 0 && (n & 127) == 0);
 	for(b = b0; b < b0 + nb; b++){
@@ -1555,30 +1574,8 @@ chmxfp4quantx_off(schar *xq, int *xsum, float *xs, float *x, int r0, int n)
 		d = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
 		invd = (d > 1e-18f) ? (1.0f / d) : 0.0f;
 		xs[b] = d * 0.5f;
-		for(j = 0; j < 4; j++){
-			int sm = 0;
-			for(m = 0; m < 4; m++){
-				float t = xb[j * 4 + m] * invd;
-				int q = (int)(t + (t >= 0.0f ? 0.5f : -0.5f));
-				if(q > 127) q = 127;
-				if(q < -127) q = -127;
-				xa[j * 4 + m] = (schar)q;
-				sm += q;
-			}
-			sa[j] = -12 * sm;
-		}
-		for(j = 0; j < 4; j++){
-			int sm = 0;
-			for(m = 0; m < 4; m++){
-				float t = xb[16 + j * 4 + m] * invd;
-				int q = (int)(t + (t >= 0.0f ? 0.5f : -0.5f));
-				if(q > 127) q = 127;
-				if(q < -127) q = -127;
-				xbp[j * 4 + m] = (schar)q;
-				sm += q;
-			}
-			sb[j] = -12 * sm;
-		}
+		mxfp4q16(xb, xa, sa, invd);
+		mxfp4q16(xb + 16, xbp, sb, invd);
 	}
 }
 
