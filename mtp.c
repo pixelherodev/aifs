@@ -3,12 +3,6 @@
 #include "dat.h"
 #include "fns.h"
 
-typedef struct SampleCand SampleCand;
-struct SampleCand {
-	float v;
-	u32int id;
-};
-
 static void
 rephistpush(AISession *s, u32int tok)
 {
@@ -49,29 +43,6 @@ argmaxlogits(float *logits, int nvocab)
 }
 
 static void
-heapsiftdown(SampleCand *heap, int k, int cur)
-{
-	int left, right, smallest;
-	SampleCand tmp;
-
-	for(;;){
-		left = 2 * cur + 1;
-		right = left + 1;
-		smallest = cur;
-		if(left < k && heap[left].v < heap[smallest].v)
-			smallest = left;
-		if(right < k && heap[right].v < heap[smallest].v)
-			smallest = right;
-		if(smallest == cur)
-			break;
-		tmp = heap[cur];
-		heap[cur] = heap[smallest];
-		heap[smallest] = tmp;
-		cur = smallest;
-	}
-}
-
-static void
 applyreppen(AISession *s, float *logits, int nvocab)
 {
 	float reppen = s->config.reppen;
@@ -102,9 +73,9 @@ applyreppen(AISession *s, float *logits, int nvocab)
 }
 
 static void
-topkselect(float *logits, int nvocab, SampleCand *heap, int k)
+topkselect(float *logits, int nvocab, HeapCand *heap, int k)
 {
-	SampleCand tmp;
+	HeapCand tmp;
 	int i, j;
 
 	for(i = 0; i < k; i++){
@@ -138,14 +109,14 @@ enum {
 typedef struct SampleDist SampleDist;
 struct SampleDist {
 	int n;
-	SampleCand c[TOPKMAX];
+	HeapCand c[TOPKMAX];
 };
 
 static void
-topkfromcands(const float *vals, const int *ids, int ncand, SampleCand *heap, int k)
+topkfromcands(const float *vals, const int *ids, int ncand, HeapCand *heap, int k)
 {
 	int i, j;
-	SampleCand tmp;
+	HeapCand tmp;
 
 	for(i = 0; i < k; i++){
 		heap[i].v = vals[i];
@@ -192,7 +163,7 @@ effsampling(AISession *s, float *tempout, float *toppout)
 }
 
 static void
-toppdist(AISession *s, const SampleCand *heap, int k, float temp, SampleDist *out)
+toppdist(AISession *s, const HeapCand *heap, int k, float temp, SampleDist *out)
 {
 	float invtemp = 1.0f / temp, maxv = heap[0].v, sum = 0.0f;
 	float minp = (s->ai->arch == ACHONK) ? 0.005f : 0.0f;
@@ -293,7 +264,7 @@ distfromlogits(AISession *s, float *logits, int nvocab, int applyrep, SampleDist
 {
 	int k = s->config.topk;
 	float temp;
-	SampleCand heap[TOPKMAX];
+	HeapCand heap[TOPKMAX];
 
 	effsampling(s, &temp, nil);
 	if(applyrep)
@@ -311,7 +282,7 @@ distfromgpu(AISession *s, const float *vals, const int *ids, int ncand, SampleDi
 {
 	int k = s->config.topk;
 	float temp;
-	SampleCand heap[TOPKMAX];
+	HeapCand heap[TOPKMAX];
 
 	effsampling(s, &temp, nil);
 	if(k <= 0 || k > ncand)
@@ -342,7 +313,7 @@ samplegputopk(AISession *s, const float *vals, const int *ids, int ncand)
 {
 	int k = s->config.topk;
 	float temp;
-	SampleCand heap[TOPKMAX];
+	HeapCand heap[TOPKMAX];
 	SampleDist d;
 
 	effsampling(s, &temp, nil);
@@ -778,7 +749,7 @@ dflashselect(AISession *s, u32int *tok, SampleDist *qdist, int npred, float *pre
 	float cump = 1.0f, taueff = 0.25f * (1.25f - 0.5f * s->mtp_ema_acc);
 	vlong pbytes = tensorbytes(df->sel_pred.kind, 1, rank);
 	vlong sbytes = tensorbytes(df->sel_succ.kind, 1, rank);
-	SampleCand heap[DFLASH_MAX_TOPK], sheap[DFLASH_MAX_TOPK];
+	HeapCand heap[DFLASH_MAX_TOPK], sheap[DFLASH_MAX_TOPK];
 	int e, c, r;
 
 	effsampling(s, &temp, nil);
@@ -825,7 +796,7 @@ dflashselect(AISession *s, u32int *tok, SampleDist *qdist, int npred, float *pre
 		} else {
 			int j;
 			for(c = 0; c < selk; c++){
-				SampleCand tmp;
+				HeapCand tmp;
 				tmp.v = scores[c];
 				tmp.id = heap[c].id;
 				j = c - 1;

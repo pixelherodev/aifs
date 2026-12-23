@@ -182,6 +182,7 @@ ushort f32tobf16(float f);
 float bf16tof32(ushort h);
 float f16tof32(ushort h);
 void rht32(float *dst, float *src);
+void heapsiftdown(HeapCand *hp, int k, int cur);
 void v3lutsinit(void);
 int v3gsize(int cols);
 void v3geom(int kind, int rows, int cols, int *gsizeout, int *ngroupsout, vlong *blkbytesout);

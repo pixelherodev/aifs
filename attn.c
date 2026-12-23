@@ -620,31 +620,6 @@ attnchunks(int kvlen, int nkvheads, int nactive, int *chunkout, int *nchunksout)
 	*nchunksout = (kvlen + chunk - 1) / chunk;
 }
 
-typedef struct IdxCand IdxCand;
-struct IdxCand {
-	float v;
-	int id;
-};
-
-static void
-idxheapsift(IdxCand *hp, int k, int cur)
-{
-	for(;;){
-		int l = 2 * cur + 1, r = l + 1, sm = cur;
-		IdxCand tmp;
-		if(l < k && hp[l].v < hp[sm].v)
-			sm = l;
-		if(r < k && hp[r].v < hp[sm].v)
-			sm = r;
-		if(sm == cur)
-			break;
-		tmp = hp[cur];
-		hp[cur] = hp[sm];
-		hp[sm] = tmp;
-		cur = sm;
-	}
-}
-
 static void
 idxsortints(int *a, int n)
 {
@@ -700,20 +675,20 @@ attnidxselect(AttnCtx *c, int bpos, int tokoff, int bntok)
 		}
 		attnsyncbarrier(c);
 		if(c->tid == 0){
-			IdxCand hp[1024];
+			HeapCand hp[1024];
 			assert(kblk <= (int)nelem(hp));
 			for(b = 0; b < kblk; b++){
 				hp[b].v = c->st->idxscores[b];
 				hp[b].id = b;
 			}
 			for(b = kblk / 2 - 1; b >= 0; b--)
-				idxheapsift(hp, kblk, b);
+				heapsiftdown(hp, kblk, b);
 			for(b = kblk; b < nblk; b++){
 				float sc = c->st->idxscores[b];
 				if(sc > hp[0].v){
 					hp[0].v = sc;
 					hp[0].id = b;
-					idxheapsift(hp, kblk, 0);
+					heapsiftdown(hp, kblk, 0);
 				}
 			}
 			for(b = 0; b < kblk; b++)

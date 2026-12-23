@@ -382,35 +382,10 @@ dfswattn(DFlashModel *df, int layer, AISession **sess, int *ctxpos, int *blks, i
 	}
 }
 
-typedef struct DFCand DFCand;
-struct DFCand {
-	float v;
-	int id;
-};
-
-static void
-dfheapsift(DFCand *hp, int k, int cur)
-{
-	for(;;){
-		int l = 2 * cur + 1, r = l + 1, sm = cur;
-		DFCand tmp;
-		if(l < k && hp[l].v < hp[sm].v)
-			sm = l;
-		if(r < k && hp[r].v < hp[sm].v)
-			sm = r;
-		if(sm == cur)
-			break;
-		tmp = hp[cur];
-		hp[cur] = hp[sm];
-		hp[sm] = tmp;
-		cur = sm;
-	}
-}
-
 static void
 dflashtopk256(float *lg, int nvocab, float *topkv, int *topki)
 {
-	DFCand hp[256];
+	HeapCand hp[256];
 	int i;
 
 	assert(nvocab >= 256);
@@ -419,12 +394,12 @@ dflashtopk256(float *lg, int nvocab, float *topkv, int *topki)
 		hp[i].id = i;
 	}
 	for(i = 127; i >= 0; i--)
-		dfheapsift(hp, 256, i);
+		heapsiftdown(hp, 256, i);
 	for(i = 256; i < nvocab; i++){
 		if(lg[i] > hp[0].v){
 			hp[0].v = lg[i];
 			hp[0].id = i;
-			dfheapsift(hp, 256, 0);
+			heapsiftdown(hp, 256, 0);
 		}
 	}
 	for(i = 0; i < 256; i++){

@@ -212,6 +212,29 @@ f16tof32(ushort h)
 }
 
 void
+heapsiftdown(HeapCand *hp, int k, int cur)
+{
+	int left, right, smallest;
+	HeapCand tmp;
+
+	for(;;){
+		left = 2 * cur + 1;
+		right = left + 1;
+		smallest = cur;
+		if(left < k && hp[left].v < hp[smallest].v)
+			smallest = left;
+		if(right < k && hp[right].v < hp[smallest].v)
+			smallest = right;
+		if(smallest == cur)
+			break;
+		tmp = hp[cur];
+		hp[cur] = hp[smallest];
+		hp[smallest] = tmp;
+		cur = smallest;
+	}
+}
+
+void
 rht32(float *dst, float *src)
 {
 	float tmp[32], a, b;

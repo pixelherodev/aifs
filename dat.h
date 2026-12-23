@@ -9,6 +9,7 @@ typedef struct HyperConn HyperConn;
 typedef struct Chunk Chunk;
 typedef struct Res Res;
 typedef struct Barrier Barrier;
+typedef struct HeapCand HeapCand;
 typedef struct ThreadMetric ThreadMetric;
 typedef struct WallMetric WallMetric;
 typedef struct PaddedSS PaddedSS;
@@ -480,6 +481,11 @@ enum {
 struct Barrier {
 	volatile u32int releasesense;
 	uchar padrel[64 - sizeof(u32int)];
+};
+
+struct HeapCand {
+	float v;
+	u32int id;
 };
 
 struct ThreadMetric {
