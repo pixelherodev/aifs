@@ -2592,79 +2592,113 @@ achonkpushpair(int emit, int layer, char *wfmt, char *sfmt, u32int cl, u32int e)
 	j->b = ts;
 }
 
+/* Canonical achonk per-layer tensor order, shared by the .ai plan/emit path
+ * (achonklayerplan) and the CHONK24 conversion (chonk24maybeconvert): both
+ * must enumerate the same tensors in the same order. The emit mechanics and
+ * the routed-expert section differ per path, so they arrive as callbacks —
+ * mat emits one named tensor, exp emits the expert section. */
+typedef void (*achonkmatfn)(void *ctx, u32int cl, char *fmt);
+typedef void (*achonkexpfn)(void *ctx, u32int cl);
+
+typedef struct AchonkWalkCtx AchonkWalkCtx;
+struct AchonkWalkCtx {
+	int emit;	/* .ai path: 0 = plan only, 1 = emit */
+	int jl;		/* .ai path: job layer index */
+};
+
 static void
-achonkplanconn(int emit, int layer, u32int cl, char *kind)
+achonkmatplan(void *v, u32int cl, char *fmt)
 {
-	planbyname(emit, layer, "layers.%ud.%s.reader.read_logit", cl, kind);
-	planbyname(emit, layer, "layers.%ud.%s.writer.write_logit", cl, kind);
-	planbyname(emit, layer, "layers.%ud.%s.writer.discount.retention_logit", cl, kind);
+	AchonkWalkCtx *c = v;
+
+	planbyname(c->emit, c->jl, fmt, cl);
+}
+
+static void
+achonkexplan(void *v, u32int cl)
+{
+	AchonkWalkCtx *c = v;
+	u32int e;
+
+	for(e = 0; e < ai.nexperts; e++){
+		achonkpushpair(c->emit, c->jl,
+			"layers.%ud.experts.%ud.w1.weight",
+			"layers.%ud.experts.%ud.w1.weight_scale", cl, e);
+		achonkpushpair(c->emit, c->jl,
+			"layers.%ud.experts.%ud.w2.weight",
+			"layers.%ud.experts.%ud.w2.weight_scale", cl, e);
+	}
+}
+
+static void
+achonklayerwalk(u32int layer, achonkmatfn mat, achonkexpfn exp, void *ctx)
+{
+	u32int cl = achonkckpt[layer];
+	int ltype = ai.layer_types[layer];
+	int is_moe = ai.layer_moe[layer];
+
+	if(ltype != LAYER_DENSE_FFN){
+		mat(ctx, cl, "layers.%ud.attention_norm.weight");
+		if(ltype == LAYER_LINEAR_ATTN){
+			mat(ctx, cl, "layers.%ud.attention.q_conv1d.weight");
+			mat(ctx, cl, "layers.%ud.attention.k_conv1d.weight");
+			mat(ctx, cl, "layers.%ud.attention.v_conv1d.weight");
+			mat(ctx, cl, "layers.%ud.attention.decay.A_log");
+			mat(ctx, cl, "layers.%ud.attention.decay.dt_bias");
+			mat(ctx, cl, "layers.%ud.attention.w_decay.weight");
+			mat(ctx, cl, "layers.%ud.attention.w_beta.weight");
+			mat(ctx, cl, "layers.%ud.attention.wq.weight");
+			mat(ctx, cl, "layers.%ud.attention.wk.weight");
+			mat(ctx, cl, "layers.%ud.attention.wv.weight");
+			mat(ctx, cl, "layers.%ud.attention.o_norm.weight");
+			mat(ctx, cl, "layers.%ud.attention.wo_gate.weight");
+			mat(ctx, cl, "layers.%ud.attention.wo.weight");
+		} else {
+			mat(ctx, cl, "layers.%ud.attention.wq.weight");
+			mat(ctx, cl, "layers.%ud.attention.wk.weight");
+			mat(ctx, cl, "layers.%ud.attention.wv.weight");
+			mat(ctx, cl, "layers.%ud.attention.wo.weight");
+			mat(ctx, cl, "layers.%ud.attention.indexer.k_norm.weight");
+			mat(ctx, cl, "layers.%ud.attention.indexer.k_norm.bias");
+			mat(ctx, cl, "layers.%ud.attention.indexer.q_input_norm.weight");
+			mat(ctx, cl, "layers.%ud.attention.indexer.q_input_norm.bias");
+			mat(ctx, cl, "layers.%ud.attention.indexer.weights_proj.weight");
+			mat(ctx, cl, "layers.%ud.attention.indexer.wk.weight");
+			mat(ctx, cl, "layers.%ud.attention.indexer.wq_b.weight");
+		}
+		mat(ctx, cl, "layers.%ud.attention_connection.reader.read_logit");
+		mat(ctx, cl, "layers.%ud.attention_connection.writer.write_logit");
+		mat(ctx, cl, "layers.%ud.attention_connection.writer.discount.retention_logit");
+	}
+	if(!is_moe && ltype != LAYER_DENSE_FFN)
+		return;
+	mat(ctx, cl, "layers.%ud.ffn_norm.weight");
+	if(is_moe){
+		mat(ctx, cl, "layers.%ud.shortcut_moe_pre_norm.weight");
+		mat(ctx, cl, "layers.%ud.shortcut_moe_reader.read_logit");
+		mat(ctx, cl, "layers.%ud.gate.weight");
+		mat(ctx, cl, "layers.%ud.router_biases");
+		mat(ctx, cl, "layers.%ud.routed_expert_down_proj.weight");
+		mat(ctx, cl, "layers.%ud.routed_expert_norm.weight");
+		mat(ctx, cl, "layers.%ud.routed_expert_up_proj.weight");
+		exp(ctx, cl);
+		mat(ctx, cl, "layers.%ud.shared_experts.w1.weight");
+		mat(ctx, cl, "layers.%ud.shared_experts.w2.weight");
+	} else {
+		mat(ctx, cl, "layers.%ud.ffn.ffn.w1.weight");
+		mat(ctx, cl, "layers.%ud.ffn.ffn.w2.weight");
+	}
+	mat(ctx, cl, "layers.%ud.ffn_connection.reader.read_logit");
+	mat(ctx, cl, "layers.%ud.ffn_connection.writer.write_logit");
+	mat(ctx, cl, "layers.%ud.ffn_connection.writer.discount.retention_logit");
 }
 
 static void
 achonklayerplan(u32int layer, int emit)
 {
-	u32int cl = achonkckpt[layer], e;
-	int ltype = ai.layer_types[layer];
-	int is_moe = ai.layer_moe[layer];
-	int jl = (int)layer;
+	AchonkWalkCtx c = { emit, (int)layer };
 
-	if(ltype != LAYER_DENSE_FFN){
-		planbyname(emit, jl, "layers.%ud.attention_norm.weight", cl);
-		if(ltype == LAYER_LINEAR_ATTN){
-			planbyname(emit, jl, "layers.%ud.attention.q_conv1d.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.k_conv1d.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.v_conv1d.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.decay.A_log", cl);
-			planbyname(emit, jl, "layers.%ud.attention.decay.dt_bias", cl);
-			planbyname(emit, jl, "layers.%ud.attention.w_decay.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.w_beta.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.wq.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.wk.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.wv.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.o_norm.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.wo_gate.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.wo.weight", cl);
-		} else {
-			planbyname(emit, jl, "layers.%ud.attention.wq.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.wk.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.wv.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.wo.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.indexer.k_norm.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.indexer.k_norm.bias", cl);
-			planbyname(emit, jl, "layers.%ud.attention.indexer.q_input_norm.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.indexer.q_input_norm.bias", cl);
-			planbyname(emit, jl, "layers.%ud.attention.indexer.weights_proj.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.indexer.wk.weight", cl);
-			planbyname(emit, jl, "layers.%ud.attention.indexer.wq_b.weight", cl);
-		}
-		achonkplanconn(emit, jl, cl, "attention_connection");
-	}
-	if(!is_moe && ltype != LAYER_DENSE_FFN)
-		return;
-	planbyname(emit, jl, "layers.%ud.ffn_norm.weight", cl);
-	if(is_moe){
-		planbyname(emit, jl, "layers.%ud.shortcut_moe_pre_norm.weight", cl);
-		planbyname(emit, jl, "layers.%ud.shortcut_moe_reader.read_logit", cl);
-		planbyname(emit, jl, "layers.%ud.gate.weight", cl);
-		planbyname(emit, jl, "layers.%ud.router_biases", cl);
-		planbyname(emit, jl, "layers.%ud.routed_expert_down_proj.weight", cl);
-		planbyname(emit, jl, "layers.%ud.routed_expert_norm.weight", cl);
-		planbyname(emit, jl, "layers.%ud.routed_expert_up_proj.weight", cl);
-		for(e = 0; e < ai.nexperts; e++){
-			achonkpushpair(emit, jl,
-				"layers.%ud.experts.%ud.w1.weight",
-				"layers.%ud.experts.%ud.w1.weight_scale", cl, e);
-			achonkpushpair(emit, jl,
-				"layers.%ud.experts.%ud.w2.weight",
-				"layers.%ud.experts.%ud.w2.weight_scale", cl, e);
-		}
-		planbyname(emit, jl, "layers.%ud.shared_experts.w1.weight", cl);
-		planbyname(emit, jl, "layers.%ud.shared_experts.w2.weight", cl);
-	} else {
-		planbyname(emit, jl, "layers.%ud.ffn.ffn.w1.weight", cl);
-		planbyname(emit, jl, "layers.%ud.ffn.ffn.w2.weight", cl);
-	}
-	achonkplanconn(emit, jl, cl, "ffn_connection");
+	achonklayerwalk(layer, achonkmatplan, achonkexplan, &c);
 }
 
 static void
@@ -3545,14 +3579,6 @@ c24emitmat(char *fmt, ...)
 }
 
 static void
-c24emitconn(u32int cl, char *kind)
-{
-	c24emitmat("layers.%ud.%s.reader.read_logit", cl, kind);
-	c24emitmat("layers.%ud.%s.writer.write_logit", cl, kind);
-	c24emitmat("layers.%ud.%s.writer.discount.retention_logit", cl, kind);
-}
-
-static void
 c24emitexperts(u32int cl)
 {
 	char kbuf[16], path[512];
@@ -3596,6 +3622,20 @@ c24emitexperts(u32int cl)
 	close(fd);
 	free(offs);
 	free(rates);
+}
+
+static void
+achonkmatc24(void *v, u32int cl, char *fmt)
+{
+	(void)v;
+	c24emitmat(fmt, cl);
+}
+
+static void
+achonkexpc24(void *v, u32int cl)
+{
+	(void)v;
+	c24emitexperts(cl);
 }
 
 static int
@@ -3664,61 +3704,9 @@ chonk24maybeconvert(void)
 	/* Layers in exact aichonklayerread() order */
 	print("emitting CHONK24 %ud layers...\n", ai.nlayers);
 	for(layer = 0; layer < ai.nlayers; layer++){
-		u32int cl = achonkckpt[layer];
-		int ltype = ai.layer_types[layer];
-		int is_moe = ai.layer_moe[layer];
-
-		if(ltype != LAYER_DENSE_FFN){
-			c24emitmat("layers.%ud.attention_norm.weight", cl);
-			if(ltype == LAYER_LINEAR_ATTN){
-				c24emitmat("layers.%ud.attention.q_conv1d.weight", cl);
-				c24emitmat("layers.%ud.attention.k_conv1d.weight", cl);
-				c24emitmat("layers.%ud.attention.v_conv1d.weight", cl);
-				c24emitmat("layers.%ud.attention.decay.A_log", cl);
-				c24emitmat("layers.%ud.attention.decay.dt_bias", cl);
-				c24emitmat("layers.%ud.attention.w_decay.weight", cl);
-				c24emitmat("layers.%ud.attention.w_beta.weight", cl);
-				c24emitmat("layers.%ud.attention.wq.weight", cl);
-				c24emitmat("layers.%ud.attention.wk.weight", cl);
-				c24emitmat("layers.%ud.attention.wv.weight", cl);
-				c24emitmat("layers.%ud.attention.o_norm.weight", cl);
-				c24emitmat("layers.%ud.attention.wo_gate.weight", cl);
-				c24emitmat("layers.%ud.attention.wo.weight", cl);
-			} else {
-				c24emitmat("layers.%ud.attention.wq.weight", cl);
-				c24emitmat("layers.%ud.attention.wk.weight", cl);
-				c24emitmat("layers.%ud.attention.wv.weight", cl);
-				c24emitmat("layers.%ud.attention.wo.weight", cl);
-				c24emitmat("layers.%ud.attention.indexer.k_norm.weight", cl);
-				c24emitmat("layers.%ud.attention.indexer.k_norm.bias", cl);
-				c24emitmat("layers.%ud.attention.indexer.q_input_norm.weight", cl);
-				c24emitmat("layers.%ud.attention.indexer.q_input_norm.bias", cl);
-				c24emitmat("layers.%ud.attention.indexer.weights_proj.weight", cl);
-				c24emitmat("layers.%ud.attention.indexer.wk.weight", cl);
-				c24emitmat("layers.%ud.attention.indexer.wq_b.weight", cl);
-			}
-			c24emitconn(cl, "attention_connection");
-		}
-		if(!is_moe && ltype != LAYER_DENSE_FFN)
-			continue;
-		c24emitmat("layers.%ud.ffn_norm.weight", cl);
-		if(is_moe){
-			c24emitmat("layers.%ud.shortcut_moe_pre_norm.weight", cl);
-			c24emitmat("layers.%ud.shortcut_moe_reader.read_logit", cl);
-			c24emitmat("layers.%ud.gate.weight", cl);
-			c24emitmat("layers.%ud.router_biases", cl);
-			c24emitmat("layers.%ud.routed_expert_down_proj.weight", cl);
-			c24emitmat("layers.%ud.routed_expert_norm.weight", cl);
-			c24emitmat("layers.%ud.routed_expert_up_proj.weight", cl);
-			c24emitexperts(cl);
-			c24emitmat("layers.%ud.shared_experts.w1.weight", cl);
-			c24emitmat("layers.%ud.shared_experts.w2.weight", cl);
-			print("  layer %ud (ckpt %ud, MoE) done\n", layer, cl);
-		} else {
-			c24emitmat("layers.%ud.ffn.ffn.w1.weight", cl);
-			c24emitmat("layers.%ud.ffn.ffn.w2.weight", cl);
-		}
-		c24emitconn(cl, "ffn_connection");
+		achonklayerwalk(layer, achonkmatc24, achonkexpc24, nil);
+		if(ai.layer_moe[layer])
+			print("  layer %ud (ckpt %ud, MoE) done\n", layer, achonkckpt[layer]);
 	}
 
 	print("emitting CHONK24 final norm & head...\n");
