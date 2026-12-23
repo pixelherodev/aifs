@@ -16,7 +16,6 @@ struct MoeCtx {
 	int cnt;
 	int actkind;
 	int actstride;
-	int w2ak;
 	int w2str;
 	int w2fused;
 	int w2fusedok;
@@ -525,7 +524,8 @@ moectxinit(MoeCtx *c, AISession *s, LayerWeights *lw, float *dst, int doshared,
 	c->moedim = ai->moe_dff;
 	c->nused = (int)ai->nexperts_used;
 	c->actkind = actprepkind(lw->ew1[0].kind, c->dim, &c->actstride);
-	c->w2ak = (lw->ew2 != nil) ? actprepkind(lw->ew2[0].kind, c->moedim, &c->w2str) : ACT_NONE;
+	if(lw->ew2 != nil)
+		actprepkind(lw->ew2[0].kind, c->moedim, &c->w2str);
 	/* moew13 preps every expert's activations as one ACT_V3Q8 block when
 	 * w2fused is set and moew2 then skips its own prep; a layer mixing ew2
 	 * act formats (e.g. Q4_K128 + D2_5H_K64) would read buffers that were
