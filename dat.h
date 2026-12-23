@@ -530,6 +530,10 @@ struct ThreadMetric {
 	uchar pad[48];
 };
 
+/* count of the leading uvlong counters in ThreadMetric (pad excluded);
+ * the per-thread metrics CSV columns map onto these, in order. */
+#define NTHREADMETRICS ((sizeof(struct ThreadMetric) - sizeof(((struct ThreadMetric*)0)->pad)) / sizeof(uvlong))
+
 struct WallMetric {
 	vlong norm;
 	vlong qkv;

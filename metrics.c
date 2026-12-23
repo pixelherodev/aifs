@@ -61,12 +61,14 @@ typedef struct MetricBaseline MetricBaseline;
 struct MetricBaseline {
 	WallMetric wall;
 	double pfstats[11];
+	uvlong metricsum[NTHREADMETRICS];
 };
 
 static int baselineused[MAXBASELINE];
 static MetricBaseline baselineb[MAXBASELINE];
 static WallMetric dwall;
 static double dpfstats[11];
+static uvlong dmetricsum[NTHREADMETRICS];
 
 int
 metricsbaselineacquire(void)
@@ -97,6 +99,19 @@ metricsbaselinetake(int slot)
 #else
 	memset(baselineb[slot].pfstats, 0, sizeof(baselineb[slot].pfstats));
 #endif
+	{
+		uvlong *m, *sum;
+		int t, f;
+
+		sum = (uvlong*)&baselineb[slot].metricsum;
+		for(f = 0; f < NTHREADMETRICS; f++)
+			sum[f] = 0;
+		for(t = 0; t < MAXTHREADS; t++){
+			m = (uvlong*)&pool.metrics[t];
+			for(f = 0; f < NTHREADMETRICS; f++)
+				sum[f] += m[f];
+		}
+	}
 }
 
 void
@@ -124,6 +139,30 @@ metricsdeltas(int slot)
 		bw = (vlong*)&baselineb[slot].wall;
 	for(f = 0; f < nw; f++)
 		dw[f] = (bw != nil && cw[f] < bw[f]) ? 0 : (bw != nil ? cw[f] - bw[f] : cw[f]);
+
+	/* ThreadMetric counters are monotonic per thread, so summing across
+	 * threads first and delta-ing the sums equals the sum of the per-thread
+	 * deltas. Same punning caveat as above (-fno-strict-aliasing). */
+	{
+		uvlong *m, *bm;
+		int t;
+
+		for(f = 0; f < NTHREADMETRICS; f++)
+			dmetricsum[f] = 0;
+		for(t = 0; t < MAXTHREADS; t++){
+			m = (uvlong*)&pool.metrics[t];
+			for(f = 0; f < NTHREADMETRICS; f++)
+				dmetricsum[f] += m[f];
+		}
+		if(bw != nil){
+			bm = (uvlong*)&baselineb[slot].metricsum;
+			for(f = 0; f < NTHREADMETRICS; f++)
+				if(dmetricsum[f] < bm[f])
+					dmetricsum[f] = 0;
+				else
+					dmetricsum[f] -= bm[f];
+		}
+	}
 }
 
 
@@ -355,7 +394,12 @@ metricscsvheader(char *buf, int cap)
 		"gpu_wait_ns,cpu_ffn_ns,batch_n,batch_sids,cache_hit,"
 		"mtp_drafted,mtp_accepted,pos,"
 		"moedma_ms,moedma_wait_ms,moedma_copy_ms,moedma_enq_ms,"
-		"moerun_ms,moerun_q1_ms,moerun_w1_ms,moerun_q2_ms,moerun_w2_ms,moerun_red_ms,moerun_post_ms\n");
+		"moerun_ms,moerun_q1_ms,moerun_w1_ms,moerun_q2_ms,moerun_w2_ms,moerun_red_ms,moerun_post_ms,"
+		"cyclesq,cyclesk,cyclesv,cycleswo,cyclesrouter,cyclesswiglu,cyclesw2,cyclescls,"
+		"cyclesattn,cyclesattndot,cyclesattnsm,cyclesattnacc,cyclesropenorm,cyclesact,"
+		"cyclesres,cyclesnorm,cyclesgdnproj,cyclesgdnconv,cyclesgdnrec,cyclesgdnout,cyclesgpu,"
+		"syncnormred,syncnorm,syncproj,syncropenorm,syncattncore,syncrouter,syncswiglu,"
+		"syncffn,synccls,syncgdnproj,syncgdnconv,syncgdnrec,syncgpu\n");
 	return (int)(p - buf);
 }
 
@@ -367,6 +411,7 @@ metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns,
 {
 	double gpuwaitns, cpuffnns;
 	char *p;
+	int i;
 
 	assert(buf != nil && cap > 0 && session != nil);
 	assert(batchn == 0 || batchsids != nil);
@@ -404,12 +449,15 @@ metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns,
 	p = seprint(p, buf + cap,
 		",%d,%lld,%lld,%ud,"
 		"%.3f,%.3f,%.3f,%.3f,"
-		"%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+		"%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f",
 		cachehit ? 1 : 0,
 		session->mtp_drafted, session->mtp_accepted,
 		session->pos,
 		dpfstats[0], dpfstats[1], dpfstats[2], dpfstats[3],
 		dpfstats[4], dpfstats[5], dpfstats[6], dpfstats[7],
 		dpfstats[8], dpfstats[9], dpfstats[10]);
+	for(i = 0; i < NTHREADMETRICS; i++)
+		p = seprint(p, buf + cap, ",%lld", (vlong)dmetricsum[i]);
+	p = seprint(p, buf + cap, "\n");
 	return (int)(p - buf);
 }

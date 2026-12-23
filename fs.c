@@ -164,7 +164,7 @@ static ServerState srvstate;
 
 /* CSV time-series header row, filled once at startup (metricscsvheader from
  * metrics.c); prepended to every /metricscsv readout. */
-static char metricshdr[256];
+static char metricshdr[1024];
 
 int mainstacksize = 1024 * 1024;
 
@@ -2003,9 +2003,9 @@ turnfinish(ActiveTurn *at)
 
 	/* Before metricsresetmtp: the row carries this turn's mtp_drafted /
 	 * mtp_accepted, which the reset zeroes. */
-	cbuf = malloc(1024);
+	cbuf = malloc(2048);
 	if(cbuf != nil)
-		metricscsvformatline(cbuf, 1024, s->id, s->turn, tend, &s->session,
+		metricscsvformatline(cbuf, 2048, s->id, s->turn, tend, &s->session,
 			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit,
 			at->batchn, at->batchsids, at->baseslot);
 	metricsbaselinedrop(at->baseslot);
