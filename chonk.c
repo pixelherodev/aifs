@@ -1202,6 +1202,26 @@ chgdppar(AISession *s, AI *ai, LayerWeights *lw, int layer, float *xnorm, float 
 	}
 }
 
+/* Pick the top-k indices of s[] by repeated argmax, resetting each pick to
+ * the sentinel so it is not chosen again. Comparison and assignment only. */
+static void
+chtopksel(float *s, int n, int k, int *sel)
+{
+	int i, j;
+	for(i = 0; i < k; i++){
+		int bi = 0;
+		float bv = -1e30f;
+		for(j = 0; j < n; j++){
+			if(s[j] > bv){
+				bv = s[j];
+				bi = j;
+			}
+		}
+		sel[i] = bi;
+		s[bi] = -1e30f;
+	}
+}
+
 static void
 chattnpar(AISession *s, AI *ai, LayerWeights *lw, int layer, int pos, float *xnorm, float *out, int tid, int nactive, int *sense)
 {
@@ -1250,18 +1270,7 @@ chattnpar(AISession *s, AI *ai, LayerWeights *lw, int layer, int pos, float *xno
 				}
 				sc[j] = tot * wscale;
 			}
-			for(ih = 0; ih < topk; ih++){
-				int bi = 0;
-				float bv = -1e30f;
-				for(j = 0; j < npos; j++){
-					if(sc[j] > bv){
-						bv = sc[j];
-						bi = j;
-					}
-				}
-				cw.asel[ih] = bi;
-				sc[bi] = -1e30f;
-			}
+			chtopksel(sc, npos, topk, cw.asel);
 		}
 	}
 	cycleadd(&m->cyclesq, tc);
@@ -2206,15 +2215,7 @@ lamqbatchpar(int tid, int nactive, int *sense)
 						}
 						barriersync(tid, nactive, sense, nil, &m->syncattncore);
 						if(tid == 0){
-							for(i = 0; i < topm; i++){
-								float bv = -1e30f;
-								int bi = 0;
-								for(j = 0; j < len; j++){
-									if(cw.asc[j] > bv){ bv = cw.asc[j]; bi = j; }
-								}
-								cw.asel[i] = bi;
-								cw.asc[bi] = -1e30f;
-							}
+							chtopksel(cw.asc, len, topm, cw.asel);
 						}
 						barriersync(tid, nactive, sense, nil, &m->syncattncore);
 					}
