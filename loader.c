@@ -1748,20 +1748,12 @@ loadtensors(AI *ai, int hasbias, int hasqknorm)
 					ai->mtpfcembed.rows, ai->mtpfchidden.rows, ai->dmodel);
 				return -1;
 			}
-		} else if(ai->arch == ACHONK){
-			TensorSpec mtphdr[] = {
-				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
-				{ &ai->mtp_pre_fc_norm_hidden, SHARD_NONE },
-				{ &ai->mtp_fc,                 SHARD_NONE },
-				{ &ai->mtp_norm,               SHARD_NONE },
-			};
-			if(readspecs(mtphdr, nelem(mtphdr)) < 0)
-				return -1;
 		} else {
+			int fcmode = (ai->arch == ACHONK) ? SHARD_NONE : SHARD_R | SHARD_GPU;
 			TensorSpec mtphdr[] = {
 				{ &ai->mtp_pre_fc_norm_embed,  SHARD_NONE },
 				{ &ai->mtp_pre_fc_norm_hidden, SHARD_NONE },
-				{ &ai->mtp_fc,                 SHARD_R | SHARD_GPU },
+				{ &ai->mtp_fc,                 fcmode },
 				{ &ai->mtp_norm,               SHARD_NONE },
 			};
 			if(readspecs(mtphdr, nelem(mtphdr)) < 0)
