@@ -880,7 +880,7 @@ tbpechunk(AI *ai, Chunk *c, u32int *out, int maxout)
 	} else
 		tokbuf = stacktok;
 
-	if(ai->pretokflags & (PRETOK_BYTE_LEVEL | PRETOK_RAWBYTE)){
+	if(ai->pretokflags & PRETOK_BYTE_LEVEL){
 		if(ai->pretokflags & PRETOK_IGNORE_MERGES){
 			char stackenc[1025], *enc, *ep;
 			u32int wholeid;
