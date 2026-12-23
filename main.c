@@ -147,16 +147,13 @@ readline(int fd, char *buf, long max)
 static void
 metricsprint(AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int baseslot)
 {
-	char *buf;
+	char buf[2048];
 	int n;
 
-	buf = malloc(16384);
-	if(buf == nil)
-		return;
-	n = metricsformat(buf, 16384, model, session, nprefill, ngen, starttime, prefilltime, endtime, 0, baseslot);
+	n = metricscsvformatline(buf, sizeof(buf), 0, 0, endtime, model, session,
+		nprefill, ngen, starttime, prefilltime, endtime, 0, 0, nil, baseslot);
 	if(n > 0)
 		write(2, buf, n);
-	free(buf);
 }
 
 static void
@@ -193,15 +190,6 @@ runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 
 	prefilltime = nsec();
 	nprefill = (vlong)session->pos - pos0;
-	if(nprefill > 0){
-		char *pmbuf = malloc(16384);
-		if(pmbuf != nil){
-			int pn = metricsformatprefill(pmbuf, 16384, model, nprefill, starttime, prefilltime, 0, baseslot);
-			if(pn > 0)
-				write(2, pmbuf, pn);
-			free(pmbuf);
-		}
-	}
 	metricsreset();
 	metricsbaselinetake(baseslot);
 	metricsresetmtp(session);

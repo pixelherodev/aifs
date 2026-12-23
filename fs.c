@@ -11,15 +11,12 @@
 
 enum {
 	Qrootctl = 1,
-	Qrootmetrics,
-	Qrootlastmetrics,
 	Qclone,
 	Qctl,
 	Qprompt,
 	Qsysprompt,
 	Qhistory,
 	Qresp,
-	Qmetrics,
 	Qmetricscsv,
 };
 
@@ -30,7 +27,6 @@ enum {
 
 enum {
 	MAXPROMPT = 4 * 1024 * 1024,
-	METRICSCAP = 32768,
 	METRICSLOG = 256,
 };
 
@@ -75,7 +71,7 @@ struct FileTag {
 };
 
 enum {
-	NSESSFILES = 6,
+	NSESSFILES = 5,
 };
 
 typedef struct HistTurn HistTurn;
@@ -118,7 +114,6 @@ struct Session {
 	char *respbuf;
 	long resplen;
 	long respcap;
-	char *metricsbuf;
 	char *lastturnsnap;
 
 	WaitReq *waithead;
@@ -147,11 +142,6 @@ struct ServerState {
 	Session *sessions;
 	Session *workhead;
 	Session *worktail;
-
-	char *metricslog[METRICSLOG];
-	int metricshead;
-	int metricscount;
-	char *lastmetrics;
 
 	char *metricscsvlog[METRICSLOG];
 	int metricscsvhead;
@@ -378,7 +368,6 @@ freesession(Session *s)
 	free(s->promptbuf);
 	freehist(s);
 	free(s->respbuf);
-	free(s->metricsbuf);
 	free(s->lastturnsnap);
 	free(s);
 }
@@ -655,7 +644,6 @@ static struct {
 	{ "sysprompt", 0666, Qsysprompt },
 	{ "history",   0666, Qhistory },
 	{ "response",  0444, Qresp },
-	{ "metrics",   0444, Qmetrics },
 };
 
 static void
@@ -893,11 +881,8 @@ fsopen(Req *r)
 	}
 	switch(ft->kind){
 	case Qrootctl:
-	case Qrootmetrics:
-	case Qrootlastmetrics:
 	case Qmetricscsv:
 	case Qresp:
-	case Qmetrics:
 		respond(r, (mode == OREAD) ? nil : "permission denied");
 		break;
 	case Qctl:
@@ -915,37 +900,6 @@ fsopen(Req *r)
 		respond(r, "unknown file");
 		break;
 	}
-}
-
-static void
-fsreadrootmetrics(Req *r)
-{
-	char *mbuf, *p;
-	long tot = 0, len;
-	int i, idx, start;
-
-	qlock(&srvstate.lk);
-	start = (srvstate.metricshead - srvstate.metricscount + METRICSLOG) % METRICSLOG;
-	for(i = 0; i < srvstate.metricscount; i++){
-		idx = (start + i) % METRICSLOG;
-		if(srvstate.metricslog[idx] != nil)
-			tot += strlen(srvstate.metricslog[idx]);
-	}
-	mbuf = emalloc9p(tot + 1);
-	p = mbuf;
-	for(i = 0; i < srvstate.metricscount; i++){
-		idx = (start + i) % METRICSLOG;
-		if(srvstate.metricslog[idx] != nil){
-			len = strlen(srvstate.metricslog[idx]);
-			memmove(p, srvstate.metricslog[idx], len);
-			p += len;
-		}
-	}
-	*p = '\0';
-	qunlock(&srvstate.lk);
-	readstr(r, mbuf);
-	free(mbuf);
-	respond(r, nil);
 }
 
 static void
@@ -991,7 +945,7 @@ fsread(Req *r)
 	FileTag *ft = r->fid->file->aux;
 	Session *s;
 	CloneFid *cf;
-	char buf[2048], *st, *mcopy, *sp;
+	char buf[2048], *st, *sp;
 
 	if(ft == nil){
 		respond(r, "unknown file");
@@ -1008,19 +962,8 @@ fsread(Req *r)
 		readstr(r, buf);
 		respond(r, nil);
 		break;
-	case Qrootmetrics:
-		fsreadrootmetrics(r);
-		break;
 	case Qmetricscsv:
 		fsreadrootmetricscsv(r);
-		break;
-	case Qrootlastmetrics:
-		qlock(&srvstate.lk);
-		mcopy = srvstate.lastmetrics != nil ? strdup(srvstate.lastmetrics) : nil;
-		qunlock(&srvstate.lk);
-		readstr(r, mcopy != nil ? mcopy : "");
-		free(mcopy);
-		respond(r, nil);
 		break;
 	case Qclone:
 		cf = r->fid->aux;
@@ -1047,15 +990,6 @@ fsread(Req *r)
 			sp);
 		qunlock(&srvstate.lk);
 		readstr(r, buf);
-		respond(r, nil);
-		break;
-	case Qmetrics:
-		s = ft->sess;
-		qlock(&srvstate.lk);
-		mcopy = s->metricsbuf != nil ? strdup(s->metricsbuf) : nil;
-		qunlock(&srvstate.lk);
-		readstr(r, mcopy != nil ? mcopy : "");
-		free(mcopy);
 		respond(r, nil);
 		break;
 	case Qresp:
@@ -1125,8 +1059,6 @@ resetsessionstate(Session *s)
 	s->thinktokens = 0;
 	s->outputtokens = 0;
 	freehist(s);
-	free(s->metricsbuf);
-	s->metricsbuf = nil;
 	free(s->lastturnsnap);
 	s->lastturnsnap = nil;
 }
@@ -1646,19 +1578,6 @@ listensrvproc(void *arg)
 }
 #endif
 
-static void
-metricslogappend(char *line)
-{
-	int idx;
-
-	idx = srvstate.metricshead;
-	free(srvstate.metricslog[idx]);
-	srvstate.metricslog[idx] = line;
-	srvstate.metricshead = (idx + 1) % METRICSLOG;
-	if(srvstate.metricscount < METRICSLOG)
-		srvstate.metricscount++;
-}
-
 /* Caller holds srvstate.lk. Takes ownership of line. Overwrites the head
  * slot: a free slot before the ring fills, the oldest line after. */
 static void
@@ -1703,8 +1622,6 @@ struct ActiveTurn {
 	 * turnfinish runs, so it cannot be read there. */
 	int batchn;
 	int batchsids[MAXBATCH];
-	char *pmbuf;
-	int plen;
 	int inprefill;
 	/* Per-turn metrics baseline slot; -1 until turnbegin acquires
 	 * it. memset would leave 0, a valid slot, so an unheld turn must never
@@ -1833,7 +1750,6 @@ turnabortprefill(ActiveTurn *at, int ret)
 	metricsbaselinedrop(at->baseslot);
 	free(at->pftoks);
 	free(at->gentokens);
-	free(at->pmbuf);
 	free(at->pbuf);
 	memset(at, 0, sizeof(*at));
 }
@@ -2003,12 +1919,6 @@ turnprefillstep(ActiveTurn *at, int hasdecoders, int interleave)
 	at->tprefill = nsec();
 	at->nprefill = (vlong)s->session.pos - at->pos0;
 	s->pos0 = at->pos0;
-	if(at->nprefill > 0){
-		at->pmbuf = malloc(METRICSCAP / 2);
-		if(at->pmbuf != nil)
-			at->plen = metricsformatprefill(at->pmbuf, METRICSCAP / 2, &srvstate.model,
-				at->nprefill, at->tstart, at->tprefill, at->pfcachehit, at->baseslot);
-	}
 	if(!hasdecoders){
 		metricsreset();
 		/* Rebaseline: the single-session text dump stays
@@ -2088,26 +1998,9 @@ turnfinish(ActiveTurn *at)
 {
 	Session *s = at->s;
 	vlong tend = nsec();
-	char *mbuf, *mline, *cbuf;
+	char *cbuf;
 	int stopnow;
 
-	mbuf = malloc(METRICSCAP);
-	if(mbuf != nil){
-		if(at->pmbuf != nil && at->plen > 0){
-			memmove(mbuf, at->pmbuf, at->plen);
-			metricsformat(mbuf + at->plen, METRICSCAP - at->plen, &srvstate.model, &s->session,
-				at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit, at->baseslot);
-		} else {
-			metricsformat(mbuf, METRICSCAP, &srvstate.model, &s->session,
-				at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit, at->baseslot);
-		}
-	}
-	free(at->pmbuf);
-	at->pmbuf = nil;
-	mline = malloc(512);
-	if(mline != nil)
-		metricsformatline(mline, 512, s->id, s->turn, tend, &srvstate.model, &s->session,
-			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit, at->baseslot);
 	/* Before metricsresetmtp: the row carries this turn's mtp_drafted /
 	 * mtp_accepted, which the reset zeroes. */
 	cbuf = malloc(1024);
@@ -2121,14 +2014,6 @@ turnfinish(ActiveTurn *at)
 	qlock(&srvstate.lk);
 	s->thinktokens = at->thinktokens;
 	s->outputtokens = at->outputtokens;
-	if(mbuf != nil){
-		free(s->metricsbuf);
-		s->metricsbuf = mbuf;
-		free(srvstate.lastmetrics);
-		srvstate.lastmetrics = strdup(mbuf);
-	}
-	if(mline != nil)
-		metricslogappend(mline);
 	metricscsvappend(cbuf);
 	respappend(s, "\n", 1);
 	stopnow = s->closing || s->stop;
@@ -2207,7 +2092,6 @@ turnfailbatch(ActiveTurn *at)
 	metricsbaselinedrop(at->baseslot);
 	free(at->pftoks);
 	free(at->gentokens);
-	free(at->pmbuf);
 	free(at->pbuf);
 	memset(at, 0, sizeof(*at));
 }
@@ -2456,9 +2340,7 @@ threadmain(int argc, char **argv)
 	aisrv = aisrvtmpl;
 	aisrv.tree = alloctree(nil, nil, DMDIR|0555, destroyfile);
 	closefile(createfile(aisrv.tree->root, "ctl", nil, 0444, newtag(Qrootctl, nil)));
-	closefile(createfile(aisrv.tree->root, "metrics", nil, 0444, newtag(Qrootmetrics, nil)));
 	closefile(createfile(aisrv.tree->root, "metricscsv", nil, 0444, newtag(Qmetricscsv, nil)));
-	closefile(createfile(aisrv.tree->root, "lastmetrics", nil, 0444, newtag(Qrootlastmetrics, nil)));
 	closefile(createfile(aisrv.tree->root, "clone", nil, 0666, newtag(Qclone, nil)));
 
 	if(listenaddr != nil){

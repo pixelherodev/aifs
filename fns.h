@@ -161,9 +161,6 @@ void metricsresetmtp(AISession *session);
 int metricsbaselineacquire(void);
 void metricsbaselinetake(int slot);
 void metricsbaselinedrop(int slot);
-int metricsformatprefill(char *buf, int cap, AI *model, vlong nprefill, vlong starttime, vlong prefilltime, int cachehit, int baseslot);
-int metricsformat(char *buf, int cap, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit, int baseslot);
-int metricsformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit, int baseslot);
 int metricscsvheader(char *buf, int cap);
 int metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit, int batchn, int *batchsids, int baseslot);
 
