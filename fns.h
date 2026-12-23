@@ -161,7 +161,7 @@ int metricsbaselineacquire(void);
 void metricsbaselinetake(int slot);
 void metricsbaselinedrop(int slot);
 int metricscsvheader(char *buf, int cap);
-int metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns, AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit, int batchn, int *batchsids, int baseslot);
+int metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int cachehit, int batchn, int *batchsids, int baseslot);
 
 /* Low-level Plan 9 Architecture Helpers */
 void dispatchinit(void);

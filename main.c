@@ -145,12 +145,12 @@ readline(int fd, char *buf, long max)
 }
 
 static void
-metricsprint(AI *model, AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int baseslot)
+metricsprint(AISession *session, vlong nprefill, vlong ngen, vlong starttime, vlong prefilltime, vlong endtime, int baseslot)
 {
 	char buf[2048];
 	int n;
 
-	n = metricscsvformatline(buf, sizeof(buf), 0, 0, endtime, model, session,
+	n = metricscsvformatline(buf, sizeof(buf), 0, 0, endtime, session,
 		nprefill, ngen, starttime, prefilltime, endtime, 0, 0, nil, baseslot);
 	if(n > 0)
 		write(2, buf, n);
@@ -217,7 +217,7 @@ runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 	print("\n");
 
 	endtime = nsec();
-	metricsprint(model, session, nprefill, ngen, starttime, prefilltime, endtime, baseslot);
+	metricsprint(session, nprefill, ngen, starttime, prefilltime, endtime, baseslot);
 	metricsbaselinedrop(baseslot);
 	metricsresetmtp(session);
 	poolsetgenerating(0);

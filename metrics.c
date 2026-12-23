@@ -361,16 +361,15 @@ metricscsvheader(char *buf, int cap)
 
 int
 metricscsvformatline(char *buf, int cap, int sid, int turn, vlong tsns,
-	AI *model, AISession *session, vlong nprefill, vlong ngen,
+	AISession *session, vlong nprefill, vlong ngen,
 	vlong starttime, vlong prefilltime, vlong endtime, int cachehit,
 	int batchn, int *batchsids, int baseslot)
 {
 	double gpuwaitns, cpuffnns;
 	char *p;
 
-	assert(buf != nil && cap > 0 && model != nil && session != nil);
+	assert(buf != nil && cap > 0 && session != nil);
 	assert(batchn == 0 || batchsids != nil);
-	(void)model;
 	metricsdeltas(baseslot);
 	{
 		double cur[11];

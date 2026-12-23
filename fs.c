@@ -2005,7 +2005,7 @@ turnfinish(ActiveTurn *at)
 	 * mtp_accepted, which the reset zeroes. */
 	cbuf = malloc(1024);
 	if(cbuf != nil)
-		metricscsvformatline(cbuf, 1024, s->id, s->turn, tend, &srvstate.model, &s->session,
+		metricscsvformatline(cbuf, 1024, s->id, s->turn, tend, &s->session,
 			at->nprefill, at->ngen, at->tstart, at->tprefill, tend, at->pfcachehit,
 			at->batchn, at->batchsids, at->baseslot);
 	metricsbaselinedrop(at->baseslot);
