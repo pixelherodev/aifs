@@ -1492,6 +1492,18 @@ lookupspecial(char *alt1, char *alt2)
 	return (tok != (u32int)-1) ? tok : vocablookup(alt2);
 }
 
+/* Model output path resolution: a name starting with '/' or '.' is used as-is;
+ * a bare name resolves under /lib/ai/model/. Shared by the header, MTP sidecar,
+ * and DFlash2 sidecar emitters so the rule cannot drift between them. */
+static void
+modeloutpath(char *dst, int sz, char *name)
+{
+	if(name[0] == '/' || name[0] == '.')
+		snprint(dst, sz, "%s", name);
+	else
+		snprint(dst, sz, "/lib/ai/model/%s", name);
+}
+
 static void
 mtpsidecaremit(void)
 {
@@ -1499,10 +1511,7 @@ mtpsidecaremit(void)
 	char path[512];
 
 	expect(ai.mtp_nlayers > 0, "model has no MTP layers; nothing to emit to the sidecar");
-	if(mtpsidecar[0] == '/' || mtpsidecar[0] == '.')
-		snprint(path, sizeof path, "%s", mtpsidecar);
-	else
-		snprint(path, sizeof path, "/lib/ai/model/%s", mtpsidecar);
+	modeloutpath(path, sizeof path, mtpsidecar);
 	mtpoutfd = create(path, OWRITE, 0666);
 	expect(mtpoutfd >= 0, "unable to create MTP sidecar %s: %r", path);
 
@@ -1529,10 +1538,7 @@ headeremit(void)
 
 	char path[512];
 
-	if(outpath[0] == '/' || outpath[0] == '.')
-		snprint(path, sizeof path, "%s", outpath);
-	else
-		snprint(path, sizeof path, "/lib/ai/model/%s", outpath);
+	modeloutpath(path, sizeof path, outpath);
 	outfd = create(path, OWRITE, 0666);
 	expect(outfd >= 0, "unable to create output model %s: %r", path);
 
@@ -3217,10 +3223,7 @@ dflashmaybeconvert(void)
 	v3lutsinit();
 	safetensorsinit();
 
-	if(mtpsidecar[0] == '/' || mtpsidecar[0] == '.')
-		snprint(path, sizeof path, "%s", mtpsidecar);
-	else
-		snprint(path, sizeof path, "/lib/ai/model/%s", mtpsidecar);
+	modeloutpath(path, sizeof path, mtpsidecar);
 	mtpoutfd = create(path, OWRITE, 0666);
 	expect(mtpoutfd >= 0, "unable to create DFlash2 sidecar %s: %r", path);
 
