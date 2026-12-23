@@ -12,6 +12,8 @@ rephistpush(AISession *s, u32int tok)
 		s->rep_len++;
 }
 
+static void tokhistpush(AISession *s, u32int pos, u32int tok);
+
 static float
 rngnextf(AISession *s)
 {
@@ -551,13 +553,7 @@ aiprefillchunk(AISession *s, u32int *tokens, int ntokens)
 	s->pos += ntokens;
 	for(off = 0; off < ntokens; off++){
 		rephistpush(s, tokens[off]);
-		if(s->tokhist != nil && s->pos - ntokens + off < s->ai->maxseq){
-			u32int p = s->pos - ntokens + off;
-			if((int)p != s->tokhistlen)
-				s->tokhiststart = (int)p;
-			s->tokhist[p] = tokens[off];
-			s->tokhistlen = (int)p + 1;
-		}
+		tokhistpush(s, s->pos - ntokens + off, tokens[off]);
 	}
 	return 0;
 }
