@@ -1388,16 +1388,52 @@ chdensepar(AI *ai, LayerWeights *lw, float *xnorm, float *out, int tid, int nact
 	}
 }
 
+/* MoE top-k routing: sigmoid the router logits, pick the top-k experts by
+ * logit+latency-bias without replacement, then normalize the weights.
+ * Shared by the CPU decode path (chmoepar) and the GPU prefill path. */
+static void
+chmoeroute(AI *ai, LayerWeights *lw)
+{
+	int ne = (int)ai->nexperts, topk = (int)ai->nexperts_used;
+	int i, j, bi;
+	float wsum = 0.0f;
+
+	for(i = 0; i < ne; i++)
+		cw.msig[i] = chsig(cw.mglog[i]);
+	for(i = 0; i < topk; i++){
+		float bv = -1e30f;
+		bi = 0;
+		for(j = 0; j < ne; j++){
+			float key = cw.msig[j] + chload1(&lw->lat_biases, j);
+			int k, used = 0;
+			for(k = 0; k < i; k++){
+				if(cw.msel[k] == j){
+					used = 1;
+					break;
+				}
+			}
+			if(!used && key > bv){
+				bv = key;
+				bi = j;
+			}
+		}
+		cw.msel[i] = bi;
+		cw.mw[i] = cw.msig[bi];
+		wsum += cw.mw[i];
+	}
+	for(i = 0; i < topk; i++)
+		cw.mw[i] = (cw.mw[i] / wsum) * ai->moe_routedscale;
+}
+
 static void
 chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, int tid, int nactive, int *sense)
 {
-	int ne = (int)ai->nexperts, topk = (int)ai->nexperts_used;
+	int topk = (int)ai->nexperts_used;
 	int lat = (int)ai->moe_latentdim, d = (int)ai->dmodel;
 	int edff = (int)ai->moe_dff, sdff = (int)ai->shared_dff;
 	float *latx = cw.mlatx, *latsum = cw.mlatsum, *sh = cw.msh, *tmp = cw.mtmp;
 	float *tl = cw.mlat_t[tid], *eh = cw.meh_t[tid], *eout = cw.meout_t[tid];
-	int i, j, bi, r0, r1;
-	float wsum = 0.0f;
+	int i, j, r0, r1;
 	ThreadMetric *m = &pool.metrics[tid];
 	vlong w0, w1, ebytes = 0;
 	uvlong tc;
@@ -1411,33 +1447,8 @@ chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, in
 	cycleadd(&m->cyclesrouter, tc);
 	barriersync(tid, nactive, sense, nil, &m->syncrouter);
 
-	if(tid == 0){
-		for(i = 0; i < ne; i++)
-			cw.msig[i] = chsig(cw.mglog[i]);
-		for(i = 0; i < topk; i++){
-			float bv = -1e30f;
-			bi = 0;
-			for(j = 0; j < ne; j++){
-				float key = cw.msig[j] + chload1(&lw->lat_biases, j);
-				int k, used = 0;
-				for(k = 0; k < i; k++){
-					if(cw.msel[k] == j){
-						used = 1;
-						break;
-					}
-				}
-				if(!used && key > bv){
-					bv = key;
-					bi = j;
-				}
-			}
-			cw.msel[i] = bi;
-			cw.mw[i] = cw.msig[bi];
-			wsum += cw.mw[i];
-		}
-		for(i = 0; i < topk; i++)
-			cw.mw[i] = (cw.mw[i] / wsum) * ai->moe_routedscale;
-	}
+	if(tid == 0)
+		chmoeroute(ai, lw);
 	chrowslice(sdff, 1, tid, nactive, &r0, &r1);
 	if(r0 < r1)
 		chclampedrelu2(sh + r0, r1 - r0, ai->sqreluclamp);
@@ -3192,40 +3203,6 @@ chonkgpuinit(AI *ai)
 	}
 	chgpu_ai = ai;
 	return 0;
-}
-
-static void
-chmoeroute(AI *ai, LayerWeights *lw)
-{
-	int ne = (int)ai->nexperts, topk = (int)ai->nexperts_used;
-	int i, j, bi;
-	float wsum = 0.0f;
-
-	for(i = 0; i < ne; i++)
-		cw.msig[i] = chsig(cw.mglog[i]);
-	for(i = 0; i < topk; i++){
-		float bv = -1e30f;
-		bi = 0;
-		for(j = 0; j < ne; j++){
-			float key = cw.msig[j] + chload1(&lw->lat_biases, j);
-			int k, used = 0;
-			for(k = 0; k < i; k++){
-				if(cw.msel[k] == j){
-					used = 1;
-					break;
-				}
-			}
-			if(!used && key > bv){
-				bv = key;
-				bi = j;
-			}
-		}
-		cw.msel[i] = bi;
-		cw.mw[i] = cw.msig[bi];
-		wsum += cw.mw[i];
-	}
-	for(i = 0; i < topk; i++)
-		cw.mw[i] = (cw.mw[i] / wsum) * ai->moe_routedscale;
 }
 
 static void
