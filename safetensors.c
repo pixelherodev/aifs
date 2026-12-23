@@ -9,7 +9,7 @@
 static void
 usage(void)
 {
-	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|compact|f32|<kind>] [-M q8|q4|q3] [-P out.ple] [-p q4|q8|bf16] [-t threads] [-S out.mtp] <model source> [name]\n");
+	fprint(2, "usage: ai/safetensors [-q lossless|balanced|speed|f32|<kind>] [-M q8|q4|q3] [-P out.ple] [-p q4|q8|bf16] [-t threads] [-S out.mtp] <model source> [name]\n");
 	threadexitsall("usage");
 }
 
@@ -18,9 +18,7 @@ enum {
 	QMODELOSSLESS,
 	QMODEBALANCED,
 	QMODESPEED,
-	QMODECOMPACT,
 	QMODEFIXED,
-	QMODEAUTO = -1,
 };
 
 enum {
@@ -73,7 +71,6 @@ static struct { char *name; int mode; int kind; } quantopts[] = {
 	{"lossless", QMODELOSSLESS, Q8_K64},
 	{"balanced", QMODEBALANCED, Q4_K128},
 	{"speed",    QMODESPEED,    Z7_K128},
-	{"compact",  QMODECOMPACT,  D2_5H_K64},
 	{"q8_k64",   QMODEFIXED,    Q8_K64},
 	{"q4_k128",  QMODEFIXED,    Q4_K128},
 	{"z7_k128",  QMODEFIXED,    Z7_K128},
@@ -1709,44 +1706,6 @@ mergesemit(void)
 	print("merge rules emitted.\n");
 }
 
-static float
-tensorrhtk(Tensor *t)
-{
-	int r, c, rows = t->rows, cols = t->cols, step;
-	float *rowbuf, tmp[32];
-	double m2 = 0.0, m4 = 0.0;
-	vlong n = 0, rowbytes;
-
-	if(rows < 1 || cols < 32 || (cols & 31) != 0)
-		return 3.0f;
-	rowbytes = (vlong)cols * tensorbytes(t->kind, 1, 1);
-	rowbuf = malloc((vlong)cols * sizeof(float));
-	expect(rowbuf != nil, "oom in tensorrhtk");
-
-	/* Sample up to 256 rows for fast exact kurtosis estimation without double-reading disk */
-	step = (rows > 256) ? (rows / 256) : 1;
-	for(r = 0; r < rows; r += step){
-		tensorcopyf32(rowbuf, (uchar*)t->data + (vlong)r * rowbytes, t->kind, cols);
-		for(c = 0; c < cols; c += 32){
-			int i;
-			rht32(tmp, rowbuf + c);
-			for(i = 0; i < 32; i++){
-				double v = (double)tmp[i];
-				double v2 = v * v;
-				m2 += v2;
-				m4 += v2 * v2;
-				n++;
-			}
-		}
-	}
-	free(rowbuf);
-	if(n == 0 || m2 <= 1e-30)
-		return 3.0f;
-	m2 /= (double)n;
-	m4 /= (double)n;
-	return (float)(m4 / (m2 * m2));
-}
-
 static int
 shapefitsv3(int kind, int rows, int cols)
 {
@@ -1795,19 +1754,7 @@ isspinetensor(char *name)
 }
 
 static int
-iscompactband(char *name, int layer)
-{
-	float frac, lo;
-
-	if(layer <= 1 || (ai.nlayers > 0 && layer >= (int)ai.nlayers - 1))
-		return 0;
-	frac = (ai.nlayers > 0) ? ((float)layer / (float)ai.nlayers) : 0.0f;
-	lo = (strstr(name, "down_proj") != nil) ? 0.45f : 0.15f;
-	return frac >= lo && frac < 0.875f;
-}
-
-static int
-tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
+tensorquantrule(char *name, STTensor *st, int layer)
 {
 	static char *f32pats[] = {
 		"norm", "bias", "A_log", "dt_bias", "conv1d",
@@ -1853,22 +1800,10 @@ tensorquantrule(char *name, STTensor *st, int layer, float rhtk)
 		target = Q8_K64;
 	else if(quantmode == QMODEBALANCED || issecond || islast)
 		target = Q4_K128;
-	else if(quantmode == QMODECOMPACT && iscompactband(name, layer) && rhtk <= 4.5f)
-		target = D2_5H_K64;
 	else
 		target = Z7_K128;
 
 	return v3fallback(target, rows, cols);
-}
-
-static int
-needsrhtk(char *name, int layer)
-{
-	static char *skippats[] = { "lm_head.", "embed_tokens", "mlp.gate." };
-
-	if(quantmode != QMODECOMPACT || ismtplayer(name) || isspinetensor(name) || hasany(name, skippats, nelem(skippats)))
-		return 0;
-	return iscompactband(name, layer);
 }
 
 enum {
@@ -2112,10 +2047,6 @@ jobquant(EmitJob *j, RawJob *rj)
 	if(rj->a.kind == MXFP4)
 		return rj->a;
 
-	if(qkind == QMODEAUTO){
-		float rhtk = tensorrhtk(&rj->a);
-		qkind = tensorquantrule(j->a->name, j->a, j->layer, rhtk);
-	}
 	if(qkind == BF16 && rj->a.kind == BF16)
 		return rj->a;
 	if(qkind != F32 && qkind != rj->a.kind){
@@ -2425,7 +2356,7 @@ planbyname(int emit, int layer, char *fmt, ...)
 	stt = checktensor("%s", buf);
 	if(!emit)
 		return;
-	q = needsrhtk(buf, layer) ? QMODEAUTO : tensorquantrule(buf, stt, layer, 3.0f);
+	q = tensorquantrule(buf, stt, layer);
 	jobpush(q, layer, stt);
 }
 
@@ -2602,16 +2533,14 @@ layerplan(u32int layer, int ismtp, int emit)
 			if(emit){
 				uvlong guhalf = (uvlong)ai.moe_dff * ai.dmodel * ((stgu->dtype == F32) ? 4 : 2);
 				uvlong dnslice = (uvlong)ai.dmodel * ai.moe_dff * ((stdn->dtype == F32) ? 4 : 2);
-				int autogu = needsrhtk(stgu->name, jlayer);
-				int autodn = needsrhtk(stdn->name, jlayer);
 				for(e = 0; e < ai.nexperts; e++){
 					uvlong goff = stgu->offstart + (uvlong)e * 2 * guhalf;
 					STTensor *sg = stslice2d(stgu, ai.moe_dff, ai.dmodel, goff, guhalf);
 					STTensor *su = stslice2d(stgu, ai.moe_dff, ai.dmodel, goff + guhalf, guhalf);
 					STTensor *sd = stslice2d(stdn, ai.dmodel, ai.moe_dff, stdn->offstart + (uvlong)e * dnslice, dnslice);
-					jobpush(autogu ? QMODEAUTO : tensorquantrule(sg->name, sg, jlayer, 3.0f), jlayer, sg);
-					jobpush(autogu ? QMODEAUTO : tensorquantrule(su->name, su, jlayer, 3.0f), jlayer, su);
-					jobpush(autodn ? QMODEAUTO : tensorquantrule(sd->name, sd, jlayer, 3.0f), jlayer, sd);
+					jobpush(tensorquantrule(sg->name, sg, jlayer), jlayer, sg);
+					jobpush(tensorquantrule(su->name, su, jlayer), jlayer, su);
+					jobpush(tensorquantrule(sd->name, sd, jlayer), jlayer, sd);
 				}
 			}
 		} else {
