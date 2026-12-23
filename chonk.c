@@ -179,20 +179,23 @@ lamq_lm6_fast(float *out, uchar *data, int rows, int cols, float *xrot, float *c
 	}
 }
 
+/* RTR quantization: rate -> the four group sizes, indexed by rate 0..6.
+ * Shared by lamq_rtr_fast and lamq_dequant_row_rtr. */
+static const int rtrkseqs[7][4] = {
+	{ 1, 1, 1, 1 },
+	{ 1, 1, 1, 2 },
+	{ 1, 2, 1, 2 },
+	{ 1, 2, 2, 2 },
+	{ 2, 2, 2, 2 },
+	{ 2, 2, 2, 3 },
+	{ 2, 3, 2, 3 },
+};
+
 static void
 lamq_rtr_fast(float *out, uchar *data, int rows, int cols, int nw, int rate,
               float *xrot, float *cb, int r0, int r1)
 {
-	static const int kseqs[7][4] = {
-		{ 1, 1, 1, 1 },
-		{ 1, 1, 1, 2 },
-		{ 1, 2, 1, 2 },
-		{ 1, 2, 2, 2 },
-		{ 2, 2, 2, 2 },
-		{ 2, 2, 2, 3 },
-		{ 2, 3, 2, 3 },
-	};
-	const int *kseq = kseqs[rate];
+	const int *kseq = rtrkseqs[rate];
 	int k0 = kseq[0], k1 = kseq[1], k2 = kseq[2], k3 = kseq[3];
 	int ksum = k0 + k1 + k2 + k3;
 	int s0 = k1 + k2 + k3, s1 = k2 + k3, s2 = k3;
@@ -1682,16 +1685,7 @@ lamq_dequant_row_q4g64(float *wrow, uchar *rr, ushort *sr, ushort *br, int cols)
 static void
 lamq_dequant_row_rtr(float *wrow, uchar *p, int cols, int nw, int rate, float *cb)
 {
-	static const int kseqs[7][4] = {
-		{ 1, 1, 1, 1 },
-		{ 1, 1, 1, 2 },
-		{ 1, 2, 1, 2 },
-		{ 1, 2, 2, 2 },
-		{ 2, 2, 2, 2 },
-		{ 2, 2, 2, 3 },
-		{ 2, 3, 2, 3 },
-	};
-	const int *kseq = kseqs[rate];
+	const int *kseq = rtrkseqs[rate];
 	int ksum = kseq[0] + kseq[1] + kseq[2] + kseq[3];
 	int s0 = kseq[1] + kseq[2] + kseq[3], s1 = kseq[2] + kseq[3], s2 = kseq[3];
 	int total = nw * 32, bit = total, j = 0;
