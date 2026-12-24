@@ -255,10 +255,10 @@ pretoknum(char *s, int rem, int maxdigits)
 }
 
 static int
-pretokpunct(char *s, int rem, int allowmark)
+pretokpunct(char *s, int rem, int arg)
 {
 	Rune r;
-	int consumed = 0, n, npunct = 0;
+	int consumed = 0, n, npunct = 0, allowmark = arg & 1, slashtail = (arg >> 1) & 1;
 
 	if(rem > 0 && s[0] == ' ')
 		advance(&consumed, &s, &rem, 1);
@@ -274,7 +274,7 @@ pretokpunct(char *s, int rem, int allowmark)
 	if(npunct == 0)
 		return 0;
 
-	while(rem > 0 && (s[0] == '\r' || s[0] == '\n'))
+	while(rem > 0 && (s[0] == '\r' || s[0] == '\n' || (slashtail && s[0] == '/')))
 		advance(&consumed, &s, &rem, 1);
 
 	return consumed;
@@ -492,33 +492,6 @@ pretoknum3g(char *s, int rem, int arg)
 	return consumed;
 }
 
-/* tekken branch:  ?[^\s\p{L}\p{N}]+[\r\n/]* — like PRETOK_PUNCT but the
- * trailing run also swallows slashes. */
-static int
-pretoktkpunct(char *s, int rem, int arg)
-{
-	Rune r;
-	int consumed = 0, n, npunct = 0;
-
-	USED(arg);
-	if(rem > 0 && s[0] == ' ')
-		advance(&consumed, &s, &rem, 1);
-
-	while(rem > 0){
-		n = chartorune(&r, s);
-		if(isspacerune(r) || isalpharune(r) || isdigitrune(r))
-			break;
-		advance(&consumed, &s, &rem, n);
-		npunct++;
-	}
-	if(npunct == 0)
-		return 0;
-
-	while(rem > 0 && (s[0] == '\r' || s[0] == '\n' || s[0] == '/'))
-		advance(&consumed, &s, &rem, 1);
-
-	return consumed;
-}
 
 static PretokRule pretokrules[] = {
 	{ PRETOK_CONTRACT,   pretokcontract, 0 },
@@ -532,7 +505,7 @@ static PretokRule pretokrules[] = {
 	{ PRETOK_TKNUM2,     pretoknum,      2 },
 	{ PRETOK_PUNCT,      pretokpunct,    0 },
 	{ PRETOK_PUNCTM,     pretokpunct,    1 },
-	{ PRETOK_TKPUNCT,    pretoktkpunct,  0 },
+	{ PRETOK_TKPUNCT,    pretokpunct,    2 },
 	{ PRETOK_NEWLINE,    pretoknewline,  0 },
 	{ PRETOK_SPACETRAIL, pretokspace,    1 },
 	{ PRETOK_SPACE,      pretokspace,    0 },
