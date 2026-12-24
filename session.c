@@ -676,6 +676,12 @@ aisnapinitmodel(AI *ai, AIRunState *st, AISessionSnapshot *snap)
 	return 0;
 }
 
+static void
+xferbuf(void *snapb, void *liveb, vlong n, int save){
+	if(snapb != nil && liveb != nil && n > 0)
+		memmove(save ? snapb : liveb, save ? liveb : snapb, (ulong)n);
+}
+
 static int
 snapxferbufs(AISession *s, AISessionSnapshot *snap, int save)
 {
@@ -698,18 +704,12 @@ snapxferbufs(AISession *s, AISessionSnapshot *snap, int save)
 			memmove(s->mtp_h, snap->mtp_h, (ulong)snap->mtp_hsize);
 		return 0;
 	}
-	if(snap->mtp_h != nil && s->mtp_h != nil && snap->mtp_hsize > 0)
-		memmove(save ? snap->mtp_h : s->mtp_h, save ? s->mtp_h : snap->mtp_h, (ulong)snap->mtp_hsize);
-	if(snap->gdnconv != nil && s->state.gdn_conv.data != nil && snap->convsize > 0)
-		memmove(save ? snap->gdnconv : s->state.gdn_conv.data, save ? s->state.gdn_conv.data : snap->gdnconv, (ulong)snap->convsize);
-	if(snap->gdnstate != nil && s->state.gdn_state.data != nil && snap->statesize > 0)
-		memmove(save ? snap->gdnstate : s->state.gdn_state.data, save ? s->state.gdn_state.data : snap->gdnstate, (ulong)snap->statesize);
-	if(snap->pleconv != nil && s->pleconv != nil && snap->pleconvsize > 0)
-		memmove(save ? snap->pleconv : s->pleconv, save ? s->pleconv : snap->pleconv, (ulong)snap->pleconvsize);
-	if(snap->idxkraw != nil && s->idxkraw != nil && snap->idxkrawsize > 0)
-		memmove(save ? snap->idxkraw : s->idxkraw, save ? s->idxkraw : snap->idxkraw, (ulong)snap->idxkrawsize);
-	if(snap->mtpidxkraw != nil && s->mtpidxkraw != nil && snap->mtpidxkrawsize > 0)
-		memmove(save ? snap->mtpidxkraw : s->mtpidxkraw, save ? s->mtpidxkraw : snap->mtpidxkraw, (ulong)snap->mtpidxkrawsize);
+	xferbuf(snap->mtp_h, s->mtp_h, snap->mtp_hsize, save);
+	xferbuf(snap->gdnconv, s->state.gdn_conv.data, snap->convsize, save);
+	xferbuf(snap->gdnstate, s->state.gdn_state.data, snap->statesize, save);
+	xferbuf(snap->pleconv, s->pleconv, snap->pleconvsize, save);
+	xferbuf(snap->idxkraw, s->idxkraw, snap->idxkrawsize, save);
+	xferbuf(snap->mtpidxkraw, s->mtpidxkraw, snap->mtpidxkrawsize, save);
 	return 0;
 }
 
