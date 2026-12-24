@@ -833,9 +833,15 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 		if(tid != 0){
 			if(doasyncple){
 				if(pool.batchn > 1)
-					plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, tid - 1, nactive - 1);
-				else
-					plelookupwork(s, pool.tokens, pool.ntokens, tid - 1, nactive - 1);
+					plelookupwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, tid - 1, nactive - 1);
+				else {
+					AISession *sessv[1];
+					int ntoksv[1];
+
+					sessv[0] = s;
+					ntoksv[0] = pool.ntokens;
+					plelookupwork(sessv, pool.tokens, ntoksv, 1, tid - 1, nactive - 1);
+				}
 				__atomic_add_fetch(&pool.pledone, 1, __ATOMIC_RELEASE);
 			}
 			gpucoldworker(s, ai->layers, bstride, tid, nactive, localsense);
@@ -858,7 +864,7 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 						else
 							plehistupdate(s, pool.tokens, pool.ntokens, pool.verify_mode);
 					} else if(pool.batchn > 1){
-						plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, 0, 1);
+						plelookupwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, 0, 1);
 						plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn);
 					} else {
 						plelookup(s, pool.tokens, pool.ntokens, pool.verify_mode, 0, 1, localsense);
@@ -881,7 +887,7 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 		for(layer = 0; layer < (int)ai->nlayers; layer++){
 			if(ai->arch == AQWEN4 && ai->layerple[layer] && ai->plefd >= 0){
 				if(pool.batchn > 1){
-					plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, tid, nactive);
+					plelookupwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, tid, nactive);
 					barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 					if(tid == 0){
 						int sids[MAXBATCH];

@@ -507,75 +507,31 @@ pledequantrow(float *dst, uchar *src, int kind, u32int rowdim)
 }
 
 void
-plelookupwork(AISession *s, u32int *tokens, int ntokens, int tid, int nactive)
-{
-	AI *ai = s->ai;
-	int ctxlen = (int)ai->plengram - 1;
-	int nheads = (int)ai->pleheads;
-	int totheads = ctxlen * nheads;
-	int total = ntokens * totheads;
-	int idx;
-	uchar raw[512];
-
-	assert(ai->plefd >= 0 && ai->plerowbytes <= sizeof(raw));
-	for(idx = tid; idx < total; idx += nactive){
-		int t = idx / totheads;
-		int head = idx % totheads;
-		int ng = 2 + head / nheads;
-		int p, saweos = 0;
-		u64int sh[8], mixed, row;
-		vlong off;
-		float *out = (float*)s->state.pleemb.data + (vlong)t * ai->pleembeddim;
-
-		sh[0] = (u64int)tokens[t];
-		for(p = 1; p < ng; p++){
-			u32int prev = (t >= p) ? tokens[t - p] : s->pletokhist[ctxlen - (p - t)];
-			if(prev == ai->eos)
-				saweos = 1;
-			sh[p] = saweos ? (u64int)ai->eos : (u64int)prev;
-		}
-		mixed = sh[0] * ai->plemult[0];
-		for(p = 1; p < ng; p++)
-			mixed ^= sh[p] * ai->plemult[p];
-		row = (mixed % ai->plevocabs[head]) + ai->pleoffsets[head];
-		off = (vlong)PLEHDRBYTES + (vlong)row * ai->plerowbytes;
-		if(preadfull(ai->plefd, raw, ai->plerowbytes, off) < 0)
-			sysfatal("plelookup: pread row %llud failed: %r", row);
-		pledequantrow(out + (vlong)head * ai->plerowdim, raw, ai->plekind, ai->plerowdim);
-	}
-}
-
-void
-plelookupbatchwork(AISession **sess, u32int *tokens, int *ntoks, int nbatch, int tid, int nactive)
+plelookupwork(AISession **sess, u32int *tokens, int *ntoks, int nbatch, int tid, int nactive)
 {
 	AI *ai = sess[0]->ai;
 	int ctxlen = (int)ai->plengram - 1;
 	int nheads = (int)ai->pleheads;
 	int totheads = ctxlen * nheads;
 	int tottoks = 0, b, idx;
-	int toksess[MAXBATCHTOK], toklocal[MAXBATCHTOK];
 	uchar raw[512];
 
-	for(b = 0; b < nbatch; b++){
-		int k, nt = ntoks[b];
-		for(k = 0; k < nt; k++){
-			assert(tottoks < (int)nelem(toksess));
-			toksess[tottoks] = b;
-			toklocal[tottoks] = k;
-			tottoks++;
-		}
-	}
+	for(b = 0; b < nbatch; b++)
+		tottoks += ntoks[b];
 	assert(ai->plefd >= 0 && ai->plerowbytes <= sizeof(raw));
 	for(idx = tid; idx < tottoks * totheads; idx += nactive){
 		int t = idx / totheads;
-		int sb = toksess[t];
-		int lt = toklocal[t];
 		int head = idx % totheads;
 		int ng = 2 + head / nheads;
-		int p, saweos = 0;
+		int p, saweos = 0, sb, lt;
 		u64int sh[8], mixed, row;
 		vlong off;
 		float *out = (float*)sess[0]->state.pleemb.data + (vlong)t * ai->pleembeddim;
+
+		/* Map flattened token t to (session sb, local position lt) by walking the
+		 * per-session token counts; nbatch <= MAXBATCH so this stays cheap. */
+		for(sb = 0, lt = t; sb < nbatch && lt >= ntoks[sb]; sb++)
+			lt -= ntoks[sb];
 
 		sh[0] = (u64int)tokens[t];
 		for(p = 1; p < ng; p++){
@@ -590,7 +546,7 @@ plelookupbatchwork(AISession **sess, u32int *tokens, int *ntoks, int nbatch, int
 		row = (mixed % ai->plevocabs[head]) + ai->pleoffsets[head];
 		off = (vlong)PLEHDRBYTES + (vlong)row * ai->plerowbytes;
 		if(preadfull(ai->plefd, raw, ai->plerowbytes, off) < 0)
-			sysfatal("plelookupbatch: pread row %llud failed: %r", row);
+			sysfatal("plelookup: pread row %llud failed: %r", row);
 		pledequantrow(out + (vlong)head * ai->plerowdim, raw, ai->plekind, ai->plerowdim);
 	}
 }
@@ -630,7 +586,12 @@ plehistupdatebatch(AISession **sess, u32int *tokens, int *ntoks, int nbatch)
 void
 plelookup(AISession *s, u32int *tokens, int ntokens, int verify, int tid, int nactive, int *localsense)
 {
-	plelookupwork(s, tokens, ntokens, tid, nactive);
+	AISession *sessv[1];
+	int ntoksv[1];
+
+	sessv[0] = s;
+	ntoksv[0] = ntokens;
+	plelookupwork(sessv, tokens, ntoksv, 1, tid, nactive);
 	barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 	if(tid == 0)
 		plehistupdate(s, tokens, ntokens, verify);
@@ -652,7 +613,7 @@ plestep(AISession *s, LayerWeights *lw, int tid, int nactive, int *localsense)
 	Tensor wslice;
 
 	if(pool.batchn > 1){
-		plelookupbatchwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, tid, nactive);
+		plelookupwork(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn, tid, nactive);
 		barriersync(tid, nactive, localsense, nil, &pool.metrics[tid].syncnorm);
 		if(tid == 0)
 			plehistupdatebatch(pool.batchsess, pool.tokens, pool.batchntok, pool.batchn);
