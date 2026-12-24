@@ -70,6 +70,24 @@ static WallMetric dwall;
 static double dpfstats[11];
 static uvlong dmetricsum[NTHREADMETRICS];
 
+/* Sum the per-thread ThreadMetric counters across all threads into dst.
+ * Wordwise punning of ThreadMetric as uvlong[]; safe under the
+ * -fno-strict-aliasing this file already relies on. */
+static void
+metricssum(uvlong *dst)
+{
+	uvlong *m;
+	int t, f;
+
+	for(f = 0; f < NTHREADMETRICS; f++)
+		dst[f] = 0;
+	for(t = 0; t < MAXTHREADS; t++){
+		m = (uvlong*)&pool.metrics[t];
+		for(f = 0; f < NTHREADMETRICS; f++)
+			dst[f] += m[f];
+	}
+}
+
 int
 metricsbaselineacquire(void)
 {
@@ -99,19 +117,7 @@ metricsbaselinetake(int slot)
 #else
 	memset(baselineb[slot].pfstats, 0, sizeof(baselineb[slot].pfstats));
 #endif
-	{
-		uvlong *m, *sum;
-		int t, f;
-
-		sum = (uvlong*)&baselineb[slot].metricsum;
-		for(f = 0; f < NTHREADMETRICS; f++)
-			sum[f] = 0;
-		for(t = 0; t < MAXTHREADS; t++){
-			m = (uvlong*)&pool.metrics[t];
-			for(f = 0; f < NTHREADMETRICS; f++)
-				sum[f] += m[f];
-		}
-	}
+	metricssum((uvlong*)&baselineb[slot].metricsum);
 }
 
 void
@@ -144,16 +150,9 @@ metricsdeltas(int slot)
 	 * threads first and delta-ing the sums equals the sum of the per-thread
 	 * deltas. Same punning caveat as above (-fno-strict-aliasing). */
 	{
-		uvlong *m, *bm;
-		int t;
+		uvlong *bm;
 
-		for(f = 0; f < NTHREADMETRICS; f++)
-			dmetricsum[f] = 0;
-		for(t = 0; t < MAXTHREADS; t++){
-			m = (uvlong*)&pool.metrics[t];
-			for(f = 0; f < NTHREADMETRICS; f++)
-				dmetricsum[f] += m[f];
-		}
+		metricssum(dmetricsum);
 		if(bw != nil){
 			bm = (uvlong*)&baselineb[slot].metricsum;
 			for(f = 0; f < NTHREADMETRICS; f++)
