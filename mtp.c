@@ -74,36 +74,6 @@ applyreppen(AISession *s, float *logits, int nvocab)
 	}
 }
 
-static void
-topkselect(float *logits, int nvocab, HeapCand *heap, int k)
-{
-	HeapCand tmp;
-	int i, j;
-
-	for(i = 0; i < k; i++){
-		heap[i].v = logits[i];
-		heap[i].id = (u32int)i;
-	}
-	for(i = k / 2 - 1; i >= 0; i--)
-		heapsiftdown(heap, k, i);
-	for(i = k; i < nvocab; i++){
-		if(logits[i] > heap[0].v){
-			heap[0].v = logits[i];
-			heap[0].id = (u32int)i;
-			heapsiftdown(heap, k, 0);
-		}
-	}
-	for(i = 1; i < k; i++){
-		tmp = heap[i];
-		j = i - 1;
-		while(j >= 0 && heap[j].v < tmp.v){
-			heap[j + 1] = heap[j];
-			j--;
-		}
-		heap[j + 1] = tmp;
-	}
-}
-
 enum {
 	TOPKMAX = 256,
 };
@@ -122,14 +92,14 @@ topkfromcands(const float *vals, const int *ids, int ncand, HeapCand *heap, int 
 
 	for(i = 0; i < k; i++){
 		heap[i].v = vals[i];
-		heap[i].id = (u32int)ids[i];
+		heap[i].id = ids != nil ? (u32int)ids[i] : (u32int)i;
 	}
 	for(i = k / 2 - 1; i >= 0; i--)
 		heapsiftdown(heap, k, i);
 	for(i = k; i < ncand; i++){
 		if(vals[i] > heap[0].v){
 			heap[0].v = vals[i];
-			heap[0].id = (u32int)ids[i];
+			heap[0].id = ids != nil ? (u32int)ids[i] : (u32int)i;
 			heapsiftdown(heap, k, 0);
 		}
 	}
@@ -275,7 +245,7 @@ distfromlogits(AISession *s, float *logits, int nvocab, int applyrep, SampleDist
 		k = TOPKMAX;
 	if(k > nvocab)
 		k = nvocab;
-	topkselect(logits, nvocab, heap, k);
+	topkfromcands(logits, nil, nvocab, heap, k);
 	toppdist(s, heap, k, temp, out);
 }
 
