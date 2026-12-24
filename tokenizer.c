@@ -346,6 +346,32 @@ islowlowrune(Rune r)	/* L-class: Ll | Lm | Lo | M */
 	       (isalpharune(r) && !isupperrune(r) && !istitlerune(r));
 }
 
+static int
+isalphamarkrune(Rune r)	/* letter-or-mark: the rb-run predicate */
+{
+	return isalpharune(r) || ismarkrune(r);
+}
+
+/* Count the bytes of the leading rune run from s (up to rem bytes) whose
+ * runes satisfy pred(r); the chartorune/countdown scan the tekken pretok
+ * branches used to open-code twice each. */
+static int
+runerunlen(char *s, int rem, int (*pred)(Rune)){
+	Rune r;
+	int n, b = rem, len = 0;
+	char *t = s;
+
+	while(b > 0){
+		n = chartorune(&r, t);
+		if(!pred(r))
+			break;
+		len += n;
+		t += n;
+		b -= n;
+	}
+	return len;
+}
+
 /*
  * tekken branch: [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]* [\p{Ll}\p{Lm}\p{Lo}\p{M}]+
  * Greedy U* then L+; when U* swallows the entire letters/marks run (pure
@@ -364,26 +390,8 @@ pretokuplow(char *s, int rem, int arg)
 	if(s[0] != '\r' && s[0] != '\n' && !isalpharune(r) && !isdigitrune(r))
 		advance(&consumed, &s, &rem, n);
 
-	t = s;
-	b = rem;
-	while(b > 0){
-		n = chartorune(&r, t);
-		if(!isalpharune(r) && !ismarkrune(r))
-			break;
-		rb += n;
-		t += n;
-		b -= n;
-	}
-	t = s;
-	b = rem;
-	while(b > 0){
-		n = chartorune(&r, t);
-		if(!isuplowrune(r))
-			break;
-		ub += n;
-		t += n;
-		b -= n;
-	}
+	rb = runerunlen(s, rem, isalphamarkrune);
+	ub = runerunlen(s, rem, isuplowrune);
 	if(ub < rb){
 		/* first non-U rune of the run is Ll, hence in L: L+ is non-empty */
 		b = 0;
@@ -429,26 +437,8 @@ pretoklowup(char *s, int rem, int arg)
 	if(s[0] != '\r' && s[0] != '\n' && !isalpharune(r) && !isdigitrune(r))
 		advance(&consumed, &s, &rem, n);
 
-	t = s;
-	b = rem;
-	while(b > 0){
-		n = chartorune(&r, t);
-		if(!isalpharune(r) && !ismarkrune(r))
-			break;
-		rb += n;
-		t += n;
-		b -= n;
-	}
-	t = s;
-	b = rem;
-	while(b > 0){
-		n = chartorune(&r, t);
-		if(!isuplowrune(r))
-			break;
-		ub += n;
-		t += n;
-		b -= n;
-	}
+	rb = runerunlen(s, rem, isalphamarkrune);
+	ub = runerunlen(s, rem, isuplowrune);
 	if(ub == 0)
 		return 0;
 	b = 0;
