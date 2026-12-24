@@ -436,7 +436,7 @@ extern void mxfp4gemv_avx2(float *out, uchar *codes, uchar *scales, float *x, in
 extern void mxfp4gemv_avx512(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
 
 static void
-gemvmxfp4_avx2(Tensor *out, Tensor *w, Tensor *x)
+gemvmxfp4run(Tensor *out, Tensor *w, Tensor *x, void (*kfn)(float*, uchar*, uchar*, float*, int, int))
 {
 	uchar *codes, *scales;
 
@@ -448,23 +448,17 @@ gemvmxfp4_avx2(Tensor *out, Tensor *w, Tensor *x)
 	}
 	codes = (uchar*)w->data;
 	scales = codes + (vlong)w->rows * (w->cols >> 1);
-	mxfp4gemv_avx2((float*)out->data, codes, scales, (float*)x->data, (int)w->rows, (int)w->cols);
+	kfn((float*)out->data, codes, scales, (float*)x->data, (int)w->rows, (int)w->cols);
 }
 
 static void
-gemvmxfp4_avx512(Tensor *out, Tensor *w, Tensor *x)
-{
-	uchar *codes, *scales;
+gemvmxfp4_avx2(Tensor *out, Tensor *w, Tensor *x){
+	gemvmxfp4run(out, w, x, mxfp4gemv_avx2);
+}
 
-	assert(out->kind == F32 && x->kind == F32 && w->kind == MXFP4);
-	assert(out->rows == 1 && out->cols == w->rows && x->rows == 1 && x->cols == w->cols);
-	if((w->cols & 31) != 0){
-		cgemvmxfp4(out, w, x);
-		return;
-	}
-	codes = (uchar*)w->data;
-	scales = codes + (vlong)w->rows * (w->cols >> 1);
-	mxfp4gemv_avx512((float*)out->data, codes, scales, (float*)x->data, (int)w->rows, (int)w->cols);
+static void
+gemvmxfp4_avx512(Tensor *out, Tensor *w, Tensor *x){
+	gemvmxfp4run(out, w, x, mxfp4gemv_avx512);
 }
 
 static void
