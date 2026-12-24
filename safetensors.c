@@ -1976,7 +1976,7 @@ workerfd(FdCache *fc, int sidx)
 }
 
 static void
-jobpush(int quant, int layer, STTensor *a)
+jobpush(int quant, int layer, STTensor *a, STTensor *b)
 {
 	EmitJob *j;
 
@@ -1989,7 +1989,7 @@ jobpush(int quant, int layer, STTensor *a)
 	j->quant = quant;
 	j->layer = layer;
 	j->a = a;
-	j->b = nil;
+	j->b = b;
 }
 
 static RawJob
@@ -2363,7 +2363,7 @@ planbyname(int emit, int layer, char *fmt, ...)
 	if(!emit)
 		return;
 	q = tensorquantrule(buf, stt, layer);
-	jobpush(q, layer, stt);
+	jobpush(q, layer, stt, nil);
 }
 
 static void
@@ -2544,9 +2544,9 @@ layerplan(u32int layer, int ismtp, int emit)
 					STTensor *sg = stslice2d(stgu, ai.moe_dff, ai.dmodel, goff, guhalf);
 					STTensor *su = stslice2d(stgu, ai.moe_dff, ai.dmodel, goff + guhalf, guhalf);
 					STTensor *sd = stslice2d(stdn, ai.dmodel, ai.moe_dff, stdn->offstart + (uvlong)e * dnslice, dnslice);
-					jobpush(tensorquantrule(sg->name, sg, jlayer), jlayer, sg);
-					jobpush(tensorquantrule(su->name, su, jlayer), jlayer, su);
-					jobpush(tensorquantrule(sd->name, sd, jlayer), jlayer, sd);
+					jobpush(tensorquantrule(sg->name, sg, jlayer), jlayer, sg, nil);
+					jobpush(tensorquantrule(su->name, su, jlayer), jlayer, su, nil);
+					jobpush(tensorquantrule(sd->name, sd, jlayer), jlayer, sd, nil);
 				}
 			}
 		} else {
@@ -2572,7 +2572,6 @@ achonkpushpair(int emit, int layer, char *wfmt, char *sfmt, u32int cl, u32int e)
 {
 	char wb[256], sb[256];
 	STTensor *tw, *ts;
-	EmitJob *j;
 
 	snprint(wb, sizeof wb, wfmt, cl, e);
 	snprint(sb, sizeof sb, sfmt, cl, e);
@@ -2580,16 +2579,7 @@ achonkpushpair(int emit, int layer, char *wfmt, char *sfmt, u32int cl, u32int e)
 	ts = checktensor("%s", sb);
 	if(!emit)
 		return;
-	if(epool.njobs >= epool.cap){
-		epool.cap = epool.cap ? epool.cap * 2 : 1024;
-		epool.jobs = realloc(epool.jobs, epool.cap * sizeof(EmitJob));
-		expect(epool.jobs != nil, "oom growing emit job queue");
-	}
-	j = &epool.jobs[epool.njobs++];
-	j->quant = MXFP4;
-	j->layer = layer;
-	j->a = tw;
-	j->b = ts;
+	jobpush(MXFP4, layer, tw, ts);
 }
 
 /* Canonical achonk per-layer tensor order, shared by the .ai plan/emit path
@@ -3175,7 +3165,7 @@ dfpush(int q, int layer, char *fmt, ...)
 		stt->shape[1] = stt->shape[2];
 		stt->ndim = 2;
 	}
-	jobpush(q, layer, stt);
+	jobpush(q, layer, stt, nil);
 }
 
 static int
