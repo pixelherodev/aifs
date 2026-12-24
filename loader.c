@@ -1480,8 +1480,7 @@ loadmtpsidecar(AI *ai, char *sidecar){
 	}
 	if(loadpread(sfd, hdr, 4096, 0) < 0){
 		werrstr("%s", loadctx.errbuf);
-		close(sfd);
-		return -1;
+		goto bad;
 	}
 	/* header order matches mtpsidecaremit: magic, version, nlayers, arch,
 	 * dmodel, nvocab, nexperts, nexperts_used, drafter_type */
@@ -1498,13 +1497,11 @@ loadmtpsidecar(AI *ai, char *sidecar){
 
 	if(magic != MTPMAGIC){
 		werrstr("invalid MTP sidecar magic 0x%ux in %s", magic, path);
-		close(sfd);
-		return -1;
+		goto bad;
 	}
 	if(ver != 1){
 		werrstr("unsupported MTP sidecar version %ud in %s (only v1)", ver, path);
-		close(sfd);
-		return -1;
+		goto bad;
 	}
 	if(draftertype == DRAFTER_DFLASH2){
 		DFlashModel *df;
@@ -1512,19 +1509,16 @@ loadmtpsidecar(AI *ai, char *sidecar){
 		if(dmodel != ai->dmodel || nvocab != ai->nvocab){
 			werrstr("DFlash2 sidecar %s does not match model (dmodel %ud/%ud nvocab %ud/%ud)",
 				path, dmodel, ai->dmodel, nvocab, ai->nvocab);
-			close(sfd);
-			return -1;
+			goto bad;
 		}
 		if(mtpnlayers == 0){
 			werrstr("DFlash2 sidecar %s declares 0 layers", path);
-			close(sfd);
-			return -1;
+			goto bad;
 		}
 		df = sbrk64(sizeof(DFlashModel));
 		if(df == (void*)-1){
 			werrstr("sbrk64 failed for DFlashModel");
-			close(sfd);
-			return -1;
+			goto bad;
 		}
 		memset(df, 0, sizeof(*df));
 		df->nlayers        = mtpnlayers;
@@ -1550,8 +1544,7 @@ loadmtpsidecar(AI *ai, char *sidecar){
 		|| df->block_size < 2 || df->block_size > DFLASH_MAX_BLK
 		|| df->selector_top_k == 0 || df->selector_top_k > DFLASH_MAX_TOPK){
 			werrstr("invalid DFlash2 sidecar parameters in %s", path);
-			close(sfd);
-			return -1;
+			goto bad;
 		}
 		/* Shape fields the draft kernels divide by or size fixed arrays
 		 * with: dfswattn derives gqa = nheads/nkvheads (SIGFPE on zero,
@@ -1565,8 +1558,7 @@ loadmtpsidecar(AI *ai, char *sidecar){
 		|| df->sliding_window == 0 || df->conv_group_size == 0
 		|| df->selector_rank == 0 || df->selector_rank > 512){
 			werrstr("invalid DFlash2 sidecar geometry in %s", path);
-			close(sfd);
-			return -1;
+			goto bad;
 		}
 		for(i = 0; i < DFLASH_MAX_TAPS; i++)
 			df->target_layer_ids[i] = r32(&ptr);
@@ -1574,15 +1566,13 @@ loadmtpsidecar(AI *ai, char *sidecar){
 			if(df->target_layer_ids[i] + 1 >= ai->nlayers){
 				werrstr("DFlash2 target_layer_id %ud out of range (nlayers=%ud)",
 					df->target_layer_ids[i], ai->nlayers);
-				close(sfd);
-				return -1;
+				goto bad;
 			}
 		}
 		mtpsidecarsz = seek(sfd, 0, 2);
 		if(mtpsidecarsz < 4096){
 			werrstr("DFlash2 sidecar %s too small (%lld bytes)", path, mtpsidecarsz);
-			close(sfd);
-			return -1;
+			goto bad;
 		}
 		ai->dflash     = df;
 		mtpsidecarpath = path;
@@ -1591,33 +1581,33 @@ loadmtpsidecar(AI *ai, char *sidecar){
 	}
 	if(draftertype != DRAFTER_MTP){
 		werrstr("unsupported drafter type %ud in %s (0 = MTP, 1 = DFlash2)", draftertype, path);
-		close(sfd);
-		return -1;
+		goto bad;
 	}
 	if(arch != ai->arch || dmodel != ai->dmodel || nvocab != ai->nvocab ||
 	   nexperts != ai->nexperts || nexpertsused != ai->nexperts_used){
 		werrstr("MTP sidecar %s does not match model (arch %ud/%ud dmodel %ud/%ud nvocab %ud/%ud experts %ud/%ud used %ud/%ud)",
 			path, arch, ai->arch, dmodel, ai->dmodel, nvocab, ai->nvocab,
 			nexperts, ai->nexperts, nexpertsused, ai->nexperts_used);
-		close(sfd);
-		return -1;
+		goto bad;
 	}
 	if(mtpnlayers == 0){
 		werrstr("MTP sidecar %s declares 0 MTP layers", path);
-		close(sfd);
-		return -1;
+		goto bad;
 	}
 
 	ai->mtp_nlayers = mtpnlayers;
 	mtpsidecarsz    = seek(sfd, 0, 2);
 	if(mtpsidecarsz < 4096){
 		werrstr("MTP sidecar %s too small (%lld bytes)", path, mtpsidecarsz);
-		close(sfd);
-		return -1;
+		goto bad;
 	}
 	mtpsidecarpath = path;		/* persists for the worker's re-opens */
 	mtpsidecarfd   = sfd;
 	return 0;
+
+bad:
+	close(sfd);
+	return -1;
 }
 
 static int
