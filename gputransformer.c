@@ -711,9 +711,12 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 
 	int dummy, needxb = (actprepkind(lw->ew1[0].kind, dim, &dummy) != ACT_V3Q8);
 	int prefq8 = (!needxb && cnt <= 32);
+	int gpuroute = (pfslot >= 0 && pool.batchn <= 1 && cnt >= 32 && (int)s->ai->nexperts <= 256 && (int)s->ai->nexperts_used <= 16);
 
 	w0 = nsec();
 	cycles(&t0);
+	if(gpuroute)
+		gpumoepfskiprouter(1);
 	if(pool.batchn > 1){
 		int sids[MAXBATCH];
 		gpubatchsessids(sids);
@@ -722,15 +725,24 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 		else
 			gpuattnlayerbatch(sids, pool.batchpos, pool.batchntok, pool.batchn, layer, fidx, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
 	} else if(lw->type == LAYER_LINEAR_ATTN){
-		gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
+		gpugdnlayer(s->gpusessid, layer, lidx, cnt, pool.verify_mode, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, gpuroute ? nil : (float*)st->moe_logits.data);
 	} else {
-		gpuattnlayer(s->gpusessid, layer, fidx, ismtp, pool.startpos, cnt, pool.verify_mode && !ismtp, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, (float*)st->moe_logits.data);
+		gpuattnlayer(s->gpusessid, layer, fidx, ismtp, pool.startpos, cnt, pool.verify_mode && !ismtp, nil, prefq8 ? st->xbq8 : nil, prefq8 ? bstride : 0, gpuroute ? nil : (float*)st->moe_logits.data);
 	}
 	cycles(&t1);
 	pool.metrics[0].cyclesgpu += (t1 - t0);
 	metricstep(0, lw->type == LAYER_LINEAR_ATTN ? M_GPUGDN : M_GPUATTN, s, lw, &w0, 0);
 	if(hasshared)
 		metricstep(0, M_GPUSHARED, s, lw, nil, 0);
+
+	if(gpuroute){
+		int normtopk = (s->ai->norm_topk_prob || s->ai->linear_nvheads > 0);
+		if(gpumoepflayergpu(pfslot, cachelayer, cnt, (int)s->ai->nexperts_used, normtopk, hasshared) == 0){
+			metricstep(0, M_GPUMOE, s, lw, nil, (int)s->ai->nexperts);
+			return;
+		}
+		gpumoepfskiprouter(0);
+	}
 
 	w0 = nsec();
 	if(cnt >= 32 && nactive > 1){

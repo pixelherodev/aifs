@@ -148,7 +148,9 @@ int gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, 
 void gpumoeenqueue(int ntok, int nhot, int commit, int hasshared);
 int gpumoepfbegin(void);
 void gpumoepfdma(int slotbuf, int layer);
+void gpumoepfskiprouter(int skip);
 int gpumoepflayer(int slotbuf, int layer, int ntok, int nused, int chunkstride, int *uexp, int *ucnt, unsigned char *uslot, unsigned short *utok, float *w, int nu, int hasshared);
+int gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int hasshared);
 void gpumoepfend(void);
 void gpumoecachestats(char *buf, int sz);
 long long gpumoehwns(int reset);
