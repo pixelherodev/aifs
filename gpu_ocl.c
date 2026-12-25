@@ -1197,6 +1197,31 @@ clbufnew(cl_mem_flags flags, size_t bytes, void *host, const char *what)
 	return m;
 }
 
+static void *
+gpupinalloc(cl_mem_flags flags, size_t bytes, cl_command_queue q, cl_map_flags mflags, cl_mem *memout, cl_int *errout)
+{
+	cl_int err = CL_SUCCESS;
+	cl_mem m;
+	void *p;
+
+	m = clCreateBuffer(gpuctx, flags | CL_MEM_ALLOC_HOST_PTR, bytes, NULL, &err);
+	if(err != CL_SUCCESS || m == NULL){
+		*memout = NULL;
+		if(errout != NULL) *errout = err;
+		return NULL;
+	}
+	p = clEnqueueMapBuffer(q, m, CL_TRUE, mflags, 0, bytes, 0, NULL, NULL, &err);
+	if(err != CL_SUCCESS || p == NULL){
+		clReleaseMemObject(m);
+		*memout = NULL;
+		if(errout != NULL) *errout = err;
+		return NULL;
+	}
+	*memout = m;
+	if(errout != NULL) *errout = CL_SUCCESS;
+	return p;
+}
+
 /* Chunk pageable H2D/D2H transfers to <= 32 MiB to stay below Intel NEO's
  * 64 MiB 2 MiB-aligned userptr/VM_BIND threshold (intel/compute-runtime#1010),
  * avoiding xe hmm_range_fault timeouts under host compaction/reclaim. */
@@ -1572,18 +1597,9 @@ ensurepinnedo(size_t need)
 		pinned_obuf = NULL;
 		pinned_ocap = 0;
 	}
-	pinned_obuf = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, need, NULL, &err);
-	if(err != CL_SUCCESS){
-		gpuwarn("ensurepinnedo clCreateBuffer", err);
-		pinned_obuf = NULL;
-		pinned_ocap = 0;
-		return;
-	}
-	pinned_optr = (float*)clEnqueueMapBuffer(gpuq, pinned_obuf, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, need, 0, NULL, NULL, &err);
-	if(err != CL_SUCCESS){
-		gpuwarn("ensurepinnedo clEnqueueMapBuffer", err);
-		clReleaseMemObject(pinned_obuf);
-		pinned_obuf = NULL;
+	pinned_optr = (float*)gpupinalloc(CL_MEM_READ_WRITE, need, gpuq, CL_MAP_READ | CL_MAP_WRITE, &pinned_obuf, &err);
+	if(pinned_optr == NULL){
+		gpuwarn("ensurepinnedo gpupinalloc", err);
 		pinned_ocap = 0;
 		return;
 	}
@@ -3614,15 +3630,9 @@ kvpinensure(size_t need)
 	kvpincap = 0;
 	if(need < 4UL * 1024UL * 1024UL)
 		need = 4UL * 1024UL * 1024UL;
-	kvpinbuf = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, need, NULL, &err);
-	if(kvpinbuf == NULL || err != CL_SUCCESS)
+	kvpinptr = (unsigned char *)gpupinalloc(CL_MEM_READ_WRITE, need, gpuq, CL_MAP_READ | CL_MAP_WRITE, &kvpinbuf, &err);
+	if(kvpinptr == NULL)
 		return NULL;
-	kvpinptr = (unsigned char *)clEnqueueMapBuffer(gpuq, kvpinbuf, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, need, 0, NULL, NULL, &err);
-	if(kvpinptr == NULL || err != CL_SUCCESS){
-		clReleaseMemObject(kvpinbuf);
-		kvpinbuf = NULL;
-		return NULL;
-	}
 	kvpincap = need;
 	return kvpinptr;
 }
@@ -5930,13 +5940,8 @@ moepininit(void)
 	if(moeprom.pininit != 0)
 		return moeprom.pininit > 0;
 	for(i = 0; i < MOEPINBUFS; i++){
-		moeprom.pinbuf[i] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, MOEPINBYTES, NULL, &err);
-		if(err != CL_SUCCESS || moeprom.pinbuf[i] == NULL){
-			moeprom.pininit = -1;
-			return 0;
-		}
-		moeprom.pinptr[i] = clEnqueueMapBuffer(gpuxferq, moeprom.pinbuf[i], CL_TRUE, CL_MAP_WRITE, 0, MOEPINBYTES, 0, NULL, NULL, &err);
-		if(err != CL_SUCCESS || moeprom.pinptr[i] == NULL){
+		moeprom.pinptr[i] = gpupinalloc(CL_MEM_READ_ONLY, MOEPINBYTES, gpuxferq, CL_MAP_WRITE, &moeprom.pinbuf[i], &err);
+		if(moeprom.pinptr[i] == NULL){
 			moeprom.pininit = -1;
 			return 0;
 		}
@@ -6927,11 +6932,8 @@ ensuremoepin(size_t need)
 	}
 	moepin_cap = 0;
 	for(i = 0; i < 2; i++){
-		moepin_buf[i] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, need, NULL, &err);
-		if(err != CL_SUCCESS || moepin_buf[i] == NULL)
-			return 0;
-		moepin_ptr[i] = (float*)clEnqueueMapBuffer(gpuq, moepin_buf[i], CL_TRUE, CL_MAP_WRITE, 0, need, 0, NULL, NULL, &err);
-		if(err != CL_SUCCESS || moepin_ptr[i] == NULL)
+		moepin_ptr[i] = (float*)gpupinalloc(CL_MEM_READ_ONLY, need, gpuq, CL_MAP_WRITE, &moepin_buf[i], &err);
+		if(moepin_ptr[i] == NULL)
 			return 0;
 	}
 	moepin_cap = need;
@@ -8251,12 +8253,9 @@ chkvstageensure(int minrows)
 		if(ch_vstage != NULL) clReleaseMemObject(ch_vstage);
 		ch_kstage = clbufnew(CL_MEM_READ_WRITE, bsz, NULL, "ch kstage");
 		ch_vstage = clbufnew(CL_MEM_READ_WRITE, bsz, NULL, "ch vstage");
-		ch_kvpin = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bsz * 2, NULL, &err);
-		if(ch_kvpin == NULL || err != CL_SUCCESS)
+		ch_kvpinptr = (float*)gpupinalloc(CL_MEM_READ_WRITE, bsz * 2, gpuq, CL_MAP_WRITE, &ch_kvpin, &err);
+		if(ch_kvpinptr == NULL)
 			cldie("ch kvpin alloc", err);
-		ch_kvpinptr = (float*)clEnqueueMapBuffer(gpuq, ch_kvpin, CL_TRUE, CL_MAP_WRITE, 0, bsz * 2, 0, NULL, NULL, &err);
-		if(ch_kvpinptr == NULL || err != CL_SUCCESS)
-			cldie("ch kvpin map", err);
 		ch_kvstagecap = need;
 	}
 }
@@ -10244,19 +10243,9 @@ pfringensure(size_t ringsz)
 		cl_int merr = CL_SUCCESS;
 		if(chpf_ring[ri0] != NULL)
 			continue;
-		chpf_ring_mem[ri0] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, ringsz, NULL, &merr);
-		if(merr == CL_SUCCESS && chpf_ring_mem[ri0] != NULL){
-			chpf_ring[ri0] = (unsigned char*)clEnqueueMapBuffer(gpudmaq, chpf_ring_mem[ri0], CL_TRUE,
-				CL_MAP_WRITE, 0, ringsz, 0, NULL, NULL, &merr);
-			if(merr != CL_SUCCESS || chpf_ring[ri0] == NULL){
-				clReleaseMemObject(chpf_ring_mem[ri0]);
-				chpf_ring_mem[ri0] = NULL;
-				chpf_ring[ri0] = malloc(ringsz);
-			}
-		} else {
-			chpf_ring_mem[ri0] = NULL;
+		chpf_ring[ri0] = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, ringsz, gpudmaq, CL_MAP_WRITE, &chpf_ring_mem[ri0], &merr);
+		if(chpf_ring[ri0] == NULL)
 			chpf_ring[ri0] = malloc(ringsz);
-		}
 	}
 	pthread_mutex_unlock(&gpulock);
 }
