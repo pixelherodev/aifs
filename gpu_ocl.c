@@ -7512,8 +7512,8 @@ static ChonkBuf chtensors[MAXCHONKTENSORS];
 static int nchtensors;
 static ChonkSess chsess[MAXCHONKSESS];
 static cl_program chprog;
-static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32_q8, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
-static cl_kernel chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum, chk_moe_w1_relu2_d, chk_moe_w2_sum_d;
+static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_gemv_q8k64;
+static cl_kernel chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum, chk_moe_w1_relu2_d, chk_moe_w2_sum_d;
 static cl_kernel chk_moe_pf_w1_relu2, chk_moe_pf_w2, chk_moe_pf_reduce, chk_quant32_i8;
 static cl_kernel chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn, chk_attn_split, chk_attn_merge;
 static cl_kernel chk_gemv_q4g64, chk_rhtfwd_lamq, chk_gemv_lm6, chk_moe_rtr_w1_relu2, chk_moe_rtr_w2_sum;
@@ -7651,12 +7651,7 @@ chbuildprog(void)
 #define CHK(var, name) do { var = clCreateKernel(chprog, name, &err); if(err != CL_SUCCESS) cldie("chonk kernel " name, err); } while(0)
 	CHK(chk_gemv_bf16, "ch_gemv_bf16");
 	CHK(chk_gemv_f32, "ch_gemv_f32");
-	CHK(chk_rht32_q8, "ch_rht32_q8");
 	CHK(chk_gemv_q8k64, "ch_gemv_q8k64");
-	CHK(chk_wr_init, "ch_wr_init");
-	CHK(chk_wr_read_rms, "ch_wr_read_rms");
-	CHK(chk_wr_write, "ch_wr_write");
-	CHK(chk_layernorm, "ch_layernorm");
 	CHK(chk_clamped_relu2, "ch_clamped_relu2");
 	CHK(chk_vec_add, "ch_vec_add");
 	CHK(chk_moe_w1_relu2, "ch_moe_w1_relu2");
@@ -8094,15 +8089,16 @@ chgemv(cl_mem out, int tid, cl_mem x, int rows, int cols)
 		int nrg = (rows + 15) >> 4;
 		if(x != ch_xrht_src || cols != ch_xrht_cols){
 			int nb64 = cols >> 6;
-			size_t rl = 64, rg = (size_t)nb64 * 64;
-			err = clSetKernelArg(chk_rht32_q8, 0, sizeof(cl_mem), &ch_xqs);
-			err |= clSetKernelArg(chk_rht32_q8, 1, sizeof(cl_mem), &ch_xds);
-			err |= clSetKernelArg(chk_rht32_q8, 2, sizeof(cl_mem), &ch_xxsums);
-			err |= clSetKernelArg(chk_rht32_q8, 3, sizeof(cl_mem), &x);
-			err |= clSetKernelArg(chk_rht32_q8, 4, sizeof(int), &nb64);
+			size_t rl[2] = { 64, 1 }, rg[2] = { (size_t)nb64 * 64, 1 };
+			err = clSetKernelArg(chk_rht32_q8_b, 0, sizeof(cl_mem), &ch_xqs);
+			err |= clSetKernelArg(chk_rht32_q8_b, 1, sizeof(cl_mem), &ch_xds);
+			err |= clSetKernelArg(chk_rht32_q8_b, 2, sizeof(cl_mem), &ch_xxsums);
+			err |= clSetKernelArg(chk_rht32_q8_b, 3, sizeof(cl_mem), &x);
+			err |= clSetKernelArg(chk_rht32_q8_b, 4, sizeof(int), &nb64);
+			err |= clSetKernelArg(chk_rht32_q8_b, 5, sizeof(int), &cols);
 			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_RHT, chk_rht32_q8, 1, &rg, &rl);
-			if(err != CL_SUCCESS){ gpuwarn("chk_rht32_q8", err); return; }
+				err = chenqprof(CHP_RHT, chk_rht32_q8_b, 2, rg, rl);
+			if(err != CL_SUCCESS){ gpuwarn("chk_rht32_q8_b", err); return; }
 			ch_xrht_src = x;
 			ch_xrht_cols = cols;
 		}
@@ -8143,20 +8139,20 @@ chwrreadrms(cl_mem out, cl_mem streams, int rtid, int wtid, int nres, int d, flo
 {
 	cl_mem rm = chmem(rtid), wm = chmem(wtid);
 	int rf = chf32(rtid), wf = chf32(wtid);
-	size_t lsz = 256, gsz = 256;
+	size_t lsz[2] = { 256, 1 }, gsz[2] = { 256, 1 };
 	cl_int err;
 
-	err = clSetKernelArg(chk_wr_read_rms, 0, sizeof(cl_mem), &out);
-	err |= clSetKernelArg(chk_wr_read_rms, 1, sizeof(cl_mem), &streams);
-	err |= clSetKernelArg(chk_wr_read_rms, 2, sizeof(cl_mem), &rm);
-	err |= clSetKernelArg(chk_wr_read_rms, 3, sizeof(int), &rf);
-	err |= clSetKernelArg(chk_wr_read_rms, 4, sizeof(cl_mem), &wm);
-	err |= clSetKernelArg(chk_wr_read_rms, 5, sizeof(int), &wf);
-	err |= clSetKernelArg(chk_wr_read_rms, 6, sizeof(int), &nres);
-	err |= clSetKernelArg(chk_wr_read_rms, 7, sizeof(int), &d);
-	err |= clSetKernelArg(chk_wr_read_rms, 8, sizeof(float), &eps);
+	err = clSetKernelArg(chk_wr_read_rms_b, 0, sizeof(cl_mem), &out);
+	err |= clSetKernelArg(chk_wr_read_rms_b, 1, sizeof(cl_mem), &streams);
+	err |= clSetKernelArg(chk_wr_read_rms_b, 2, sizeof(cl_mem), &rm);
+	err |= clSetKernelArg(chk_wr_read_rms_b, 3, sizeof(int), &rf);
+	err |= clSetKernelArg(chk_wr_read_rms_b, 4, sizeof(cl_mem), &wm);
+	err |= clSetKernelArg(chk_wr_read_rms_b, 5, sizeof(int), &wf);
+	err |= clSetKernelArg(chk_wr_read_rms_b, 6, sizeof(int), &nres);
+	err |= clSetKernelArg(chk_wr_read_rms_b, 7, sizeof(int), &d);
+	err |= clSetKernelArg(chk_wr_read_rms_b, 8, sizeof(float), &eps);
 	if(err == CL_SUCCESS)
-		err = chenqprof(CHP_WR_R, chk_wr_read_rms, 1, &gsz, &lsz);
+		err = chenqprof(CHP_WR_R, chk_wr_read_rms_b, 2, gsz, lsz);
 	if(err != CL_SUCCESS) gpuwarn("chwrreadrms", err);
 	if(out == ch_xrht_src) ch_xrht_src = NULL;
 }
@@ -8166,19 +8162,19 @@ chwrwrite(cl_mem streams, cl_mem u, int wtid, int rettid, int nres, int d)
 {
 	cl_mem wm = chmem(wtid), rm = chmem(rettid);
 	int wf = chf32(wtid), rf = chf32(rettid);
-	size_t gsz = (size_t)d;
+	size_t gsz[2] = { (size_t)d, 1 };
 	cl_int err;
 
-	err = clSetKernelArg(chk_wr_write, 0, sizeof(cl_mem), &streams);
-	err |= clSetKernelArg(chk_wr_write, 1, sizeof(cl_mem), &u);
-	err |= clSetKernelArg(chk_wr_write, 2, sizeof(cl_mem), &wm);
-	err |= clSetKernelArg(chk_wr_write, 3, sizeof(int), &wf);
-	err |= clSetKernelArg(chk_wr_write, 4, sizeof(cl_mem), &rm);
-	err |= clSetKernelArg(chk_wr_write, 5, sizeof(int), &rf);
-	err |= clSetKernelArg(chk_wr_write, 6, sizeof(int), &nres);
-	err |= clSetKernelArg(chk_wr_write, 7, sizeof(int), &d);
+	err = clSetKernelArg(chk_wr_write_b, 0, sizeof(cl_mem), &streams);
+	err |= clSetKernelArg(chk_wr_write_b, 1, sizeof(cl_mem), &u);
+	err |= clSetKernelArg(chk_wr_write_b, 2, sizeof(cl_mem), &wm);
+	err |= clSetKernelArg(chk_wr_write_b, 3, sizeof(int), &wf);
+	err |= clSetKernelArg(chk_wr_write_b, 4, sizeof(cl_mem), &rm);
+	err |= clSetKernelArg(chk_wr_write_b, 5, sizeof(int), &rf);
+	err |= clSetKernelArg(chk_wr_write_b, 6, sizeof(int), &nres);
+	err |= clSetKernelArg(chk_wr_write_b, 7, sizeof(int), &d);
 	if(err == CL_SUCCESS)
-		err = chenqprof(CHP_WR_W, chk_wr_write, 1, &gsz, NULL);
+		err = chenqprof(CHP_WR_W, chk_wr_write_b, 2, gsz, NULL);
 	if(err != CL_SUCCESS) gpuwarn("chwrwrite", err);
 }
 
@@ -8207,19 +8203,22 @@ chlayernorm(cl_mem out, cl_mem in, int wtid, int btid, int n, float eps)
 {
 	cl_mem wm = chmem(wtid), bm = chmem(btid);
 	int wf = chf32(wtid), bf = chf32(btid);
-	size_t lsz = 256, gsz = 256;
+	size_t lsz[2] = { 256, 1 }, gsz[2] = { 256, 1 };
+	cl_ulong zero = 0;
 	cl_int err;
 
-	err = clSetKernelArg(chk_layernorm, 0, sizeof(cl_mem), &out);
-	err |= clSetKernelArg(chk_layernorm, 1, sizeof(cl_mem), &in);
-	err |= clSetKernelArg(chk_layernorm, 2, sizeof(cl_mem), &wm);
-	err |= clSetKernelArg(chk_layernorm, 3, sizeof(int), &wf);
-	err |= clSetKernelArg(chk_layernorm, 4, sizeof(cl_mem), &bm);
-	err |= clSetKernelArg(chk_layernorm, 5, sizeof(int), &bf);
-	err |= clSetKernelArg(chk_layernorm, 6, sizeof(int), &n);
-	err |= clSetKernelArg(chk_layernorm, 7, sizeof(float), &eps);
+	err = clSetKernelArg(chk_layernorm_b, 0, sizeof(cl_mem), &out);
+	err |= clSetKernelArg(chk_layernorm_b, 1, sizeof(cl_ulong), &zero);
+	err |= clSetKernelArg(chk_layernorm_b, 2, sizeof(cl_mem), &in);
+	err |= clSetKernelArg(chk_layernorm_b, 3, sizeof(cl_ulong), &zero);
+	err |= clSetKernelArg(chk_layernorm_b, 4, sizeof(cl_mem), &wm);
+	err |= clSetKernelArg(chk_layernorm_b, 5, sizeof(int), &wf);
+	err |= clSetKernelArg(chk_layernorm_b, 6, sizeof(cl_mem), &bm);
+	err |= clSetKernelArg(chk_layernorm_b, 7, sizeof(int), &bf);
+	err |= clSetKernelArg(chk_layernorm_b, 8, sizeof(int), &n);
+	err |= clSetKernelArg(chk_layernorm_b, 9, sizeof(float), &eps);
 	if(err == CL_SUCCESS)
-		err = clEnqueueNDRangeKernel(gpuq, chk_layernorm, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
+		err = clEnqueueNDRangeKernel(gpuq, chk_layernorm_b, 2, NULL, gsz, lsz, 0, NULL, NULL);
 	if(err != CL_SUCCESS) gpuwarn("chlayernorm", err);
 }
 
@@ -8411,13 +8410,14 @@ gpuchonkstepstart(int sessid, float *embed, int needpos)
 	chsessensure(cs, needpos);
 	clwrite(ch_u, CL_FALSE, 0, (size_t)chcfg.dmodel * 4, embed, "ch embed write");
 	ch_xrht_src = NULL;
-	err = clSetKernelArg(chk_wr_init, 0, sizeof(cl_mem), &cs->wrstreams);
-	err |= clSetKernelArg(chk_wr_init, 1, sizeof(cl_mem), &ch_u);
-	err |= clSetKernelArg(chk_wr_init, 2, sizeof(int), &chcfg.nres);
-	err |= clSetKernelArg(chk_wr_init, 3, sizeof(int), &chcfg.dmodel);
+	size_t gsz2[2] = { gsz, 1 };
+	err = clSetKernelArg(chk_wr_init_b, 0, sizeof(cl_mem), &cs->wrstreams);
+	err |= clSetKernelArg(chk_wr_init_b, 1, sizeof(cl_mem), &ch_u);
+	err |= clSetKernelArg(chk_wr_init_b, 2, sizeof(int), &chcfg.nres);
+	err |= clSetKernelArg(chk_wr_init_b, 3, sizeof(int), &chcfg.dmodel);
 	if(err == CL_SUCCESS)
-		err = clEnqueueNDRangeKernel(gpuq, chk_wr_init, 1, NULL, &gsz, NULL, 0, NULL, NULL);
-	if(err != CL_SUCCESS) gpuwarn("chk_wr_init", err);
+		err = clEnqueueNDRangeKernel(gpuq, chk_wr_init_b, 2, NULL, gsz2, NULL, 0, NULL, NULL);
+	if(err != CL_SUCCESS) gpuwarn("chk_wr_init_b", err);
 	pthread_mutex_unlock(&gpulock);
 }
 
