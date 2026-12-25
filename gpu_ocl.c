@@ -4738,8 +4738,8 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 		cl_mem cwbuf = gpubuf(lc->convw);
 		size_t convbytes = (size_t)tot * (size_t)m->convdim * sizeof(float);
 		int km1 = m->K - 1;
-		if(nbatch == 1 && !verify && tot > 16 && m->dk == 128 && m->dv == 128 && km1 >= 0 && tot >= km1){
-			size_t gsz[2] = { ((size_t)m->convdim + 255) & ~255UL, (size_t)tot };
+		if(nbatch == 1 && !verify && tot > 16 && m->dk == 128 && m->dv == 128 && (m->convdim & 3) == 0 && km1 >= 0 && tot >= km1){
+			size_t gsz[2] = { ((size_t)(m->convdim >> 2) + 255) & ~255UL, (size_t)tot };
 			size_t lsz[2] = { 256UL, 1UL };
 			gs = &gpusessions[sessids[0] - 1];
 			devbufensure(&devgdnconv, convbytes, CL_MEM_READ_WRITE);
