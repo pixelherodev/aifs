@@ -4275,7 +4275,7 @@ kvcachedevfill(GpuSession *gs, int fidx, int comp, int maxnblk, int cursp, int c
 static void
 attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, int startpos, int ntok, int basetok, int kvprec, GpuSession *dramgs, cl_event *evout)
 {
-	enum { QSASLICE = 256, QSASLICEDRAM = 64 };
+	enum { QSASLICE = 1024, QSASLICEDRAM = 1024 };
 	GpuModelCfg *m = &gpumodel;
 	int gqa = m->nheads / m->nkvheads;
 	int nwgq = attnnwgq(gqa);
