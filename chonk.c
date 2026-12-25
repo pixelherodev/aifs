@@ -2922,6 +2922,24 @@ chonksteppar(int tid, int nactive, int *sense)
 	}
 }
 
+static void
+chonkdispatch(int nactive)
+{
+	u32int targetgen;
+	int i, sense;
+
+	pool.taskmode = TASK_CHONK;
+	pool.nactive = nactive;
+	coherence();
+	targetgen = pool.taskgen + 1;
+	pool.taskgen = targetgen;
+	sense = pool.bar.releasesense;
+	chonksteppar(0, nactive, &sense);
+	for(i = 1; i < nactive; i++)
+		mwait(&pool.donegen[i], targetgen);
+	pool.taskmode = TASK_FORWARD;
+}
+
 #ifdef USE_GPU
 static int chgpu_inited;
 static AI *chgpu_ai;
@@ -3202,24 +3220,6 @@ chonkpfbufinit(AI *ai, int maxb, int nactive)
 		cw.pf_latsum_t[i] = calloc((ulong)maxb * lat, sizeof(float));
 	cw.pf_cap_tok = maxb;
 	cw.pf_cap_pairs = maxp;
-}
-
-static void
-chonkdispatch(int nactive)
-{
-	u32int targetgen;
-	int i, sense;
-
-	pool.taskmode = TASK_CHONK;
-	pool.nactive = nactive;
-	coherence();
-	targetgen = pool.taskgen + 1;
-	pool.taskgen = targetgen;
-	sense = pool.bar.releasesense;
-	chonksteppar(0, nactive, &sense);
-	for(i = 1; i < nactive; i++)
-		mwait(&pool.donegen[i], targetgen);
-	pool.taskmode = TASK_FORWARD;
 }
 
 static void
