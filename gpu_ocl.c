@@ -7206,9 +7206,10 @@ struct ChonkBuf {
 
 typedef struct ChonkSess ChonkSess;
 struct ChonkSess {
-	int used, capseq, kvhost;
+	int used, capseq;
 	cl_mem wrstreams, gdpstate, gdpconv;
-	cl_mem kcache, vcache, idxcache;
+	cl_mem idxcache;
+	float *hostk, *hostv;
 };
 
 static GpuChonkCfg chcfg;
@@ -7240,6 +7241,11 @@ static int *ch_lamq_slotrate;
 static cl_mem ch_lamq_slotrate_gpu;
 static cl_mem ch_aopart, ch_ampart, ch_alpart;
 static int ch_ansplit = 64;
+static cl_mem ch_kstage, ch_vstage, ch_knew, ch_vnew, ch_kvpin, ch_selstage;
+static float *ch_kvpinptr;
+static int ch_kvstagecap, ch_kvnewcap, ch_selhostcap, ch_selstagecap;
+static int *ch_selhost, *ch_kvremap, *ch_kvuniq;
+static int ch_kvremapcap, ch_kvuniqcap;
 static cl_kernel chk_rht32_q8_b, chk_gemm_q8k64, chk_gemm_q8k64_s, chk_gemm_bf16, chk_gemm_bf16_s, chk_gemm_f32;
 static cl_kernel chk_wr_init_b, chk_wr_read_rms_b, chk_wr_write_b, chk_rmsnorm_b;
 static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_chunk_prep, chk_gdp_chunk_state, chk_gdp_onorm_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
@@ -7637,9 +7643,9 @@ gpuchonksessionfree(int sessid)
 	if(cs->wrstreams) clReleaseMemObject(cs->wrstreams);
 	if(cs->gdpstate) clReleaseMemObject(cs->gdpstate);
 	if(cs->gdpconv) clReleaseMemObject(cs->gdpconv);
-	if(cs->kcache) clReleaseMemObject(cs->kcache);
-	if(cs->vcache) clReleaseMemObject(cs->vcache);
 	if(cs->idxcache) clReleaseMemObject(cs->idxcache);
+	free(cs->hostk);
+	free(cs->hostv);
 	memset(cs, 0, sizeof(*cs));
 	pthread_mutex_unlock(&gpulock);
 }
@@ -7682,9 +7688,11 @@ gpuchonksnapsave(int sessid, int pos, void *wr, void *st, void *cv, void *kbuf, 
 		irow = (size_t)pos * chcfg.dsa_dhead * 4;
 		icaprow = (size_t)cs->capseq * chcfg.dsa_dhead * 4;
 		for(f = 0; f < chcfg.nfull; f++){
-			if(clread(cs->kcache, CL_TRUE, (size_t)f * kcaprow, krow, (unsigned char*)kbuf + (size_t)f * krow, "chsnap k") < 0
-			|| clread(cs->vcache, CL_TRUE, (size_t)f * kcaprow, krow, (unsigned char*)vbuf + (size_t)f * krow, "chsnap v") < 0
-			|| clread(cs->idxcache, CL_TRUE, (size_t)f * icaprow, irow, (unsigned char*)idxbuf + (size_t)f * irow, "chsnap idx") < 0){
+			if(cs->hostk != NULL && kbuf != NULL)
+				memcpy((unsigned char*)kbuf + (size_t)f * krow, (unsigned char*)cs->hostk + (size_t)f * kcaprow, krow);
+			if(cs->hostv != NULL && vbuf != NULL)
+				memcpy((unsigned char*)vbuf + (size_t)f * krow, (unsigned char*)cs->hostv + (size_t)f * kcaprow, krow);
+			if(clread(cs->idxcache, CL_TRUE, (size_t)f * icaprow, irow, (unsigned char*)idxbuf + (size_t)f * irow, "chsnap idx") < 0){
 				pthread_mutex_unlock(&gpulock);
 				return -1;
 			}
@@ -7727,9 +7735,11 @@ gpuchonksnaprestore(int sessid, int pos, void *wr, void *st, void *cv, void *kbu
 		irow = (size_t)pos * chcfg.dsa_dhead * 4;
 		icaprow = (size_t)cs->capseq * chcfg.dsa_dhead * 4;
 		for(f = 0; f < chcfg.nfull; f++){
-			if(clwrite(cs->kcache, CL_TRUE, (size_t)f * kcaprow, krow, (unsigned char*)kbuf + (size_t)f * krow, "chrest k") < 0
-			|| clwrite(cs->vcache, CL_TRUE, (size_t)f * kcaprow, krow, (unsigned char*)vbuf + (size_t)f * krow, "chrest v") < 0
-			|| clwrite(cs->idxcache, CL_TRUE, (size_t)f * icaprow, irow, (unsigned char*)idxbuf + (size_t)f * irow, "chrest idx") < 0){
+			if(cs->hostk != NULL && kbuf != NULL)
+				memcpy((unsigned char*)cs->hostk + (size_t)f * kcaprow, (unsigned char*)kbuf + (size_t)f * krow, krow);
+			if(cs->hostv != NULL && vbuf != NULL)
+				memcpy((unsigned char*)cs->hostv + (size_t)f * kcaprow, (unsigned char*)vbuf + (size_t)f * krow, krow);
+			if(clwrite(cs->idxcache, CL_TRUE, (size_t)f * icaprow, irow, (unsigned char*)idxbuf + (size_t)f * irow, "chrest idx") < 0){
 				pthread_mutex_unlock(&gpulock);
 				return -1;
 			}
@@ -7942,6 +7952,99 @@ chcrelu2(cl_mem x, int n, float clampv)
 }
 
 static void
+chkvstageensure(int minrows)
+{
+	int hd = chcfg.dhead;
+	int need = (minrows < 16384) ? 16384 : minrows;
+	if(chcfg.dsa_topk > need)
+		need = chcfg.dsa_topk;
+	if(need > ch_kvstagecap){
+		cl_int err = CL_SUCCESS;
+		size_t bsz = (size_t)need * (size_t)hd * 4;
+		if(ch_kvpin != NULL && ch_kvpinptr != NULL){
+			clEnqueueUnmapMemObject(gpuq, ch_kvpin, ch_kvpinptr, 0, NULL, NULL);
+			ch_kvpinptr = NULL;
+		}
+		if(ch_kvpin != NULL) clReleaseMemObject(ch_kvpin);
+		if(ch_kstage != NULL) clReleaseMemObject(ch_kstage);
+		if(ch_vstage != NULL) clReleaseMemObject(ch_vstage);
+		ch_kstage = clbufnew(CL_MEM_READ_WRITE, bsz, NULL, "ch kstage");
+		ch_vstage = clbufnew(CL_MEM_READ_WRITE, bsz, NULL, "ch vstage");
+		ch_kvpin = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bsz * 2, NULL, &err);
+		if(ch_kvpin == NULL || err != CL_SUCCESS)
+			cldie("ch kvpin alloc", err);
+		ch_kvpinptr = (float*)clEnqueueMapBuffer(gpuq, ch_kvpin, CL_TRUE, CL_MAP_WRITE, 0, bsz * 2, 0, NULL, NULL, &err);
+		if(ch_kvpinptr == NULL || err != CL_SUCCESS)
+			cldie("ch kvpin map", err);
+		ch_kvstagecap = need;
+	}
+}
+
+static void
+chkvnewensure(int minrows)
+{
+	int hd = chcfg.dhead;
+	if(minrows > ch_kvnewcap){
+		size_t bsz = (size_t)minrows * (size_t)hd * 4;
+		if(ch_knew != NULL) clReleaseMemObject(ch_knew);
+		if(ch_vnew != NULL) clReleaseMemObject(ch_vnew);
+		ch_knew = clbufnew(CL_MEM_READ_WRITE, bsz, NULL, "ch knew");
+		ch_vnew = clbufnew(CL_MEM_READ_WRITE, bsz, NULL, "ch vnew");
+		ch_kvnewcap = minrows;
+	}
+}
+
+static void
+chselhostensure(int nints)
+{
+	if(nints > ch_selhostcap){
+		free(ch_selhost);
+		ch_selhost = (int*)malloc((size_t)nints * sizeof(int));
+		if(ch_selhost == NULL)
+			cldie("ch selhost alloc", CL_OUT_OF_HOST_MEMORY);
+		ch_selhostcap = nints;
+	}
+}
+
+static void
+chselstageensure(int nints)
+{
+	if(nints > ch_selstagecap){
+		if(ch_selstage != NULL) clReleaseMemObject(ch_selstage);
+		ch_selstage = clbufnew(CL_MEM_READ_WRITE, (size_t)nints * sizeof(int), NULL, "ch selstage");
+		ch_selstagecap = nints;
+	}
+}
+
+static void
+chkvpushrows(const float *hk, const float *hv, const int *rows, int nrows, int hd)
+{
+	size_t rowb = (size_t)hd * 4;
+	size_t half = (size_t)ch_kvstagecap * (size_t)hd;
+	size_t totb = (size_t)nrows * rowb;
+	int i;
+	cl_int err;
+	if(nrows <= 0)
+		return;
+	if(rows == NULL){
+		memcpy(ch_kvpinptr, hk, totb);
+		memcpy(ch_kvpinptr + half, hv, totb);
+	} else {
+		for(i = 0; i < nrows; i++){
+			int pj = rows[i];
+			memcpy(ch_kvpinptr + (size_t)i * (size_t)hd, hk + (size_t)pj * (size_t)hd, rowb);
+			memcpy(ch_kvpinptr + half + (size_t)i * (size_t)hd, hv + (size_t)pj * (size_t)hd, rowb);
+		}
+	}
+	err = clEnqueueCopyBuffer(gpuq, ch_kvpin, ch_kstage, 0, 0, totb, 0, NULL, NULL);
+	err |= clEnqueueCopyBuffer(gpuq, ch_kvpin, ch_vstage, half * 4, 0, totb, 0, NULL, NULL);
+	if(err != CL_SUCCESS)
+		gpuwarn("chkvpushrows copy", err);
+	/* Ensure DMA completes before the caller reuses ch_kvpinptr on the next layer/chunk. */
+	clFinish(gpuq);
+}
+
+static void
 chsessensure(ChonkSess *cs, int needpos)
 {
 	int qdim = chcfg.gdp_nqk * chcfg.gdp_dk;
@@ -7960,43 +8063,46 @@ chsessensure(ChonkSess *cs, int needpos)
 		clEnqueueFillBuffer(gpuq, cs->gdpconv, &z, 4, 0, cvsz, 0, NULL, NULL);
 		cs->used = 1;
 	}
+	chkvstageensure(chcfg.dsa_topk);
+	chkvnewensure(1);
 	if(needpos > cs->capseq){
 		int ncap = cs->capseq ? cs->capseq : 1024;
-		int usehost = (cs->kvhost || needpos > 16384 || getenv("CHONK_KV_HOST") != NULL);
-		cl_mem_flags kvflags = usehost ? (CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR) : CL_MEM_READ_WRITE;
 		size_t kbsz, ibsz;
-		cl_mem nk, nv, ni;
+		float *nhk, *nhv;
+		cl_mem ni;
 		if(needpos <= 32768){
 			while(ncap < needpos) ncap *= 2;
 		} else {
 			ncap = (needpos + 8191) & ~8191;
 		}
-		kbsz = (size_t)chcfg.nfull * ncap * chcfg.dhead * 4;
-		ibsz = (size_t)chcfg.nfull * ncap * chcfg.dsa_dhead * 4;
-		chmoecacheshrink((long long)(usehost ? ibsz : (kbsz * 2 + ibsz)));
-		nk = clbufnew(kvflags, kbsz, NULL, usehost ? "ch kcache host" : "ch kcache");
-		nv = clbufnew(kvflags, kbsz, NULL, usehost ? "ch vcache host" : "ch vcache");
-		ni = clbufnew(CL_MEM_READ_WRITE, ibsz, NULL, "ch idxcache");
-		if(usehost && !cs->kvhost){
-			fprintf(stderr, "gpu_ocl: chonk KV offload -> host RAM (cap=%d, %.1f MiB KV, idxcache %.1f MiB VRAM)\n",
-				ncap, (double)(kbsz * 2) / (1024.0 * 1024.0), (double)ibsz / (1024.0 * 1024.0));
+		kbsz = (size_t)chcfg.nfull * (size_t)ncap * (size_t)chcfg.dhead * 4;
+		ibsz = (size_t)chcfg.nfull * (size_t)ncap * (size_t)chcfg.dsa_dhead * 4;
+		chmoecacheshrink((long long)ibsz);
+		nhk = (float*)malloc(kbsz);
+		nhv = (float*)malloc(kbsz);
+		if(nhk == NULL || nhv == NULL){
+			free(nhk);
+			free(nhv);
+			cldie("ch host kv alloc", CL_OUT_OF_HOST_MEMORY);
 		}
-		cs->kvhost = usehost;
+		ni = clbufnew(CL_MEM_READ_WRITE, ibsz, NULL, "ch idxcache");
 		if(cs->capseq > 0){
 			int f;
+			size_t krow = (size_t)cs->capseq * (size_t)chcfg.dhead * 4;
+			size_t nkrow = (size_t)ncap * (size_t)chcfg.dhead * 4;
+			size_t irow = (size_t)cs->capseq * (size_t)chcfg.dsa_dhead * 4;
+			size_t nirow = (size_t)ncap * (size_t)chcfg.dsa_dhead * 4;
 			for(f = 0; f < chcfg.nfull; f++){
-				size_t krow = (size_t)cs->capseq * chcfg.dhead * 4;
-				size_t irow = (size_t)cs->capseq * chcfg.dsa_dhead * 4;
-				clEnqueueCopyBuffer(gpuq, cs->kcache, nk, (size_t)f * krow, (size_t)f * (size_t)ncap * chcfg.dhead * 4, krow, 0, NULL, NULL);
-				clEnqueueCopyBuffer(gpuq, cs->vcache, nv, (size_t)f * krow, (size_t)f * (size_t)ncap * chcfg.dhead * 4, krow, 0, NULL, NULL);
-				clEnqueueCopyBuffer(gpuq, cs->idxcache, ni, (size_t)f * irow, (size_t)f * (size_t)ncap * chcfg.dsa_dhead * 4, irow, 0, NULL, NULL);
+				memcpy((unsigned char*)nhk + (size_t)f * nkrow, (unsigned char*)cs->hostk + (size_t)f * krow, krow);
+				memcpy((unsigned char*)nhv + (size_t)f * nkrow, (unsigned char*)cs->hostv + (size_t)f * krow, krow);
+				clEnqueueCopyBuffer(gpuq, cs->idxcache, ni, (size_t)f * irow, (size_t)f * nirow, irow, 0, NULL, NULL);
 			}
-			clReleaseMemObject(cs->kcache);
-			clReleaseMemObject(cs->vcache);
+			free(cs->hostk);
+			free(cs->hostv);
 			clReleaseMemObject(cs->idxcache);
 		}
-		cs->kcache = nk;
-		cs->vcache = nv;
+		cs->hostk = nhk;
+		cs->hostv = nhv;
 		cs->idxcache = ni;
 		cs->capseq = ncap;
 	}
@@ -8121,29 +8227,24 @@ gpuchonkattn(int sessid, int layer, int pos)
 		int npos = pos + 1, topk = chcfg.dsa_topk, usesel = (npos > topk), nsel = usesel ? topk : npos;
 		float attnscale = 1.0f / sqrtf((float)hd);
 		float wscale = (1.0f / sqrtf((float)idxd)) * (1.0f / sqrtf((float)idxh));
-		cl_buffer_region rkc = { (size_t)lc->fidx * cs->capseq * hd * 4, (size_t)cs->capseq * hd * 4 };
-		cl_buffer_region rvc = { (size_t)lc->fidx * cs->capseq * hd * 4, (size_t)cs->capseq * hd * 4 };
+		float *hk = cs->hostk + (size_t)lc->fidx * (size_t)cs->capseq * (size_t)hd;
+		float *hv = cs->hostv + (size_t)lc->fidx * (size_t)cs->capseq * (size_t)hd;
 		cl_buffer_region ric = { (size_t)lc->fidx * cs->capseq * idxd * 4, (size_t)cs->capseq * idxd * 4 };
-		cl_buffer_region rkp = { rkc.origin + (size_t)pos * hd * 4, (size_t)hd * 4 };
-		cl_buffer_region rvp = { rvc.origin + (size_t)pos * hd * 4, (size_t)hd * 4 };
 		cl_buffer_region rip = { ric.origin + (size_t)pos * idxd * 4, (size_t)idxd * 4 };
-		cl_mem kc = clCreateSubBuffer(cs->kcache, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rkc, &err);
-		if(err != CL_SUCCESS) gpuwarn("ch subbuf kc", err);
-		cl_mem vc = clCreateSubBuffer(cs->vcache, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rvc, &err);
-		if(err != CL_SUCCESS) gpuwarn("ch subbuf vc", err);
 		cl_mem ic = clCreateSubBuffer(cs->idxcache, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &ric, &err);
 		if(err != CL_SUCCESS) gpuwarn("ch subbuf ic", err);
-		cl_mem kp = clCreateSubBuffer(cs->kcache, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rkp, &err);
-		if(err != CL_SUCCESS) gpuwarn("ch subbuf kp", err);
-		cl_mem vp = clCreateSubBuffer(cs->vcache, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rvp, &err);
-		if(err != CL_SUCCESS) gpuwarn("ch subbuf vp", err);
 		cl_mem ip = clCreateSubBuffer(cs->idxcache, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rip, &err);
 		if(err != CL_SUCCESS) gpuwarn("ch subbuf ip", err);
 		size_t lsz = 16, gsz = (size_t)nh * 16;
+		int stageusesel = 0;
 
+		chkvstageensure(nsel);
+		chkvnewensure(1);
 		chgemv(ch_aq, lc->wq, ch_xnorm, nh * hd, chcfg.dmodel);
-		chgemv(kp, lc->wk, ch_xnorm, hd, chcfg.dmodel);
-		chgemv(vp, lc->wv, ch_xnorm, hd, chcfg.dmodel);
+		chgemv(ch_knew, lc->wk, ch_xnorm, hd, chcfg.dmodel);
+		chgemv(ch_vnew, lc->wv, ch_xnorm, hd, chcfg.dmodel);
+		clread(ch_knew, CL_FALSE, 0, (size_t)hd * 4, hk + (size_t)pos * (size_t)hd, "ch knew read");
+		clread(ch_vnew, CL_TRUE, 0, (size_t)hd * 4, hv + (size_t)pos * (size_t)hd, "ch vnew read");
 		chlayernorm(ch_aqin, ch_xnorm, lc->dsa_qinw, lc->dsa_qinb, chcfg.dmodel, chcfg.dsa_normeps);
 		chgemv(ch_aiq, lc->dsa_wqb, ch_aqin, idxh * idxd, chcfg.dmodel);
 		chgemv(ch_aiw, lc->dsa_wproj, ch_xnorm, idxh, chcfg.dmodel);
@@ -8174,6 +8275,11 @@ gpuchonkattn(int sessid, int layer, int pos)
 			if(err == CL_SUCCESS)
 				err = chenqprof(CHP_DSA, chk_dsa_topk_pf, 2, tg, tl);
 			if(err != CL_SUCCESS) gpuwarn("chk_dsa_topk_pf decode", err);
+			chselhostensure(nsel);
+			clread(ch_asel, CL_TRUE, 0, (size_t)nsel * sizeof(int), ch_selhost, "ch dsa sel read");
+			chkvpushrows(hk, hv, ch_selhost, nsel, hd);
+		} else {
+			chkvpushrows(hk, hv, NULL, nsel, hd);
 		}
 		if(nsel > 256 && ch_aopart != NULL){
 			size_t spg[2] = { (size_t)nh * 16, (size_t)ch_ansplit }, spl[2] = { 16, 1 };
@@ -8181,13 +8287,13 @@ gpuchonkattn(int sessid, int layer, int pos)
 			err |= clSetKernelArg(chk_attn_split, 1, sizeof(cl_mem), &ch_ampart);
 			err |= clSetKernelArg(chk_attn_split, 2, sizeof(cl_mem), &ch_alpart);
 			err |= clSetKernelArg(chk_attn_split, 3, sizeof(cl_mem), &ch_aq);
-			err |= clSetKernelArg(chk_attn_split, 4, sizeof(cl_mem), &kc);
-			err |= clSetKernelArg(chk_attn_split, 5, sizeof(cl_mem), &vc);
+			err |= clSetKernelArg(chk_attn_split, 4, sizeof(cl_mem), &ch_kstage);
+			err |= clSetKernelArg(chk_attn_split, 5, sizeof(cl_mem), &ch_vstage);
 			err |= clSetKernelArg(chk_attn_split, 6, sizeof(cl_mem), &ch_asel);
 			err |= clSetKernelArg(chk_attn_split, 7, sizeof(int), &nsel);
 			err |= clSetKernelArg(chk_attn_split, 8, sizeof(int), &nh);
 			err |= clSetKernelArg(chk_attn_split, 9, sizeof(int), &hd);
-			err |= clSetKernelArg(chk_attn_split, 10, sizeof(int), &usesel);
+			err |= clSetKernelArg(chk_attn_split, 10, sizeof(int), &stageusesel);
 			err |= clSetKernelArg(chk_attn_split, 11, sizeof(float), &attnscale);
 			err |= clSetKernelArg(chk_attn_split, 12, sizeof(int), &ch_ansplit);
 			if(err == CL_SUCCESS)
@@ -8206,21 +8312,21 @@ gpuchonkattn(int sessid, int layer, int pos)
 		} else {
 			err = clSetKernelArg(chk_attn, 0, sizeof(cl_mem), &ch_aattno);
 			err |= clSetKernelArg(chk_attn, 1, sizeof(cl_mem), &ch_aq);
-			err |= clSetKernelArg(chk_attn, 2, sizeof(cl_mem), &kc);
-			err |= clSetKernelArg(chk_attn, 3, sizeof(cl_mem), &vc);
+			err |= clSetKernelArg(chk_attn, 2, sizeof(cl_mem), &ch_kstage);
+			err |= clSetKernelArg(chk_attn, 3, sizeof(cl_mem), &ch_vstage);
 			err |= clSetKernelArg(chk_attn, 4, sizeof(cl_mem), &ch_asel);
 			err |= clSetKernelArg(chk_attn, 5, sizeof(int), &nsel);
 			err |= clSetKernelArg(chk_attn, 6, sizeof(int), &nh);
 			err |= clSetKernelArg(chk_attn, 7, sizeof(int), &hd);
-			err |= clSetKernelArg(chk_attn, 8, sizeof(int), &usesel);
+			err |= clSetKernelArg(chk_attn, 8, sizeof(int), &stageusesel);
 			err |= clSetKernelArg(chk_attn, 9, sizeof(float), &attnscale);
 			if(err == CL_SUCCESS)
 				err = chenqprof(CHP_ATTN, chk_attn, 1, &gsz, &lsz);
 			if(err != CL_SUCCESS) gpuwarn("chk_attn", err);
 		}
 		chgemv(ch_u, lc->wo, ch_aattno, chcfg.dmodel, nh * hd);
-		clReleaseMemObject(kc); clReleaseMemObject(vc); clReleaseMemObject(ic);
-		clReleaseMemObject(kp); clReleaseMemObject(vp); clReleaseMemObject(ip);
+		clReleaseMemObject(ic);
+		clReleaseMemObject(ip);
 	}
 	chwrwrite(cs->wrstreams, ch_u, lc->wr_awrite, lc->wr_aretain, chcfg.nres, chcfg.dmodel);
 	pthread_mutex_unlock(&gpulock);
@@ -9510,19 +9616,19 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 		int topk = chcfg.dsa_topk;
 		float attnscale = 1.0f / sqrtf((float)hd);
 		float wscale = (1.0f / sqrtf((float)idxd)) * (1.0f / sqrtf((float)idxh));
-		size_t kbase = (size_t)lc->fidx * cs->capseq * hd * 4;
+		float *hk = cs->hostk + (size_t)lc->fidx * (size_t)cs->capseq * (size_t)hd;
+		float *hv = cs->hostv + (size_t)lc->fidx * (size_t)cs->capseq * (size_t)hd;
 		size_t ibase = (size_t)lc->fidx * cs->capseq * idxd * 4;
-		cl_mem kc = chsub(cs->kcache, kbase, (size_t)cs->capseq * hd * 4, "chpf kc");
-		cl_mem vc = chsub(cs->vcache, kbase, (size_t)cs->capseq * hd * 4, "chpf vc");
 		cl_mem ic = chsub(cs->idxcache, ibase, (size_t)cs->capseq * idxd * 4, "chpf ic");
-		cl_mem kp = chsub(cs->kcache, kbase + (size_t)pos0 * hd * 4, (size_t)nt * hd * 4, "chpf kp");
-		cl_mem vp = chsub(cs->vcache, kbase + (size_t)pos0 * hd * 4, (size_t)nt * hd * 4, "chpf vp");
 		cl_mem ip = chsub(cs->idxcache, ibase + (size_t)pos0 * idxd * 4, (size_t)nt * idxd * 4, "chpf ip");
-		size_t lsz = 16, gsz = (size_t)nh * 16;
 
+		chkvstageensure(topk);
+		chkvnewensure(nt);
 		chgemm(chp_aq, lc->wq, chp_xnorm, nh * hd, chcfg.dmodel, nt);
-		chgemm(kp, lc->wk, chp_xnorm, hd, chcfg.dmodel, nt);
-		chgemm(vp, lc->wv, chp_xnorm, hd, chcfg.dmodel, nt);
+		chgemm(ch_knew, lc->wk, chp_xnorm, hd, chcfg.dmodel, nt);
+		chgemm(ch_vnew, lc->wv, chp_xnorm, hd, chcfg.dmodel, nt);
+		clread(ch_knew, CL_FALSE, 0, (size_t)nt * (size_t)hd * 4, hk + (size_t)pos0 * (size_t)hd, "chpf knew read");
+		clread(ch_vnew, CL_TRUE, 0, (size_t)nt * (size_t)hd * 4, hv + (size_t)pos0 * (size_t)hd, "chpf vnew read");
 		{
 			cl_mem qwm = chmem(lc->dsa_qinw), qbm = chmem(lc->dsa_qinb);
 			int qwf = chf32(lc->dsa_qinw), qbf = chf32(lc->dsa_qinb);
@@ -9565,10 +9671,11 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 		}
 		if(pos0 + nt <= topk){
 			size_t al[2] = { 16, 1 }, ag[2] = { (size_t)nh * 16, (size_t)nt };
+			chkvpushrows(hk, hv, NULL, pos0 + nt, hd);
 			err = clSetKernelArg(chk_attn_pf, 0, sizeof(cl_mem), &chp_aattno);
 			err |= clSetKernelArg(chk_attn_pf, 1, sizeof(cl_mem), &chp_aq);
-			err |= clSetKernelArg(chk_attn_pf, 2, sizeof(cl_mem), &kc);
-			err |= clSetKernelArg(chk_attn_pf, 3, sizeof(cl_mem), &vc);
+			err |= clSetKernelArg(chk_attn_pf, 2, sizeof(cl_mem), &ch_kstage);
+			err |= clSetKernelArg(chk_attn_pf, 3, sizeof(cl_mem), &ch_vstage);
 			err |= clSetKernelArg(chk_attn_pf, 4, sizeof(int), &pos0);
 			err |= clSetKernelArg(chk_attn_pf, 5, sizeof(int), &nh);
 			err |= clSetKernelArg(chk_attn_pf, 6, sizeof(int), &hd);
@@ -9592,16 +9699,50 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 				chp_dsa_sel = clbufnew(CL_MEM_READ_WRITE, (size_t)need_sel * 4, NULL, "chp_dsa_sel");
 				chp_dsa_sel_cap = need_sel;
 			}
-			(void)lsz; (void)gsz;
+			chselhostensure(need_sel);
+			chselstageensure(need_sel);
+			if(maxnpos > ch_kvremapcap){
+				free(ch_kvremap);
+				ch_kvremap = (int*)malloc((size_t)maxnpos * sizeof(int));
+				if(ch_kvremap == NULL) cldie("ch kvremap alloc", CL_OUT_OF_HOST_MEMORY);
+				ch_kvremapcap = maxnpos;
+			}
+			if(ch_kvstagecap > ch_kvuniqcap){
+				free(ch_kvuniq);
+				ch_kvuniq = (int*)malloc((size_t)ch_kvstagecap * sizeof(int));
+				if(ch_kvuniq == NULL) cldie("ch kvuniq alloc", CL_OUT_OF_HOST_MEMORY);
+				ch_kvuniqcap = ch_kvstagecap;
+			}
 			for(tbase = 0; tbase < nt; tbase += DSA_BT){
 				int bt = (nt - tbase < DSA_BT) ? (nt - tbase) : DSA_BT;
 				int bmaxnpos = pos0 + tbase + bt;
+				int dense_end = (pos0 + tbase < topk) ? (topk - pos0 - tbase) : 0;
+				int s0;
 				size_t sl[2] = { 128, 1 };
 				size_t sg[2] = { (size_t)((bmaxnpos + 127) >> 7) * 128, (size_t)((bt + 7) >> 3) };
 				size_t tl[2] = { 256, 1 };
 				size_t tg[2] = { 256, (size_t)bt };
 				size_t al[2] = { 16, 4 };
-				size_t ag[2] = { (size_t)((nh + 3) >> 2) * 16, (size_t)bt * 4 };
+				if(dense_end > bt)
+					dense_end = bt;
+				if(dense_end > 0){
+					size_t agd[2] = { (size_t)((nh + 3) >> 2) * 16, (size_t)dense_end * 4 };
+					chkvpushrows(hk, hv, NULL, topk, hd);
+					err = clSetKernelArg(chk_attn_sparse_pf, 0, sizeof(cl_mem), &chp_aattno);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 1, sizeof(cl_mem), &chp_aq);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 2, sizeof(cl_mem), &ch_kstage);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 3, sizeof(cl_mem), &ch_vstage);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 4, sizeof(cl_mem), &ch_selstage);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 5, sizeof(int), &tbase);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 6, sizeof(int), &pos0);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 7, sizeof(int), &nh);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 8, sizeof(int), &hd);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 9, sizeof(int), &topk);
+					err |= clSetKernelArg(chk_attn_sparse_pf, 10, sizeof(float), &attnscale);
+					if(err == CL_SUCCESS)
+						err = chenqprof(CHP_ATTN, chk_attn_sparse_pf, 2, agd, al);
+					if(err != CL_SUCCESS) gpuwarn("chpf attn_sparse_pf dense", err);
+				}
 				if(bmaxnpos > topk){
 					err = clSetKernelArg(chk_dsa_score_pf, 0, sizeof(cl_mem), &chp_dsa_sc);
 					err |= clSetKernelArg(chk_dsa_score_pf, 1, sizeof(cl_mem), &chp_aiq);
@@ -9628,26 +9769,72 @@ gpuchonkpfattn(int sessid, int layer, int pos0, int nt)
 					if(err == CL_SUCCESS)
 						err = chenqprof(CHP_DSA, chk_dsa_topk_pf, 2, tg, tl);
 					if(err != CL_SUCCESS) gpuwarn("chpf dsa_topk_pf", err);
+
+					clread(chp_dsa_sel, CL_TRUE, 0, (size_t)bt * (size_t)topk * sizeof(int), ch_selhost, "chpf dsa sel read");
+					for(s0 = dense_end; s0 < bt; ){
+						int nuniq = 0, s1 = s0, ti, j;
+						int sub_tbase = tbase + s0;
+						memset(ch_kvremap, -1, (size_t)bmaxnpos * sizeof(int));
+						while(s1 < bt){
+							int *srcsel = ch_selhost + (size_t)s1 * (size_t)topk;
+							int add = 0;
+							for(j = 0; j < topk; j++){
+								int pj = srcsel[j];
+								if(ch_kvremap[pj] == -1){
+									ch_kvremap[pj] = -2;
+									add++;
+								}
+							}
+							if(s1 > s0 && nuniq + add > ch_kvstagecap){
+								for(j = 0; j < topk; j++){
+									int pj = srcsel[j];
+									if(ch_kvremap[pj] == -2)
+										ch_kvremap[pj] = -1;
+								}
+								break;
+							}
+							for(j = 0; j < topk; j++){
+								int pj = srcsel[j];
+								if(ch_kvremap[pj] == -2){
+									ch_kvremap[pj] = nuniq;
+									ch_kvuniq[nuniq++] = pj;
+								}
+							}
+							s1++;
+						}
+						chkvpushrows(hk, hv, ch_kvuniq, nuniq, hd);
+						for(ti = s0; ti < s1; ti++){
+							int *srcsel = ch_selhost + (size_t)ti * (size_t)topk;
+							for(j = 0; j < topk; j++)
+								srcsel[j] = ch_kvremap[srcsel[j]];
+						}
+						clwrite(ch_selstage, CL_TRUE, 0, (size_t)(s1 - s0) * (size_t)topk * sizeof(int),
+							ch_selhost + (size_t)s0 * (size_t)topk, "chpf selstage write");
+						{
+							size_t ags[2] = { (size_t)((nh + 3) >> 2) * 16, (size_t)(s1 - s0) * 4 };
+							err = clSetKernelArg(chk_attn_sparse_pf, 0, sizeof(cl_mem), &chp_aattno);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 1, sizeof(cl_mem), &chp_aq);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 2, sizeof(cl_mem), &ch_kstage);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 3, sizeof(cl_mem), &ch_vstage);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 4, sizeof(cl_mem), &ch_selstage);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 5, sizeof(int), &sub_tbase);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 6, sizeof(int), &pos0);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 7, sizeof(int), &nh);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 8, sizeof(int), &hd);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 9, sizeof(int), &topk);
+							err |= clSetKernelArg(chk_attn_sparse_pf, 10, sizeof(float), &attnscale);
+							if(err == CL_SUCCESS)
+								err = chenqprof(CHP_ATTN, chk_attn_sparse_pf, 2, ags, al);
+							if(err != CL_SUCCESS) gpuwarn("chpf attn_sparse_pf", err);
+						}
+						s0 = s1;
+					}
 				}
-				err = clSetKernelArg(chk_attn_sparse_pf, 0, sizeof(cl_mem), &chp_aattno);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 1, sizeof(cl_mem), &chp_aq);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 2, sizeof(cl_mem), &kc);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 3, sizeof(cl_mem), &vc);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 4, sizeof(cl_mem), &chp_dsa_sel);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 5, sizeof(int), &tbase);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 6, sizeof(int), &pos0);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 7, sizeof(int), &nh);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 8, sizeof(int), &hd);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 9, sizeof(int), &topk);
-				err |= clSetKernelArg(chk_attn_sparse_pf, 10, sizeof(float), &attnscale);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_ATTN, chk_attn_sparse_pf, 2, ag, al);
-				if(err != CL_SUCCESS) gpuwarn("chpf attn_sparse_pf", err);
 			}
 		}
 		chgemm(chp_u, lc->wo, chp_aattno, chcfg.dmodel, nh * hd, nt);
-		clReleaseMemObject(kc); clReleaseMemObject(vc); clReleaseMemObject(ic);
-		clReleaseMemObject(kp); clReleaseMemObject(vp); clReleaseMemObject(ip);
+		clReleaseMemObject(ic);
+		clReleaseMemObject(ip);
 	}
 	chwrwrite_b(chp_wr, chp_u, lc->wr_awrite, lc->wr_aretain, chcfg.nres, chcfg.dmodel, nt);
 	if(getenv("AIGPU_MOE_DBG") && getenv("AIGPU_MOE_DBG")[0] >= '3'){ struct timespec ts0, ts1; clock_gettime(CLOCK_MONOTONIC, &ts0); clFinish(gpuq); clock_gettime(CLOCK_MONOTONIC, &ts1); fprintf(stderr, "pfattn L=%d type=%d ms=%.1f\n", layer, lc->type, (ts1.tv_sec - ts0.tv_sec)*1000.0 + (ts1.tv_nsec - ts0.tv_nsec)*1e-6); }
@@ -10739,6 +10926,8 @@ gpuchonkverifyrestore(int sessid, int acc)
 	pthread_mutex_unlock(&gpulock);
 }
 
+static long long chvramused(void);
+
 void
 gpuchonkpffree(void)
 {
@@ -10747,18 +10936,27 @@ gpuchonkpffree(void)
 	pthread_mutex_lock(&gpulock);
 	if(chpf_maxb > 0)
 		chpffree_locked();
-	/* Restore decode MoE slabs reclaimed during large prefill. */
+	/* Restore decode MoE slabs reclaimed during large prefill, respecting VRAM budget. */
 	if(chmoenslabs < chmoeinitnslabs && chmoeperslab > 0 && chmoestride > 0){
-		int si;
+		long long limit = (gpuvramtotal > 0) ? (gpuvramtotal * MAXUSAGE) / 100 : 0;
+		long long used = gpuvrambytes + chvramused();
+		int si, restored = 0;
 		for(si = chmoenslabs; si < chmoeinitnslabs; si++){
 			int cnt = (si == chmoeinitnslabs - 1) ? (chmoeinitcap - si * chmoeperslab) : chmoeperslab;
-			chmoeslabbytes[si] = (long long)cnt * (long long)chmoestride;
-			chmoeslabs[si] = clbufnew(CL_MEM_READ_WRITE, (size_t)chmoeslabbytes[si], NULL, "ch moe slab");
+			long long sbytes = (long long)cnt * (long long)chmoestride;
+			if(limit > 0 && used + sbytes > limit)
+				break;
+			chmoeslabbytes[si] = sbytes;
+			chmoeslabs[si] = clbufnew(CL_MEM_READ_WRITE, (size_t)sbytes, NULL, "ch moe slab");
+			used += sbytes;
+			chmoenslabs = si + 1;
+			chmoecap = (chmoenslabs == chmoeinitnslabs) ? chmoeinitcap : chmoenslabs * chmoeperslab;
+			restored++;
 		}
-		chmoenslabs = chmoeinitnslabs;
-		chmoecap = chmoeinitcap;
-		fprintf(stderr, "gpu_ocl: restored MoE slabs for decode (%d slots = %.2f GiB ring)\n",
-			chmoecap, (double)chmoecap * (double)chmoestride / (1024.0 * 1024.0 * 1024.0));
+		if(restored > 0){
+			fprintf(stderr, "gpu_ocl: restored MoE slabs for decode (%d slots = %.2f GiB ring)\n",
+				chmoecap, (double)chmoecap * (double)chmoestride / (1024.0 * 1024.0 * 1024.0));
+		}
 	}
 	pthread_mutex_unlock(&gpulock);
 }
@@ -10775,12 +10973,13 @@ chvramused(void)
 		tot += chmoeslabbytes[i];
 	for(i = 0; i < MAXCHONKSESS; i++){
 		ChonkSess *cs = &chsess[i];
-		if(cs->capseq > 0){
+		if(cs->capseq > 0)
 			tot += (long long)chcfg.nfull * cs->capseq * chcfg.dsa_dhead * 4;
-			if(!cs->kvhost)
-				tot += (long long)chcfg.nfull * cs->capseq * chcfg.dhead * 4 * 2;
-		}
 	}
+	if(ch_kvstagecap > 0)
+		tot += (long long)ch_kvstagecap * chcfg.dhead * 4 * 2;
+	if(ch_kvnewcap > 0)
+		tot += (long long)ch_kvnewcap * chcfg.dhead * 4 * 2;
 	return tot;
 }
 
