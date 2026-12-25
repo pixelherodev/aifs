@@ -4510,8 +4510,8 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 			}
 			gpuprof.bucket = GPROFATTNCORE;
 			if(gqa == 8 && m->dhead == 256 && kvprec != KVBF16){
-				size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 2UL, (size_t)ngrp * 4UL };
-				size_t xlsz[3] = { 16UL, 2UL, 4UL };
+				size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 4UL, (size_t)ngrp * 4UL };
+				size_t xlsz[3] = { 16UL, 4UL, 4UL };
 				ClArg a[] = {
 					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
 					AMEM(usekc), AMEM(usevc), AMEM(devqsaublk.mem), AMEM(devqsaumask.mem), AMEM(devqsaucnt.mem),
