@@ -516,7 +516,7 @@ threadmain(int argc, char **argv)
 {
 	AI model;
 	AISession session;
-	static char linebuf[262144];
+	static char linebuf[524288];
 	vlong tstart, tload, tinit, tpool, twarm;
 	int first;
 

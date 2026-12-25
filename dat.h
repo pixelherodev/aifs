@@ -270,7 +270,7 @@ struct AI {
 };
 
 #ifndef MOE_CHUNK
-#define MOE_CHUNK 32768
+#define MOE_CHUNK 65536
 #endif
 #ifndef GEMM_CHUNK
 #define GEMM_CHUNK 64
