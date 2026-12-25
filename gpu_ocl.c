@@ -620,7 +620,6 @@ gpufinish(const char *what)
 static int gpuactivesid;
 static unsigned long long gpuseq;
 static void evict_idle_sessions_locked(long long need, int exclude_sid);
-static void demote_kv_locked(long long need, int exclude_sid);
 static void evict_lru_locked(long long need, int exclude_sid);
 static int sessrestorelocked(int sessid);
 static void moecacheshrink(long long need);
@@ -2160,7 +2159,7 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 			long long kvneed = (nfull > 0) ? ((long long)nfull * m->nkvheads * gs->capseq * (long long)(gs->krowb + gs->vrowb)) : 0;
 			long long kvcneed = (nfull > 0) ? ((long long)nfull * m->nkvheads * KVCCAP * (long long)(gs->krowb + gs->vrowb)) : 0;
 			gs->kvresident = 1;
-			if(nfull > 0 && gs->capseq > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16)
+			if(nfull > 0 && m->idxnheads > 0 && gs->kvprec != KVBF16)
 				gs->kvresident = 0;
 			if(!gs->kvresident)
 				need -= (kvneed - kvcneed);
@@ -2595,123 +2594,11 @@ kvcacheinval(GpuSession *gs, int fidx, int sp, int ntok, int comp)
 	}
 }
 
-static int
-demotekv_locked(int sid)
-{
-	GpuModelCfg *m = &gpumodel;
-	GpuSession *gs = &gpusessions[sid - 1];
-	size_t ksz, vsz, cksz, cvsz;
-	unsigned char *hk, *hv;
-	cl_mem ck = NULL, cv = NULL;
-	cl_int err;
-	int comp = (m->idxcompress > 0) ? m->idxcompress : 4;
-
-	if(!gs->used || gs->evicted || !gs->kvresident || gs->kcache == NULL || gs->nfull <= 0)
-		return -1;
-	if(gs->capseq <= KVCCAP || m->idxnheads <= 0 || gs->kvprec == KVBF16)
-		return -1;
-	ksz = (size_t)gs->nfull * (size_t)m->nkvheads * (size_t)gs->capseq * gs->krowb;
-	vsz = (size_t)gs->nfull * (size_t)m->nkvheads * (size_t)gs->capseq * gs->vrowb;
-	cksz = (size_t)gs->nfull * (size_t)m->nkvheads * (size_t)KVCCAP * gs->krowb;
-	cvsz = (size_t)gs->nfull * (size_t)m->nkvheads * (size_t)KVCCAP * gs->vrowb;
-	hk = malloc(ksz);
-	hv = malloc(vsz);
-	if(hk == NULL || hv == NULL){
-		free(hk);
-		free(hv);
-		return -1;
-	}
-	if(clread(gs->kcache, CL_FALSE, 0, ksz, hk, "demotekv readback k") < 0
-	|| clread(gs->vcache, CL_TRUE, 0, vsz, hv, "demotekv readback v") < 0){
-		free(hk);
-		free(hv);
-		return -1;
-	}
-	ck = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, cksz, NULL, &err);
-	if(ck != NULL && err == CL_SUCCESS)
-		cv = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE, cvsz, NULL, &err);
-	if(ck == NULL || cv == NULL || err != CL_SUCCESS || kvcacheinit(gs, (gs->capseq + comp - 1) / comp) < 0){
-		if(ck != NULL) clReleaseMemObject(ck);
-		if(cv != NULL) clReleaseMemObject(cv);
-		free(hk);
-		free(hv);
-		return -1;
-	}
-	{
-		/* Preserve tokens [0..KVCCAP-1] in VRAM so mid-turn demotion at pos<=2048
-		 * stays directly usable on the dense path without a staging push. */
-		size_t nsl = (size_t)gs->nfull * (size_t)m->nkvheads;
-		size_t org[3] = { 0, 0, 0 };
-		size_t kreg[3] = { (size_t)KVCCAP * gs->krowb, nsl, 1 };
-		size_t vreg[3] = { (size_t)KVCCAP * gs->vrowb, nsl, 1 };
-		err = clEnqueueCopyBufferRect(gpuq, gs->kcache, ck, org, org, kreg,
-			(size_t)gs->capseq * gs->krowb, 0, (size_t)KVCCAP * gs->krowb, 0, 0, NULL, NULL);
-		err |= clEnqueueCopyBufferRect(gpuq, gs->vcache, cv, org, org, vreg,
-			(size_t)gs->capseq * gs->vrowb, 0, (size_t)KVCCAP * gs->vrowb, 0, 0, NULL, NULL);
-		if(err != CL_SUCCESS)
-			gpuwarn("demotekv copy prefix", err);
-	}
-	clReleaseMemObject(gs->kcache);
-	clReleaseMemObject(gs->vcache);
-	gs->kcache = ck;
-	gs->vcache = cv;
-	gs->hostkcache = hk;
-	gs->hostvcache = hv;
-	gs->kvresident = 0;
-	gs->vrambytes -= (long long)((ksz + vsz) - (cksz + cvsz));
-	gpuvrambytes -= (long long)((ksz + vsz) - (cksz + cvsz));
-	if((long long)((ksz + vsz) - (cksz + cvsz)) >= MOEREGROWTRIGGER)
-		moeregrow = 1;
-	fprintf(stderr, "gpu_ocl: demoted session %d KV to host DRAM (freed %.2f GiB, %.1f MiB VRAM cache)\n",
-		sid, (double)((ksz + vsz) - (cksz + cvsz)) / (1024.0 * 1024.0 * 1024.0),
-		(double)(cksz + cvsz) / (1024.0 * 1024.0));
-	return 0;
-}
-
-static void
-demote_kv_locked(long long need, int exclude_sid)
-{
-	GpuModelCfg *m = &gpumodel;
-
-	if(m->idxnheads <= 0)
-		return;
-	while(gpuvramtotal > 0 && gpuvrambytes + need > gpuvramlimit()){
-		int best = -1, bestcap = -1, i;
-		unsigned long long bestuse = ~0ULL;
-		for(i = 0; i < MAXGPUSESSIONS; i++){
-			GpuSession *gs = &gpusessions[i];
-			if(!gs->used || gs->evicted || !gs->kvresident || gs->kcache == NULL || gs->nfull <= 0)
-				continue;
-			if((i + 1) == exclude_sid || gs->capseq <= KVCCAP || gs->kvprec == KVBF16)
-				continue;
-			if(gs->capseq > bestcap || (gs->capseq == bestcap && gs->lastuse < bestuse)){
-				bestcap = gs->capseq;
-				bestuse = gs->lastuse;
-				best = i + 1;
-			}
-		}
-		if(best < 0)
-			break;
-		if(demotekv_locked(best) < 0)
-			break;
-	}
-}
-
-/* Set on every session free; the demotion is deferred to the next
- * between-steps sync: gpusessionfree's callers in the server hold
- * srvstate.lk across it, and the victim KV readback is multi-GB and
- * blocking. The consumer self-gates — the demote loop is a no-op when
- * VRAM is already under target. */
-static volatile int gpushavepredemote;
-
 static void
 evict_lru_locked(long long need, int exclude_sid)
 {
-	/* Evict idle sessions first, then demote full-attn KV to DRAM before
-	 * shrinking MoE hot cache slabs (MoE misses are far costlier than
-	 * streaming selected QSA KV blocks over PCIe). */
+	/* Evict idle sessions first before shrinking MoE hot cache slabs. */
 	evict_idle_sessions_locked(need, exclude_sid);
-	demote_kv_locked(need, exclude_sid);
 	moecacheshrink(need);
 }
 
@@ -2880,7 +2767,6 @@ gpusessionfree(int sessid)
 	if(gpuactivesid == sessid)
 		gpuactivesid = 0;
 	memset(gs, 0, sizeof(*gs));
-	gpushavepredemote = 1;
 	pthread_mutex_unlock(&gpulock);
 }
 
@@ -3132,7 +3018,7 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		size_t newstride;
 	} items[6];
 	cl_mem nb[6];
-	int nitems, i, retried = 0;
+	int nitems, i;
 	long long delta, peakneed;
 
 	if(needpos <= oldcap)
@@ -3157,7 +3043,6 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 		}
 	}
 
-retry:
 	nitems = 0;
 	delta = 0;
 	peakneed = 0;
@@ -3184,19 +3069,6 @@ retry:
 		delta += (long long)(items[i].nslice * (items[i].newstride - items[i].oldstride));
 		peakneed += (long long)(items[i].nslice * items[i].newstride);
 	}
-	/* A session born small (capseq=16384) starts kvresident=1; evict_lru_locked
-	 * excludes sessid itself from demote_kv_locked, so growing to 400k+ would
-	 * otherwise wipe the MoE cache and OOM instead of self-demoting to DRAM KV. */
-	if(!retried && gs->kvresident && gs->kcache != NULL && gs->nfull > 0
-	&& newcap > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16
-	&& gpuvramtotal > 0 && gpuvrambytes + peakneed > gpuvramlimit()){
-		evict_idle_sessions_locked(peakneed, sessid);
-		demote_kv_locked(peakneed, sessid);
-		if(gpuvrambytes + peakneed > gpuvramlimit() && demotekv_locked(sessid) == 0){
-			retried = 1;
-			goto retry;
-		}
-	}
 	/* All new buffers are allocated before any old buffer is released so the
 	 * swap stays atomic; evict for peakneed (full new size), not delta. */
 	if(peakneed > 0)
@@ -3210,20 +3082,6 @@ retry:
 		size_t newsz = items[i].nslice * items[i].newstride;
 		nb[i] = clbufalloc_retry(CL_MEM_READ_WRITE, newsz, NULL, sessid, &err);
 		if(nb[i] == NULL){
-			if(!retried && gs->kvresident && gs->kcache != NULL && gs->nfull > 0
-			&& newcap > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16){
-				int j;
-				for(j = 0; j < nitems; j++){
-					if(nb[j] != NULL){
-						clReleaseMemObject(nb[j]);
-						nb[j] = NULL;
-					}
-				}
-				if(demotekv_locked(sessid) == 0){
-					retried = 1;
-					goto retry;
-				}
-			}
 			gpuwarn("gpusessionensurecap clCreateBuffer", err);
 			goto fail;
 		}
@@ -5996,8 +5854,6 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 				long long cap = gpuvramlimit() - gpuvrambytes - MOEKVHEADROOM;
 				if(cap < (long long)slabsz && gpuactivesid > 0){
 					evict_idle_sessions_locked((long long)slabsz + MOEKVHEADROOM, gpuactivesid);
-					/* Safe to demote gpuactivesid here: moeslaballoc runs only in gpumoepromesync between steps. */
-					demote_kv_locked((long long)slabsz + MOEKVHEADROOM, 0);
 					cap = gpuvramlimit() - gpuvrambytes - MOEKVHEADROOM;
 				}
 				if(cap < (long long)aligned || cap < 64LL * 1024 * 1024)
@@ -6567,17 +6423,6 @@ gpumoepromesync(int isprefill, int interleave)
 	MoePromItem *plan;
 	struct timespec ts0, ts1;
 
-	if(gpushavepredemote){
-		gpushavepredemote = 0;
-		/* Between steps nothing is decoding and gpulock is the only lock
-		 * held, so the victim KV readback stalls no scheduler state. The
-		 * need is 10% of total VRAM so demote_kv_locked stops once usage
-		 * is back under MAXUSAGE-10%, leaving headroom for the next step's
-		 * capacity doubling instead of a reactive mid-forward demote. */
-		pthread_mutex_lock(&gpulock);
-		demote_kv_locked((gpuvramtotal * 10) / 100, 0);
-		pthread_mutex_unlock(&gpulock);
-	}
 	if(!gpumoecacheactive())
 		return;
 	if(isprefill){
