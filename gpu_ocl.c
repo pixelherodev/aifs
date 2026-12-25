@@ -6366,19 +6366,20 @@ launchew13swkind(cl_kernel k, const char *name, int kind, int ntok1, int nsb, in
 }
 
 static void
-launchew13kind(cl_kernel k, const char *name, int kind, int ntok1, int outstride, int nrg, int cols, int nhot)
+launchew13kind(cl_kernel k, const char *name, int kind, int ntok1, int outstride, int nrg, int cols, int nhot, cl_mem coldslab)
 {
 	size_t gsz[3] = { (size_t)((nrg + 3) / 4) * 16, 4 * (size_t)nhot, 2 };
 	size_t lsz[3] = { 16, 4, 1 };
 	cl_mem xbuf = ntok1 ? scratchx.mem : devhotxq8.mem;
-	cl_mem s0 = moeslabs[0] ? moeslabs[0] : buf_dummy;
-	cl_mem s1 = moeslabs[1] ? moeslabs[1] : buf_dummy;
-	cl_mem s2 = moeslabs[2] ? moeslabs[2] : buf_dummy;
-	cl_mem s3 = moeslabs[3] ? moeslabs[3] : buf_dummy;
-	cl_mem s4 = moeslabs[4] ? moeslabs[4] : buf_dummy;
-	cl_mem s5 = moeslabs[5] ? moeslabs[5] : buf_dummy;
-	cl_mem s6 = moeslabs[6] ? moeslabs[6] : buf_dummy;
-	cl_mem s7 = moeslabs[7] ? moeslabs[7] : buf_dummy;
+	cl_mem dm = buf_dummy;
+	cl_mem s0 = coldslab ? coldslab : (moeslabs[0] ? moeslabs[0] : dm);
+	cl_mem s1 = coldslab ? dm : (moeslabs[1] ? moeslabs[1] : dm);
+	cl_mem s2 = coldslab ? dm : (moeslabs[2] ? moeslabs[2] : dm);
+	cl_mem s3 = coldslab ? dm : (moeslabs[3] ? moeslabs[3] : dm);
+	cl_mem s4 = coldslab ? dm : (moeslabs[4] ? moeslabs[4] : dm);
+	cl_mem s5 = coldslab ? dm : (moeslabs[5] ? moeslabs[5] : dm);
+	cl_mem s6 = coldslab ? dm : (moeslabs[6] ? moeslabs[6] : dm);
+	cl_mem s7 = coldslab ? dm : (moeslabs[7] ? moeslabs[7] : dm);
 
 	if(kind == GPU_Q4_K128){
 		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(xbuf), AINT(ntok1), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(s1), AMEM(s2), AMEM(s3), AMEM(s4), AMEM(s5), AMEM(s6), AMEM(s7), AMEM(buf_q4pair), AMEM(buf_log5e8) };
@@ -6393,18 +6394,19 @@ launchew13kind(cl_kernel k, const char *name, int kind, int ntok1, int outstride
 }
 
 static void
-launchew2kind(cl_kernel k, const char *name, int kind, int outstride, int nrg, int cols, int nhot)
+launchew2kind(cl_kernel k, const char *name, int kind, int outstride, int nrg, int cols, int nhot, cl_mem coldslab)
 {
 	size_t gsz[3] = { (size_t)((nrg + 3) / 4) * 16, 4, (size_t)nhot };
 	size_t lsz[3] = { 16, 4, 1 };
-	cl_mem s0 = moeslabs[0] ? moeslabs[0] : buf_dummy;
-	cl_mem s1 = moeslabs[1] ? moeslabs[1] : buf_dummy;
-	cl_mem s2 = moeslabs[2] ? moeslabs[2] : buf_dummy;
-	cl_mem s3 = moeslabs[3] ? moeslabs[3] : buf_dummy;
-	cl_mem s4 = moeslabs[4] ? moeslabs[4] : buf_dummy;
-	cl_mem s5 = moeslabs[5] ? moeslabs[5] : buf_dummy;
-	cl_mem s6 = moeslabs[6] ? moeslabs[6] : buf_dummy;
-	cl_mem s7 = moeslabs[7] ? moeslabs[7] : buf_dummy;
+	cl_mem dm = buf_dummy;
+	cl_mem s0 = coldslab ? coldslab : (moeslabs[0] ? moeslabs[0] : dm);
+	cl_mem s1 = coldslab ? dm : (moeslabs[1] ? moeslabs[1] : dm);
+	cl_mem s2 = coldslab ? dm : (moeslabs[2] ? moeslabs[2] : dm);
+	cl_mem s3 = coldslab ? dm : (moeslabs[3] ? moeslabs[3] : dm);
+	cl_mem s4 = coldslab ? dm : (moeslabs[4] ? moeslabs[4] : dm);
+	cl_mem s5 = coldslab ? dm : (moeslabs[5] ? moeslabs[5] : dm);
+	cl_mem s6 = coldslab ? dm : (moeslabs[6] ? moeslabs[6] : dm);
+	cl_mem s7 = coldslab ? dm : (moeslabs[7] ? moeslabs[7] : dm);
 
 	if(kind == GPU_Q4_K128){
 		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(s1), AMEM(s2), AMEM(s3), AMEM(s4), AMEM(s5), AMEM(s6), AMEM(s7), AMEM(buf_q4pair), AMEM(buf_log5e8) };
@@ -6568,13 +6570,13 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 			launchew13swkind(kgrq8ew13sw, "groupedq8ew13sw", GPU_Q8_K64, ntok == 1, nsb, dmodel, njobs);
 	} else {
 		if(mask13 & (1 << GPU_Z7_K128))
-			launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, ntok == 1, moedff, nrg13, dmodel, njobs);
+			launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, ntok == 1, moedff, nrg13, dmodel, njobs, NULL);
 		if(mask13 & (1 << GPU_D2_5H_K64))
-			launchew13kind(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, ntok == 1, moedff, nrg13, dmodel, njobs);
+			launchew13kind(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, ntok == 1, moedff, nrg13, dmodel, njobs, NULL);
 		if(mask13 & (1 << GPU_Q4_K128))
-			launchew13kind(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, ntok == 1, moedff, nrg13, dmodel, njobs);
+			launchew13kind(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, ntok == 1, moedff, nrg13, dmodel, njobs, NULL);
 		if(mask13 & (1 << GPU_Q8_K64))
-			launchew13kind(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, ntok == 1, moedff, nrg13, dmodel, njobs);
+			launchew13kind(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, ntok == 1, moedff, nrg13, dmodel, njobs, NULL);
 
 		{
 			size_t sgsz[2] = { (size_t)nsb * 32, (size_t)tottoks };
@@ -6586,13 +6588,13 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 
 	gpuprof.bucket = GPROFMOEEW2;
 	if(mask2 & (1 << GPU_Z7_K128))
-		launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, njobs);
+		launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, njobs, NULL);
 	if(mask2 & (1 << GPU_D2_5H_K64))
-		launchew2kind(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, njobs);
+		launchew2kind(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, njobs, NULL);
 	if(mask2 & (1 << GPU_Q4_K128))
-		launchew2kind(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, njobs);
+		launchew2kind(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, njobs, NULL);
 	if(mask2 & (1 << GPU_Q8_K64))
-		launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, njobs);
+		launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, njobs, NULL);
 
 	if(commit){
 		size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
@@ -7248,7 +7250,7 @@ static int *ch_selhost, *ch_kvremap, *ch_kvuniq;
 static int ch_kvremapcap, ch_kvuniqcap;
 static cl_kernel chk_rht32_q8_b, chk_gemm_q8k64, chk_gemm_q8k64_s, chk_gemm_bf16, chk_gemm_bf16_s, chk_gemm_f32;
 static cl_kernel chk_wr_init_b, chk_wr_read_rms_b, chk_wr_write_b, chk_rmsnorm_b;
-static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_chunk_prep, chk_gdp_chunk_state, chk_gdp_onorm_pf, chk_layernorm_b, chk_dsa_score_off, chk_attn_off, chk_attn_pf;
+static cl_kernel chk_conv1d_qkv_pf, chk_gdp_pf, chk_gdp_chunk_prep, chk_gdp_chunk_state, chk_gdp_onorm_pf, chk_layernorm_b, chk_attn_pf;
 static cl_kernel chk_dsa_score_pf, chk_dsa_topk_pf, chk_attn_sparse_pf;
 static int chready;
 
@@ -7409,8 +7411,6 @@ chbuildprog(void)
 	CHK(chk_gdp_chunk_state, "ch_gdp_chunk_state");
 	CHK(chk_gdp_onorm_pf, "ch_gdp_onorm_pf");
 	CHK(chk_layernorm_b, "ch_layernorm_b");
-	CHK(chk_dsa_score_off, "ch_dsa_score_off");
-	CHK(chk_attn_off, "ch_attn_step_off");
 	CHK(chk_attn_pf, "ch_attn_pf");
 	CHK(chk_dsa_score_pf, "ch_dsa_score_pf");
 	CHK(chk_dsa_topk_pf, "ch_dsa_topk_pf");
@@ -10063,45 +10063,6 @@ qwenpfdmacopy(unsigned char *dst, int e0, int e1, void *arg)
 	}
 }
 
-static void
-launchew13slab(cl_kernel k, const char *name, int kind, int ntok1, int outstride, int nrg, int cols, int nhot, cl_mem s0)
-{
-	size_t gsz[3] = { (size_t)((nrg + 3) / 4) * 16, 4 * (size_t)nhot, 2 };
-	size_t lsz[3] = { 16, 4, 1 };
-	cl_mem xbuf = ntok1 ? scratchx.mem : devhotxq8.mem;
-	cl_mem dm = buf_dummy;
-
-	if(kind == GPU_Q4_K128){
-		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(xbuf), AINT(ntok1), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(buf_q4pair), AMEM(buf_log5e8) };
-		cllaunch(k, name, 3, gsz, lsz, a, 18, NULL);
-	} else if(kind == GPU_Z7_K128 || kind == GPU_D2_5H_K64){
-		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(xbuf), AINT(ntok1), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(buf_log5e8) };
-		cllaunch(k, name, 3, gsz, lsz, a, 17, NULL);
-	} else {
-		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(xbuf), AINT(ntok1), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
-		cllaunch(k, name, 3, gsz, lsz, a, 16, NULL);
-	}
-}
-
-static void
-launchew2slab(cl_kernel k, const char *name, int kind, int outstride, int nrg, int cols, int nhot, cl_mem s0)
-{
-	size_t gsz[3] = { (size_t)((nrg + 3) / 4) * 16, 4, (size_t)nhot };
-	size_t lsz[3] = { 16, 4, 1 };
-	cl_mem dm = buf_dummy;
-
-	if(kind == GPU_Q4_K128){
-		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(buf_q4pair), AMEM(buf_log5e8) };
-		cllaunch(k, name, 3, gsz, lsz, a, 16, NULL);
-	} else if(kind == GPU_Z7_K128 || kind == GPU_D2_5H_K64){
-		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(buf_log5e8) };
-		cllaunch(k, name, 3, gsz, lsz, a, 15, NULL);
-	} else {
-		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(outstride), AINT(nrg), AINT(cols), AMEM(s0), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
-		cllaunch(k, name, 3, gsz, lsz, a, 14, NULL);
-	}
-}
-
 static cl_mem pf_coldslab[2];
 static size_t pf_coldslabsz;
 static DevBuf devcoldmoe;
@@ -10335,13 +10296,13 @@ gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride,
 
 		gpuprof.bucket = GPROFMOEEW13;
 		if(mask13 & (1 << GPU_Z7_K128))
-			launchew13slab(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
+			launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
 		if(mask13 & (1 << GPU_D2_5H_K64))
-			launchew13slab(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
+			launchew13kind(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
 		if(mask13 & (1 << GPU_Q4_K128))
-			launchew13slab(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
+			launchew13kind(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
 		if(mask13 & (1 << GPU_Q8_K64))
-			launchew13slab(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
+			launchew13kind(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
 		{
 			size_t sgsz[2] = { (size_t)nsb * 32, (size_t)tottoks };
 			size_t slsz[2] = { 32, 1 };
@@ -10351,13 +10312,13 @@ gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride,
 
 		gpuprof.bucket = GPROFMOEEW2;
 		if(mask2 & (1 << GPU_Z7_K128))
-			launchew2slab(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
+			launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
 		if(mask2 & (1 << GPU_D2_5H_K64))
-			launchew2slab(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
+			launchew2kind(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
 		if(mask2 & (1 << GPU_Q4_K128))
-			launchew2slab(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
+			launchew2kind(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
 		if(mask2 & (1 << GPU_Q8_K64))
-			launchew2slab(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
+			launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
 
 		{
 			size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
