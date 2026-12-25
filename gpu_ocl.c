@@ -8653,7 +8653,6 @@ gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1pt
 				ChMoeBatch mb;
 				size_t l1[2] = { 128, 1 }, g1[2];
 				size_t l2 = 128, g2 = (size_t)((chmoelat + 7) >> 3) * 128;
-				cl_int err;
 				int k;
 				if(nh > 16) nh = 16;
 				memset(&mb, 0, sizeof(mb));
@@ -8663,27 +8662,18 @@ gpuchonkmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **w1pt
 				}
 				g1[0] = (size_t)((chmoedff + 7) >> 3) * 128;
 				g1[1] = (size_t)nh;
-				err = clSetKernelArg(chk_moe_w1_relu2, 0, sizeof(cl_mem), &ch_meh);
-				err |= clSetKernelArg(chk_moe_w1_relu2, 1, sizeof(cl_mem), &chmoeslabs[si]);
-				err |= clSetKernelArg(chk_moe_w1_relu2, 2, sizeof(mb), &mb);
-				err |= clSetKernelArg(chk_moe_w1_relu2, 3, sizeof(cl_mem), &ch_mlatx);
-				err |= clSetKernelArg(chk_moe_w1_relu2, 4, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_moe_w1_relu2, 5, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_w1_relu2, 6, sizeof(float), &chcfg.sqreluclamp);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_MOE_W1, chk_moe_w1_relu2, 2, g1, l1);
-				if(err != CL_SUCCESS) gpuwarn("chk_moe_w1_relu2", err);
-				err = clSetKernelArg(chk_moe_w2_sum, 0, sizeof(cl_mem), &ch_mlatsum_gpu);
-				err |= clSetKernelArg(chk_moe_w2_sum, 1, sizeof(cl_mem), &chmoeslabs[si]);
-				err |= clSetKernelArg(chk_moe_w2_sum, 2, sizeof(mb), &mb);
-				err |= clSetKernelArg(chk_moe_w2_sum, 3, sizeof(cl_mem), &ch_meh);
-				err |= clSetKernelArg(chk_moe_w2_sum, 4, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_w2_sum, 5, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_moe_w2_sum, 6, sizeof(int), &nh);
-				err |= clSetKernelArg(chk_moe_w2_sum, 7, sizeof(cl_ulong), &w1b);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_MOE_W2, chk_moe_w2_sum, 1, &g2, &l2);
-				if(err != CL_SUCCESS) gpuwarn("chk_moe_w2_sum", err);
+				{
+					ClArg w1a[] = {
+						AMEM(ch_meh), AMEM(chmoeslabs[si]), { sizeof(mb), &mb },
+						AMEM(ch_mlatx), AINT(chmoedff), AINT(chmoelat), AFLT(chcfg.sqreluclamp),
+					};
+					ClArg w2a[] = {
+						AMEM(ch_mlatsum_gpu), AMEM(chmoeslabs[si]), { sizeof(mb), &mb },
+						AMEM(ch_meh), AINT(chmoelat), AINT(chmoedff), AINT(nh), AU64(w1b),
+					};
+					chlaunch(CHP_MOE_W1, chk_moe_w1_relu2, "chk_moe_w1_relu2", 2, g1, l1, w1a, 7);
+					chlaunch(CHP_MOE_W2, chk_moe_w2_sum, "chk_moe_w2_sum", 1, &g2, &l2, w2a, 8);
+				}
 				off0 += nh;
 			}
 		}
@@ -8788,20 +8778,13 @@ gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **
 	}
 	clEnqueueFillBuffer(gpuq, ch_mlatsum_gpu, &z, 4, 0, (size_t)chmoelat * 4, 0, NULL, NULL);
 	if(anyhot){
-		cl_int err;
 		size_t rl = 256, rg = 256;
 		int zero = 0;
 		/* Pre-rotate latx (768) once for all routed experts! */
-		err = clSetKernelArg(chk_rhtfwd_lamq, 0, sizeof(cl_mem), &ch_lamq_xrot);
-		err |= clSetKernelArg(chk_rhtfwd_lamq, 1, sizeof(cl_mem), &mlatx);
-		err |= clSetKernelArg(chk_rhtfwd_lamq, 2, sizeof(cl_mem), &ch_lamq_s768);
-		err |= clSetKernelArg(chk_rhtfwd_lamq, 3, sizeof(cl_mem), &ch_lamq_paley12);
-		err |= clSetKernelArg(chk_rhtfwd_lamq, 4, sizeof(int), &chmoelat);
-		err |= clSetKernelArg(chk_rhtfwd_lamq, 5, sizeof(int), &zero);
-		err |= clSetKernelArg(chk_rhtfwd_lamq, 6, sizeof(int), &zero);
-		if(err == CL_SUCCESS)
-			err = chenqprof(CHP_RHT, chk_rhtfwd_lamq, 1, &rg, &rl);
-		if(err != CL_SUCCESS) gpuwarn("lamq rht latx", err);
+		{
+			ClArg ra[] = { AMEM(ch_lamq_xrot), AMEM(mlatx), AMEM(ch_lamq_s768), AMEM(ch_lamq_paley12), AINT(chmoelat), AINT(zero), AINT(zero) };
+			chlaunch(CHP_RHT, chk_rhtfwd_lamq, "lamq rht latx", 1, &rg, &rl, ra, 7);
+		}
 
 		for(si = 0; si < chmoenslabs; si++){
 			int off0 = 0;
@@ -8835,50 +8818,23 @@ gpuchonklamqmoerun(int sessid, int layer, int *sel, float *wt, int topk, void **
 				clEnqueueWriteBuffer(gpuq, ch_lamq_wtbuf, CL_FALSE, (size_t)sloff * sizeof(float), (size_t)nh * sizeof(float), wt_ring[rslot], 0, NULL, NULL);
 				g1[0] = (size_t)((chmoedff + 15) >> 4) * 256;
 				g1[1] = (size_t)nh;
-				err = clSetKernelArg(chk_moe_rtr_w1_relu2, 0, sizeof(cl_mem), &ch_meh);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 1, sizeof(cl_mem), &chmoeslabs[si]);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 2, sizeof(cl_mem), &ch_lamq_slbuf);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 3, sizeof(cl_mem), &ch_lamq_slotrate_gpu);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 4, sizeof(cl_mem), &ch_lamq_xrot);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 5, sizeof(cl_mem), &ch_lamq_cbrtr);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 6, sizeof(cl_ulong), &stride);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 7, sizeof(int), &slotbase);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 8, sizeof(int), &sloff);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 9, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 10, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_rtr_w1_relu2, 11, sizeof(float), &chcfg.sqreluclamp);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_MOE_W1, chk_moe_rtr_w1_relu2, 2, g1, l1);
-				if(err != CL_SUCCESS) gpuwarn("lamq rtr w1", err);
-				/* Rotate all nh active expert hidden vectors (4096) in parallel in ONE launch. */
-				err = clSetKernelArg(chk_rhtfwd_lamq, 0, sizeof(cl_mem), &ch_lamq_ehrot);
-				err |= clSetKernelArg(chk_rhtfwd_lamq, 1, sizeof(cl_mem), &ch_meh);
-				err |= clSetKernelArg(chk_rhtfwd_lamq, 2, sizeof(cl_mem), &ch_lamq_s4096);
-				err |= clSetKernelArg(chk_rhtfwd_lamq, 3, sizeof(cl_mem), &ch_lamq_paley12);
-				err |= clSetKernelArg(chk_rhtfwd_lamq, 4, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_rhtfwd_lamq, 5, sizeof(int), &zero);
-				err |= clSetKernelArg(chk_rhtfwd_lamq, 6, sizeof(int), &zero);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_RHT, chk_rhtfwd_lamq, 1, &rhtg, &rl);
-				if(err != CL_SUCCESS) gpuwarn("lamq rht eh", err);
-
-				err = clSetKernelArg(chk_moe_rtr_w2_sum, 0, sizeof(cl_mem), &ch_mlatsum_gpu);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 1, sizeof(cl_mem), &chmoeslabs[si]);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 2, sizeof(cl_mem), &ch_lamq_slbuf);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 3, sizeof(cl_mem), &ch_lamq_slotrate_gpu);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 4, sizeof(cl_mem), &ch_lamq_wtbuf);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 5, sizeof(cl_mem), &ch_lamq_ehrot);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 6, sizeof(cl_mem), &ch_lamq_cbrtr);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 7, sizeof(cl_ulong), &stride);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 8, sizeof(cl_ulong), &w2off);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 9, sizeof(int), &slotbase);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 10, sizeof(int), &sloff);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 11, sizeof(int), &nh);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 12, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_rtr_w2_sum, 13, sizeof(int), &chmoedff);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_MOE_W2, chk_moe_rtr_w2_sum, 1, &g2, &l2);
-				if(err != CL_SUCCESS) gpuwarn("lamq rtr w2", err);
+				{
+					ClArg w1a[] = {
+						AMEM(ch_meh), AMEM(chmoeslabs[si]), AMEM(ch_lamq_slbuf), AMEM(ch_lamq_slotrate_gpu),
+						AMEM(ch_lamq_xrot), AMEM(ch_lamq_cbrtr), AU64(stride), AINT(slotbase), AINT(sloff),
+						AINT(chmoedff), AINT(chmoelat), AFLT(chcfg.sqreluclamp),
+					};
+					ClArg ra[] = { AMEM(ch_lamq_ehrot), AMEM(ch_meh), AMEM(ch_lamq_s4096), AMEM(ch_lamq_paley12), AINT(chmoedff), AINT(zero), AINT(zero) };
+					ClArg w2a[] = {
+						AMEM(ch_mlatsum_gpu), AMEM(chmoeslabs[si]), AMEM(ch_lamq_slbuf), AMEM(ch_lamq_slotrate_gpu),
+						AMEM(ch_lamq_wtbuf), AMEM(ch_lamq_ehrot), AMEM(ch_lamq_cbrtr), AU64(stride), AU64(w2off),
+						AINT(slotbase), AINT(sloff), AINT(nh), AINT(chmoelat), AINT(chmoedff),
+					};
+					chlaunch(CHP_MOE_W1, chk_moe_rtr_w1_relu2, "lamq rtr w1", 2, g1, l1, w1a, 12);
+					/* Rotate all nh active expert hidden vectors (4096) in parallel in ONE launch. */
+					chlaunch(CHP_RHT, chk_rhtfwd_lamq, "lamq rht eh", 1, &rhtg, &rl, ra, 7);
+					chlaunch(CHP_MOE_W2, chk_moe_rtr_w2_sum, "lamq rtr w2", 1, &g2, &l2, w2a, 14);
+				}
 				off0 += nh;
 			}
 		}
@@ -9017,7 +8973,6 @@ gpuchonkmoepost(int sessid, int layer, float *latsum)
 	ChonkSess *cs;
 	GpuChonkLayerCfg *lc;
 	size_t gsz = (size_t)chcfg.dmodel;
-	cl_int err;
 
 	if(!chready || sessid < 0 || sessid >= MAXCHONKSESS || layer < 0 || layer >= chcfg.nlayers)
 		return;
@@ -9028,21 +8983,15 @@ gpuchonkmoepost(int sessid, int layer, float *latsum)
 	ch_xrht_src = NULL;
 	if(chmoecap > 0){
 		size_t lgsz = (size_t)chcfg.moe_lat;
-		err = clSetKernelArg(chk_vec_add, 0, sizeof(cl_mem), &ch_mlatsum);
-		err |= clSetKernelArg(chk_vec_add, 1, sizeof(cl_mem), &ch_mlatsum_gpu);
-		err |= clSetKernelArg(chk_vec_add, 2, sizeof(int), &chcfg.moe_lat);
-		if(err == CL_SUCCESS)
-			err = clEnqueueNDRangeKernel(gpuq, chk_vec_add, 1, NULL, &lgsz, NULL, 0, NULL, NULL);
-		if(err != CL_SUCCESS) gpuwarn("chk_vec_add moe", err);
+		ClArg la[] = { AMEM(ch_mlatsum), AMEM(ch_mlatsum_gpu), AINT(chcfg.moe_lat) };
+		chlaunch(-1, chk_vec_add, "chk_vec_add moe", 1, &lgsz, NULL, la, 3);
 	}
 	chrmsnorm(ch_mlatsum, ch_mlatsum, lc->lat_norm, chcfg.moe_lat, chcfg.rmsnormeps);
 	chgemv(ch_u, lc->lat_up, ch_mlatsum, chcfg.dmodel, chcfg.moe_lat);
-	err = clSetKernelArg(chk_vec_add, 0, sizeof(cl_mem), &ch_u);
-	err |= clSetKernelArg(chk_vec_add, 1, sizeof(cl_mem), &ch_mtmp);
-	err |= clSetKernelArg(chk_vec_add, 2, sizeof(int), &chcfg.dmodel);
-	if(err == CL_SUCCESS)
-		err = clEnqueueNDRangeKernel(gpuq, chk_vec_add, 1, NULL, &gsz, NULL, 0, NULL, NULL);
-	if(err != CL_SUCCESS) gpuwarn("chk_vec_add", err);
+	{
+		ClArg ua[] = { AMEM(ch_u), AMEM(ch_mtmp), AINT(chcfg.dmodel) };
+		chlaunch(-1, chk_vec_add, "chk_vec_add", 1, &gsz, NULL, ua, 3);
+	}
 	chwrwrite(cs->wrstreams, ch_u, lc->wr_fwrite, lc->wr_fretain, chcfg.nres, chcfg.dmodel);
 	pthread_mutex_unlock(&gpulock);
 }
@@ -11607,7 +11556,6 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 				ChMoeDBatch mb;
 				size_t l1[2] = { 128, 1 }, g1[2];
 				size_t l2 = 128, g2 = (size_t)((chmoelat + 7) >> 3) * 128;
-				cl_int err;
 				int k;
 				if(nh > 16) nh = 16;
 				memset(&mb, 0, sizeof(mb));
@@ -11621,28 +11569,18 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 				}
 				g1[0] = (size_t)((chmoedff + 7) >> 3) * 128;
 				g1[1] = (size_t)nh;
-				err = clSetKernelArg(chk_moe_w1_relu2_d, 0, sizeof(cl_mem), &ch_ver_meh);
-				err |= clSetKernelArg(chk_moe_w1_relu2_d, 1, sizeof(cl_mem), &chmoeslabs[si]);
-				err |= clSetKernelArg(chk_moe_w1_relu2_d, 2, sizeof(mb), &mb);
-				err |= clSetKernelArg(chk_moe_w1_relu2_d, 3, sizeof(cl_mem), &chp_mlatx);
-				err |= clSetKernelArg(chk_moe_w1_relu2_d, 4, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_moe_w1_relu2_d, 5, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_w1_relu2_d, 6, sizeof(float), &chcfg.sqreluclamp);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_MOE_W1, chk_moe_w1_relu2_d, 2, g1, l1);
-				if(err != CL_SUCCESS) gpuwarn("chk_moe_w1_relu2_d", err);
-				err = clSetKernelArg(chk_moe_w2_sum_d, 0, sizeof(cl_mem), &ch_ver_hotsum);
-				err |= clSetKernelArg(chk_moe_w2_sum_d, 1, sizeof(cl_mem), &chmoeslabs[si]);
-				err |= clSetKernelArg(chk_moe_w2_sum_d, 2, sizeof(mb), &mb);
-				err |= clSetKernelArg(chk_moe_w2_sum_d, 3, sizeof(cl_mem), &ch_ver_meh);
-				err |= clSetKernelArg(chk_moe_w2_sum_d, 4, sizeof(int), &chmoelat);
-				err |= clSetKernelArg(chk_moe_w2_sum_d, 5, sizeof(int), &chmoedff);
-				err |= clSetKernelArg(chk_moe_w2_sum_d, 6, sizeof(int), &nh);
-				err |= clSetKernelArg(chk_moe_w2_sum_d, 7, sizeof(int), &nt);
-				err |= clSetKernelArg(chk_moe_w2_sum_d, 8, sizeof(cl_ulong), &w1b);
-				if(err == CL_SUCCESS)
-					err = chenqprof(CHP_MOE_W2, chk_moe_w2_sum_d, 1, &g2, &l2);
-				if(err != CL_SUCCESS) gpuwarn("chk_moe_w2_sum_d", err);
+				{
+					ClArg w1a[] = {
+						AMEM(ch_ver_meh), AMEM(chmoeslabs[si]), { sizeof(mb), &mb },
+						AMEM(chp_mlatx), AINT(chmoedff), AINT(chmoelat), AFLT(chcfg.sqreluclamp),
+					};
+					ClArg w2a[] = {
+						AMEM(ch_ver_hotsum), AMEM(chmoeslabs[si]), { sizeof(mb), &mb },
+						AMEM(ch_ver_meh), AINT(chmoelat), AINT(chmoedff), AINT(nh), AINT(nt), AU64(w1b),
+					};
+					chlaunch(CHP_MOE_W1, chk_moe_w1_relu2_d, "chk_moe_w1_relu2_d", 2, g1, l1, w1a, 7);
+					chlaunch(CHP_MOE_W2, chk_moe_w2_sum_d, "chk_moe_w2_sum_d", 1, &g2, &l2, w2a, 9);
+				}
 				off0 += nh;
 			}
 		}
