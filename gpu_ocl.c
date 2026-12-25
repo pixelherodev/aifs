@@ -148,6 +148,7 @@ static cl_kernel kq8hcinjt8xmx;
 static cl_kernel kmoegatef32t16;
 static cl_kernel kmoepftopk, kmoepfmeta, kmoepfscatter;
 static cl_kernel kgrq4ew13t32, kgrq4ew2t32;
+static cl_kernel kgrq8ew13t32, kgrq8ew2t32;
 static cl_kernel kgemvf32abt16;
 static cl_kernel kq8pairskt1;
 static cl_kernel kq8pairskt8xmx;
@@ -895,6 +896,8 @@ initkernels(void)
 		{ &kmoepfscatter,            "moepfscatter", 0 },
 		{ &kgrq4ew13t32,             "groupedq4ew13t32", 0 },
 		{ &kgrq4ew2t32,              "groupedq4ew2t32", 0 },
+		{ &kgrq8ew13t32,             "groupedq8ew13t32", 0 },
+		{ &kgrq8ew2t32,              "groupedq8ew2t32", 0 },
 		{ &kgemvf32abt16,            "gemvf32abt16", 0 },
 		{ &kq8pairskt1,              "q8pairskt1", 0 },
 		{ &kq8pairskt8xmx,           "q8pairskt8xmx", 0 },
@@ -10509,7 +10512,8 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		}
 	}
 	int useq4t32 = (mask13 == (1 << GPU_Q4_K128) && mask2 == (1 << GPU_Q4_K128));
-	int jchunk = useq4t32 ? 32 : 16;
+	int useq8t32 = (mask13 == (1 << GPU_Q8_K64) && mask2 == (1 << GPU_Q8_K64));
+	int jchunk = (useq4t32 || useq8t32) ? 32 : 16;
 	maxjobs = (tottoks / jchunk) + ne;
 	if(maxjobs > MOEMAXJOBS){
 		pthread_mutex_unlock(&gpulock);
@@ -10577,6 +10581,8 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	gpuprof.bucket = GPROFMOEEW13;
 	if(useq4t32){
 		launchew13kind(kgrq4ew13t32, "grouped_q4_ew13_t32", GPU_Q4_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
+	} else if(useq8t32){
+		launchew13kind(kgrq8ew13t32, "grouped_q8_ew13_t32", GPU_Q8_K64, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
 	} else {
 		if(mask13 & (1 << GPU_Z7_K128))
 			launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
@@ -10597,6 +10603,8 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	gpuprof.bucket = GPROFMOEEW2;
 	if(useq4t32){
 		launchew2kind(kgrq4ew2t32, "grouped_q4_ew2_t32", GPU_Q4_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
+	} else if(useq8t32){
+		launchew2kind(kgrq8ew2t32, "grouped_q8_ew2_t32", GPU_Q8_K64, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
 	} else {
 		if(mask2 & (1 << GPU_Z7_K128))
 			launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
