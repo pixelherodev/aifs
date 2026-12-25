@@ -10331,7 +10331,7 @@ static void
 gpumoepfdmarun(int slotbuf, int layer)
 {
 	int e, e1, ri = 0, ne = moecache.nexperts;
-	size_t off = 0, ringsz = 16ULL << 20;
+	size_t off = 0, ringsz = 64ULL << 20;
 	QwenPfLayerCtx cctx;
 	cl_int err = CL_SUCCESS;
 	int dbg = (getenv("AIGPU_PF_DBG") != NULL);
