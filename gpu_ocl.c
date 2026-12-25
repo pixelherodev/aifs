@@ -572,7 +572,35 @@ static struct {
 	unsigned char prevsid;
 	int prevbkt;
 	int haveprev;
+	const char *kname[GPROFCAP];
 } gpuprof;
+
+static struct {
+	const char *name;
+	unsigned long long ns;
+	unsigned long long calls;
+} gprofk[64];
+static int ngprofk;
+
+static void
+gprofkadd(const char *name, unsigned long long ns)
+{
+	int i;
+	if(name == NULL) return;
+	for(i = 0; i < ngprofk; i++){
+		if(gprofk[i].name == name){
+			gprofk[i].ns += ns;
+			gprofk[i].calls++;
+			return;
+		}
+	}
+	if(ngprofk < 64){
+		gprofk[ngprofk].name = name;
+		gprofk[ngprofk].ns = ns;
+		gprofk[ngprofk].calls = 1;
+		ngprofk++;
+	}
+}
 
 static void
 gpuprofdrain(int waitall)
@@ -596,6 +624,8 @@ gpuprofdrain(int waitall)
 				int s = gpuprof.sid[idx];
 				gpuprof.hwns[b] += (unsigned long long)(t1 - t0);
 				gpuprof.calls[b]++;
+				if(getenv("AIGPU_PROF_K") != NULL)
+					gprofkadd(gpuprof.kname[idx], (unsigned long long)(t1 - t0));
 				if(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_SUBMIT, sizeof(ts), &ts, NULL) == CL_SUCCESS && t0 >= ts)
 					gpuprof.waitns[b] += (unsigned long long)(t0 - ts);
 				/* Each ring slot carries its step tag (set at push). A gap is
@@ -639,6 +669,7 @@ gpuprofpush(cl_event ev, int bucket)
 	gpuprof.ev[gpuprof.head] = ev;
 	gpuprof.bkt[gpuprof.head] = (unsigned char)bucket;
 	gpuprof.sid[gpuprof.head] = (unsigned char)(gpuprof.nsteps & 0xFF);
+	gpuprof.kname[gpuprof.head] = NULL;
 	gpuprof.head = next;
 }
 
@@ -669,8 +700,11 @@ cllaunch(cl_kernel k, const char *name, cl_uint dim, const size_t *gsz, const si
 		gpuwarn(name, err);
 		return;
 	}
-	if(gpuprof.sampleon && evp != NULL && *evp != NULL)
+	if(gpuprof.sampleon && evp != NULL && *evp != NULL){
+		int slot = gpuprof.head;
 		gpuprofpush(*evp, gpuprof.bucket);
+		gpuprof.kname[slot] = name;
+	}
 	if(ev != NULL)
 		clReleaseEvent(ev);
 }
@@ -4294,8 +4328,9 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		gpuprof.bucket = GPROFMOECOMMIT;
 		if(ntok >= 8 && (m->dmodel & 63) == 0){
 			int nrows = m->nexperts + (hasshg ? 1 : 0);
-			size_t tgsz[2] = { (size_t)((nrows + 3) >> 2) * 16UL, 4UL * (size_t)((ntok + 15) >> 4) };
-			size_t tlsz[2] = { 16UL, 4UL };
+			int nrg = (nrows + 15) >> 4;
+			size_t tgsz[2] = { (size_t)((nrg + 15) >> 4) * 16UL, 16UL * (size_t)((ntok + 31) >> 5) };
+			size_t tlsz[2] = { 16UL, 16UL };
 			ClArg a[] = {
 				AMEM(devmoelogits.mem), AMEM(devshgate.mem), AMEM(wg), AMEM(wsh), AMEM(devxb.mem),
 				AINT(m->nexperts), AINT(m->dmodel), AINT(hasshg), AINT(ntok),
@@ -5366,6 +5401,23 @@ gpuprofformat(char *buf, int sz, long long ngen, double genms)
 			"%-22s : %8.2f ms  mean gap %6.1f us  (%llu gaps)\n",
 			"Inter-kernel Gap", gapms, avggap * 1e-3,
 			(unsigned long long)((double)gcnt * scale + 0.5));
+	}
+	if(getenv("AIGPU_PROF_K") != NULL && ngprofk > 0){
+		int i, j;
+		for(i = 0; i < ngprofk; i++)
+			for(j = i + 1; j < ngprofk; j++)
+				if(gprofk[j].ns > gprofk[i].ns){
+					const char *tn = gprofk[i].name;
+					unsigned long long tns = gprofk[i].ns, tc = gprofk[i].calls;
+					gprofk[i].name = gprofk[j].name; gprofk[i].ns = gprofk[j].ns; gprofk[i].calls = gprofk[j].calls;
+					gprofk[j].name = tn; gprofk[j].ns = tns; gprofk[j].calls = tc;
+				}
+		fprintf(stderr, "--- TOP KERNELS ---\n");
+		for(i = 0; i < ngprofk && i < 24; i++)
+			fprintf(stderr, "  %-24s %8.2f ms  %5llu calls  %7.1f us avg\n",
+				gprofk[i].name, (double)gprofk[i].ns / 1e6, gprofk[i].calls,
+				gprofk[i].calls ? (double)gprofk[i].ns / ((double)gprofk[i].calls * 1e3) : 0.0);
+		ngprofk = 0;
 	}
 }
 
