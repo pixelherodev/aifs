@@ -328,7 +328,11 @@ gpuvramext(void)
 		if(lim < 0) lim = 0;
 		logged = 1;
 		lastlogged = total;
-		fprintf(stderr, "gpu_ocl: external xe VRAM in use: %.2f GiB (budget %.2f / %.2f GiB)\n",
+		struct tm tmv;
+		time_t nowt = time(NULL);
+		localtime_r(&nowt, &tmv);
+		fprintf(stderr, "[%02d:%02d:%02d] gpu_ocl: external xe VRAM in use: %.2f GiB (budget %.2f / %.2f GiB)\n",
+			tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
 			(double)total / (1024.0 * 1024.0 * 1024.0),
 			(double)lim / (1024.0 * 1024.0 * 1024.0),
 			(double)gpuvramtotal / (1024.0 * 1024.0 * 1024.0));
@@ -471,7 +475,11 @@ gpuwdthread(void *arg)
 				int layer = __atomic_load_n(&gpuwdslots[i].layer, __ATOMIC_ACQUIRE);
 				unsigned int pos = __atomic_load_n(&gpuwdhistpos, __ATOMIC_ACQUIRE);
 				int j;
-				fprintf(stderr, "gpu_ocl: FATAL: OpenCL wait hung >=%ds in %s (layer=%d); last %d launches:\n",
+				struct tm tmv;
+				time_t nowt = time(NULL);
+				localtime_r(&nowt, &tmv);
+				fprintf(stderr, "[%02d:%02d:%02d] gpu_ocl: FATAL: OpenCL wait hung >=%ds in %s (layer=%d); last %d launches:\n",
+					tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
 					GPUWDSECS, op ? op : "unknown", layer, GPUWDHIST);
 				for(j = GPUWDHIST; j > 0; j--){
 					GpuWdLaunch *h = &gpuwdhist[(pos - (unsigned int)j) & (GPUWDHIST - 1)];
