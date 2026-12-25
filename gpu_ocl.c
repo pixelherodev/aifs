@@ -9070,24 +9070,16 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 	int kd = chkind(tid);
 	cl_mem w = chmem(tid);
 	size_t lsz, gsz[2];
-	cl_int err;
 
 	if(nt <= 0 || rows <= 0 || cols <= 0)
 		return;
 	if(kd == 3){
 		/* Q4_G64 Xe2 XMX DPAS GEMM: TM=32 tokens x TN=64 rows */
 		size_t bl[2] = { 64, 1 };
+		ClArg a[] = { AMEM(out), AMEM(w), AMEM(x), AINT(rows), AINT(cols), AINT(nt) };
 		gsz[0] = (size_t)((nt + 31) >> 5) * 64;
 		gsz[1] = (size_t)((rows + 63) >> 6);
-		err = clSetKernelArg(chk_gemm_q4g64_xmx, 0, sizeof(cl_mem), &out);
-		err |= clSetKernelArg(chk_gemm_q4g64_xmx, 1, sizeof(cl_mem), &w);
-		err |= clSetKernelArg(chk_gemm_q4g64_xmx, 2, sizeof(cl_mem), &x);
-		err |= clSetKernelArg(chk_gemm_q4g64_xmx, 3, sizeof(int), &rows);
-		err |= clSetKernelArg(chk_gemm_q4g64_xmx, 4, sizeof(int), &cols);
-		err |= clSetKernelArg(chk_gemm_q4g64_xmx, 5, sizeof(int), &nt);
-		if(err == CL_SUCCESS)
-			err = chenqprof(CHP_GEMM_Q8, chk_gemm_q4g64_xmx, 2, gsz, bl);
-		if(err != CL_SUCCESS) gpuwarn("chk_gemm_q4g64_xmx", err);
+		chlaunch(CHP_GEMM_Q8, chk_gemm_q4g64_xmx, "chk_gemm_q4g64_xmx", 2, gsz, bl, a, 6);
 		if(out == chp_xsrc) chp_xsrc = NULL;
 		if(out == ch_lamq_xrot_src) ch_lamq_xrot_src = NULL;
 		return;
@@ -9105,16 +9097,9 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 		if(x != ch_lamq_xrot_src || sg != ch_lamq_xrot_sg || cols != ch_lamq_xrot_cols || nt != ch_lamq_xrot_nt){
 			size_t rl = 256, rg = (size_t)nt * 256;
 			int zero = 0;
-			err = clSetKernelArg(chk_rhtfwd_lamq, 0, sizeof(cl_mem), &ch_lamq_xrot_b);
-			err |= clSetKernelArg(chk_rhtfwd_lamq, 1, sizeof(cl_mem), &x);
-			err |= clSetKernelArg(chk_rhtfwd_lamq, 2, sizeof(cl_mem), &sg);
-			err |= clSetKernelArg(chk_rhtfwd_lamq, 3, sizeof(cl_mem), &ch_lamq_paley12);
-			err |= clSetKernelArg(chk_rhtfwd_lamq, 4, sizeof(int), &cols);
-			err |= clSetKernelArg(chk_rhtfwd_lamq, 5, sizeof(int), &zero);
-			err |= clSetKernelArg(chk_rhtfwd_lamq, 6, sizeof(int), &zero);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_RHT, chk_rhtfwd_lamq, 1, &rg, &rl);
-			if(err != CL_SUCCESS){ gpuwarn("lamq rht batch", err); return; }
+			ClArg ra[] = { AMEM(ch_lamq_xrot_b), AMEM(x), AMEM(sg), AMEM(ch_lamq_paley12), AINT(cols), AINT(zero), AINT(zero) };
+			if(chlaunch(CHP_RHT, chk_rhtfwd_lamq, "lamq rht batch", 1, &rg, &rl, ra, 7) != CL_SUCCESS)
+				return;
 			ch_lamq_xrot_src = x;
 			ch_lamq_xrot_sg = sg;
 			ch_lamq_xrot_cols = cols;
@@ -9122,18 +9107,10 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 		}
 		{
 			size_t bl[2] = { 64, 1 };
+			ClArg ga[] = { AMEM(out), AMEM(w), AMEM(ch_lamq_xrot_b), AMEM(ch_lamq_cblm6_bf16), AINT(rows), AINT(cols), AINT(nt) };
 			gsz[0] = (size_t)((nt + 31) >> 5) * 64;
 			gsz[1] = (size_t)((rows + 63) >> 6);
-			err = clSetKernelArg(chk_gemm_lm6_xmx, 0, sizeof(cl_mem), &out);
-			err |= clSetKernelArg(chk_gemm_lm6_xmx, 1, sizeof(cl_mem), &w);
-			err |= clSetKernelArg(chk_gemm_lm6_xmx, 2, sizeof(cl_mem), &ch_lamq_xrot_b);
-			err |= clSetKernelArg(chk_gemm_lm6_xmx, 3, sizeof(cl_mem), &ch_lamq_cblm6_bf16);
-			err |= clSetKernelArg(chk_gemm_lm6_xmx, 4, sizeof(int), &rows);
-			err |= clSetKernelArg(chk_gemm_lm6_xmx, 5, sizeof(int), &cols);
-			err |= clSetKernelArg(chk_gemm_lm6_xmx, 6, sizeof(int), &nt);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_GEMM_Q8, chk_gemm_lm6_xmx, 2, gsz, bl);
-			if(err != CL_SUCCESS) gpuwarn("chk_gemm_lm6_xmx", err);
+			chlaunch(CHP_GEMM_Q8, chk_gemm_lm6_xmx, "chk_gemm_lm6_xmx", 2, gsz, bl, ga, 7);
 		}
 		if(out == chp_xsrc) chp_xsrc = NULL;
 		if(out == ch_lamq_xrot_src) ch_lamq_xrot_src = NULL;
@@ -9144,73 +9121,35 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 		if(x != chp_xsrc || cols != chp_xcols){
 			int nb64 = cols >> 6;
 			size_t rl[2] = { 64, 1 }, rg[2] = { (size_t)nb64 * 64, (size_t)nt };
-			err = clSetKernelArg(chk_rht32_q8_b, 0, sizeof(cl_mem), &chp_xqs);
-			err |= clSetKernelArg(chk_rht32_q8_b, 1, sizeof(cl_mem), &chp_xds);
-			err |= clSetKernelArg(chk_rht32_q8_b, 2, sizeof(cl_mem), &chp_xxsums);
-			err |= clSetKernelArg(chk_rht32_q8_b, 3, sizeof(cl_mem), &x);
-			err |= clSetKernelArg(chk_rht32_q8_b, 4, sizeof(int), &nb64);
-			err |= clSetKernelArg(chk_rht32_q8_b, 5, sizeof(int), &cols);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_RHT, chk_rht32_q8_b, 2, rg, rl);
-			if(err != CL_SUCCESS){ gpuwarn("chk_rht32_q8_b", err); return; }
+			ClArg ra[] = { AMEM(chp_xqs), AMEM(chp_xds), AMEM(chp_xxsums), AMEM(x), AINT(nb64), AINT(cols) };
+			if(chlaunch(CHP_RHT, chk_rht32_q8_b, "chk_rht32_q8_b", 2, rg, rl, ra, 6) != CL_SUCCESS)
+				return;
 			chp_xsrc = x;
 			chp_xcols = cols;
 		}
-		if(nt <= 8){
-			size_t sl = 64, sg = (size_t)nrg * 64;
-			err = clSetKernelArg(chk_gemm_q8k64_s, 0, sizeof(cl_mem), &out);
-			err |= clSetKernelArg(chk_gemm_q8k64_s, 1, sizeof(cl_mem), &w);
-			err |= clSetKernelArg(chk_gemm_q8k64_s, 2, sizeof(cl_mem), &chp_xqs);
-			err |= clSetKernelArg(chk_gemm_q8k64_s, 3, sizeof(cl_mem), &chp_xds);
-			err |= clSetKernelArg(chk_gemm_q8k64_s, 4, sizeof(cl_mem), &chp_xxsums);
-			err |= clSetKernelArg(chk_gemm_q8k64_s, 5, sizeof(int), &rows);
-			err |= clSetKernelArg(chk_gemm_q8k64_s, 6, sizeof(int), &cols);
-			err |= clSetKernelArg(chk_gemm_q8k64_s, 7, sizeof(int), &nt);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_GEMM_Q8, chk_gemm_q8k64_s, 1, &sg, &sl);
-			if(err != CL_SUCCESS) gpuwarn("chk_gemm_q8k64_s", err);
-		} else {
-			size_t bl[2] = { 256, 1 }, bg[2] = { (size_t)((nt + 31) >> 5) * 256, (size_t)((nrg + 15) >> 4) };
-			err = clSetKernelArg(chk_gemm_q8k64, 0, sizeof(cl_mem), &out);
-			err |= clSetKernelArg(chk_gemm_q8k64, 1, sizeof(cl_mem), &w);
-			err |= clSetKernelArg(chk_gemm_q8k64, 2, sizeof(cl_mem), &chp_xqs);
-			err |= clSetKernelArg(chk_gemm_q8k64, 3, sizeof(cl_mem), &chp_xds);
-			err |= clSetKernelArg(chk_gemm_q8k64, 4, sizeof(cl_mem), &chp_xxsums);
-			err |= clSetKernelArg(chk_gemm_q8k64, 5, sizeof(int), &rows);
-			err |= clSetKernelArg(chk_gemm_q8k64, 6, sizeof(int), &cols);
-			err |= clSetKernelArg(chk_gemm_q8k64, 7, sizeof(int), &nt);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_GEMM_Q8, chk_gemm_q8k64, 2, bg, bl);
-			if(err != CL_SUCCESS) gpuwarn("chk_gemm_q8k64", err);
+		{
+			ClArg ga[] = { AMEM(out), AMEM(w), AMEM(chp_xqs), AMEM(chp_xds), AMEM(chp_xxsums), AINT(rows), AINT(cols), AINT(nt) };
+			if(nt <= 8){
+				size_t sl = 64, sg = (size_t)nrg * 64;
+				chlaunch(CHP_GEMM_Q8, chk_gemm_q8k64_s, "chk_gemm_q8k64_s", 1, &sg, &sl, ga, 8);
+			} else {
+				size_t bl[2] = { 256, 1 }, bg[2] = { (size_t)((nt + 31) >> 5) * 256, (size_t)((nrg + 15) >> 4) };
+				chlaunch(CHP_GEMM_Q8, chk_gemm_q8k64, "chk_gemm_q8k64", 2, bg, bl, ga, 8);
+			}
 		}
 		if(out == chp_xsrc) chp_xsrc = NULL;
 		return;
 	}
 	if(kd == 0){
+		ClArg a[] = { AMEM(out), AMEM(w), AMEM(x), AINT(rows), AINT(cols), AINT(nt) };
 		if(nt <= 4){
 			size_t sl = 64, sg = (size_t)rows * 64;
-			err = clSetKernelArg(chk_gemm_bf16_s, 0, sizeof(cl_mem), &out);
-			err |= clSetKernelArg(chk_gemm_bf16_s, 1, sizeof(cl_mem), &w);
-			err |= clSetKernelArg(chk_gemm_bf16_s, 2, sizeof(cl_mem), &x);
-			err |= clSetKernelArg(chk_gemm_bf16_s, 3, sizeof(int), &rows);
-			err |= clSetKernelArg(chk_gemm_bf16_s, 4, sizeof(int), &cols);
-			err |= clSetKernelArg(chk_gemm_bf16_s, 5, sizeof(int), &nt);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_GEMM_BF16, chk_gemm_bf16_s, 1, &sg, &sl);
-			if(err != CL_SUCCESS) gpuwarn("chk_gemm_bf16_s", err);
+			chlaunch(CHP_GEMM_BF16, chk_gemm_bf16_s, "chk_gemm_bf16_s", 1, &sg, &sl, a, 6);
 		} else {
 			size_t bl[2] = { 64, 1 };
 			gsz[0] = (size_t)((nt + 15) >> 4) * 64;
 			gsz[1] = (size_t)((rows + 63) >> 6);
-			err = clSetKernelArg(chk_gemm_bf16, 0, sizeof(cl_mem), &out);
-			err |= clSetKernelArg(chk_gemm_bf16, 1, sizeof(cl_mem), &w);
-			err |= clSetKernelArg(chk_gemm_bf16, 2, sizeof(cl_mem), &x);
-			err |= clSetKernelArg(chk_gemm_bf16, 3, sizeof(int), &rows);
-			err |= clSetKernelArg(chk_gemm_bf16, 4, sizeof(int), &cols);
-			err |= clSetKernelArg(chk_gemm_bf16, 5, sizeof(int), &nt);
-			if(err == CL_SUCCESS)
-				err = chenqprof(CHP_GEMM_BF16, chk_gemm_bf16, 2, gsz, bl);
-			if(err != CL_SUCCESS) gpuwarn("chk_gemm_bf16", err);
+			chlaunch(CHP_GEMM_BF16, chk_gemm_bf16, "chk_gemm_bf16", 2, gsz, bl, a, 6);
 		}
 		if(out == chp_xsrc) chp_xsrc = NULL;
 		return;
@@ -9218,17 +9157,10 @@ chgemm(cl_mem out, int tid, cl_mem x, int rows, int cols, int nt)
 	lsz = 256;
 	{
 		size_t bl[2] = { lsz, 1 };
+		ClArg a[] = { AMEM(out), AMEM(w), AMEM(x), AINT(rows), AINT(cols), AINT(nt) };
 		gsz[0] = (size_t)rows * lsz;
 		gsz[1] = (size_t)nt;
-		err = clSetKernelArg(chk_gemm_f32, 0, sizeof(cl_mem), &out);
-		err |= clSetKernelArg(chk_gemm_f32, 1, sizeof(cl_mem), &w);
-		err |= clSetKernelArg(chk_gemm_f32, 2, sizeof(cl_mem), &x);
-		err |= clSetKernelArg(chk_gemm_f32, 3, sizeof(int), &rows);
-		err |= clSetKernelArg(chk_gemm_f32, 4, sizeof(int), &cols);
-		err |= clSetKernelArg(chk_gemm_f32, 5, sizeof(int), &nt);
-		if(err == CL_SUCCESS)
-			err = clEnqueueNDRangeKernel(gpuq, chk_gemm_f32, 2, NULL, gsz, bl, 0, NULL, NULL);
-		if(err != CL_SUCCESS) gpuwarn("chk_gemm_f32", err);
+		chlaunch(-1, chk_gemm_f32, "chk_gemm_f32", 2, gsz, bl, a, 6);
 	}
 	if(out == chp_xsrc) chp_xsrc = NULL;
 }
