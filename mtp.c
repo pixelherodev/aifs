@@ -553,7 +553,7 @@ aiprefill(AISession *s, u32int *tokens, int ntokens)
 			if(maxchunk > 8192)
 				maxchunk = 8192;
 		} else if(off == 0 && ntokens > PREFILLCOLDCHUNK && gpumoecachecold() &&
-			(getenv("AIGPU_PFSTREAM") == NULL || getenv("AIGPU_PFSTREAM")[0] == '0'))
+			(getenv("AIGPU_PFSTREAM") != NULL && getenv("AIGPU_PFSTREAM")[0] == '0'))
 			maxchunk = PREFILLCOLDCHUNK;
 #endif
 		chunk = ntokens - off;

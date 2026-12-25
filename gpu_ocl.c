@@ -5079,8 +5079,8 @@ enum {
 	MOESLOTREADY = 2,
 	MOEMAXSLOTS = 7168,
 	MOEMAXHOT = 256,
-	MOEMAXTOKS = 65536,
-	MOEMAXJOBS = 8192,
+	MOEMAXTOKS = 131072,
+	MOEMAXJOBS = 16384,
 	MOEPROFCAP = 128,
 	MOEMAXSLABS = 8,
 	MOEKVHEADROOM = 256LL * 1024 * 1024,
@@ -10079,7 +10079,7 @@ gpumoepfbegin(void)
 		return 0;
 	if(!gpumoecacheactive() || ne <= 0 || ne > MOEMAXHOT)
 		return -1;
-	if(getenv("AIGPU_PFSTREAM") == NULL || getenv("AIGPU_PFSTREAM")[0] == '0')
+	if(getenv("AIGPU_PFSTREAM") != NULL && getenv("AIGPU_PFSTREAM")[0] == '0')
 		return -1;
 	for(l = 0; l < moecache.nlayers; l++){
 		long long lay = 0;

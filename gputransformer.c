@@ -854,7 +854,7 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 			}
 			gpucoldworker(s, ai->layers, bstride, tid, nactive, localsense);
 		} else {
-			int pfstream = (pool.ntokens >= 256 && pool.batchn <= 1 && gpumoepfbegin() == 0);
+			int pfstream = (pool.ntokens >= 2048 && pool.batchn <= 1 && gpumoepfbegin() == 0);
 			if(pfstream)
 				gpumoepfdma(0, 0);
 			for(layer = 0; layer < (int)ai->nlayers; layer++){
