@@ -4536,13 +4536,26 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		}
 		int bounceq8 = 0;
 		if(xbq8out != NULL){
+			unsigned char *dst = (unsigned char *)xbq8out;
+			size_t done = 0;
 			cl_event evq8 = NULL;
-			if(ntok == 1 || (size_t)xbq8stride == q8row){
-				err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, 0, q8tot, xbq8out, 0, NULL, gpuprof.active ? &evq8 : NULL);
-			} else {
+			if(ntok > 1 && (size_t)xbq8stride != q8row){
 				ensurehostx(q8tot);
 				bounceq8 = 1;
-				err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, 0, q8tot, host_xbuf, 0, NULL, gpuprof.active ? &evq8 : NULL);
+				dst = (unsigned char *)host_xbuf;
+			}
+			/* Chunk to <= CLXFERCHUNK (32 MiB): at ntok=16384 q8tot is 68 MiB,
+			 * which crosses NEO's 64 MiB userptr threshold and triggers xe bcs -EFAULT. */
+			err = CL_SUCCESS;
+			while(done < q8tot && err == CL_SUCCESS){
+				size_t ch = q8tot - done;
+				cl_event *evp = NULL;
+				if(ch > CLXFERCHUNK)
+					ch = CLXFERCHUNK;
+				if(done + ch == q8tot && gpuprof.active)
+					evp = &evq8;
+				err = clEnqueueReadBuffer(gpuq, scratchx.mem, CL_FALSE, done, ch, dst + done, 0, NULL, evp);
+				done += ch;
 			}
 			if(evq8 != NULL){
 				gpuprofpush(evq8, GPROFXFER);
