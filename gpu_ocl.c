@@ -147,6 +147,7 @@ static cl_kernel kq8hcinjt1;
 static cl_kernel kq8hcinjt8xmx;
 static cl_kernel kmoegatef32t16;
 static cl_kernel kmoepftopk, kmoepfmeta, kmoepfscatter;
+static cl_kernel kgrq4ew13t32, kgrq4ew2t32;
 static cl_kernel kgemvf32abt16;
 static cl_kernel kq8pairskt1;
 static cl_kernel kq8pairskt8xmx;
@@ -892,6 +893,8 @@ initkernels(void)
 		{ &kmoepftopk,               "moepftopk", 0 },
 		{ &kmoepfmeta,               "moepfmeta", 0 },
 		{ &kmoepfscatter,            "moepfscatter", 0 },
+		{ &kgrq4ew13t32,             "groupedq4ew13t32", 0 },
+		{ &kgrq4ew2t32,              "groupedq4ew2t32", 0 },
 		{ &kgemvf32abt16,            "gemvf32abt16", 0 },
 		{ &kq8pairskt1,              "q8pairskt1", 0 },
 		{ &kq8pairskt8xmx,           "q8pairskt8xmx", 0 },
@@ -3270,9 +3273,10 @@ enqgemvab(cl_mem outa, cl_mem outb, int idwa, int idwb, cl_mem xbuf, int rows, i
 	ClArg a[] = { AMEM(outa), AMEM(outb), AMEM(wabuf), AMEM(wbbuf), AMEM(xbuf), AINT(rows), AINT(cols) };
 
 	assert((cols & 3) == 0);
-	if(ntok >= 16 && (cols & 63) == 0){
-		size_t tgsz[2] = { (size_t)((rows * 2 + 3) >> 2) * 16UL, 4UL * (size_t)((ntok + 15) >> 4) };
-		size_t tlsz[2] = { 16UL, 4UL };
+	if(ntok >= 8 && (cols & 63) == 0){
+		int nrg = (rows * 2 + 15) >> 4;
+		size_t tgsz[2] = { (size_t)((nrg + 15) >> 4) * 16UL, 16UL * (size_t)((ntok + 31) >> 5) };
+		size_t tlsz[2] = { 16UL, 16UL };
 		ClArg ta[] = { AMEM(outa), AMEM(outb), AMEM(wabuf), AMEM(wbbuf), AMEM(xbuf), AINT(rows), AINT(cols), AINT(ntok) };
 		cllaunch(kgemvf32abt16, "gemvf32abt16", 2, tgsz, tlsz, ta, 8, NULL);
 		return;
@@ -10504,6 +10508,13 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 			clReleaseEvent(ed);
 		}
 	}
+	int useq4t32 = (mask13 == (1 << GPU_Q4_K128) && mask2 == (1 << GPU_Q4_K128));
+	int jchunk = useq4t32 ? 32 : 16;
+	maxjobs = (tottoks / jchunk) + ne;
+	if(maxjobs > MOEMAXJOBS){
+		pthread_mutex_unlock(&gpulock);
+		return -1;
+	}
 	devbufensure(&devroutexp, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devroutwt, (size_t)tottoks * sizeof(float), CL_MEM_READ_WRITE);
 	if(devexpcnt.mem == NULL || devexpcnt.cap < (size_t)ne * sizeof(int)){
@@ -10543,9 +10554,9 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		size_t mgsz = 256UL, mlsz = 256UL;
 		ClArg ma[] = {
 			AMEM(devmoejobs.mem), AMEM(devexpcnt.mem), AMEM(devexpcur.mem), AMEM(devexpbase.mem),
-			AINT(ne), AINT(maxjobs),
+			AINT(ne), AINT(maxjobs), AINT(jchunk),
 		};
-		cllaunch(kmoepfmeta, "moepfmeta", 1, &mgsz, &mlsz, ma, 6, NULL);
+		cllaunch(kmoepfmeta, "moepfmeta", 1, &mgsz, &mlsz, ma, 7, NULL);
 	}
 	{
 		size_t sgsz = ((size_t)tottoks + 255UL) & ~255UL, slsz = 256UL;
@@ -10564,14 +10575,18 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	}
 
 	gpuprof.bucket = GPROFMOEEW13;
-	if(mask13 & (1 << GPU_Z7_K128))
-		launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
-	if(mask13 & (1 << GPU_D2_5H_K64))
-		launchew13kind(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
-	if(mask13 & (1 << GPU_Q4_K128))
-		launchew13kind(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
-	if(mask13 & (1 << GPU_Q8_K64))
-		launchew13kind(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
+	if(useq4t32){
+		launchew13kind(kgrq4ew13t32, "grouped_q4_ew13_t32", GPU_Q4_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
+	} else {
+		if(mask13 & (1 << GPU_Z7_K128))
+			launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
+		if(mask13 & (1 << GPU_D2_5H_K64))
+			launchew13kind(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
+		if(mask13 & (1 << GPU_Q4_K128))
+			launchew13kind(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
+		if(mask13 & (1 << GPU_Q8_K64))
+			launchew13kind(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
+	}
 	{
 		size_t sgsz[2] = { (size_t)nsb * 32, (size_t)tottoks };
 		size_t slsz[2] = { 32, 1 };
@@ -10580,14 +10595,18 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	}
 
 	gpuprof.bucket = GPROFMOEEW2;
-	if(mask2 & (1 << GPU_Z7_K128))
-		launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
-	if(mask2 & (1 << GPU_D2_5H_K64))
-		launchew2kind(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
-	if(mask2 & (1 << GPU_Q4_K128))
-		launchew2kind(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
-	if(mask2 & (1 << GPU_Q8_K64))
-		launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
+	if(useq4t32){
+		launchew2kind(kgrq4ew2t32, "grouped_q4_ew2_t32", GPU_Q4_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
+	} else {
+		if(mask2 & (1 << GPU_Z7_K128))
+			launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
+		if(mask2 & (1 << GPU_D2_5H_K64))
+			launchew2kind(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
+		if(mask2 & (1 << GPU_Q4_K128))
+			launchew2kind(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
+		if(mask2 & (1 << GPU_Q8_K64))
+			launchew2kind(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
+	}
 
 	{
 		size_t clsz[2] = { 256, 1 };
