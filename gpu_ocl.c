@@ -575,23 +575,27 @@ static struct {
 	int prevbkt;
 	int haveprev;
 	const char *kname[GPROFCAP];
+	unsigned long long kbytes[GPROFCAP];
+	unsigned long long nextbytes;
 } gpuprof;
 
 static struct {
 	const char *name;
 	unsigned long long ns;
+	unsigned long long bytes;
 	unsigned long long calls;
 } gprofk[64];
 static int ngprofk;
 
 static void
-gprofkadd(const char *name, unsigned long long ns)
+gprofkadd(const char *name, unsigned long long ns, unsigned long long bytes)
 {
 	int i;
 	if(name == NULL) return;
 	for(i = 0; i < ngprofk; i++){
 		if(gprofk[i].name == name){
 			gprofk[i].ns += ns;
+			gprofk[i].bytes += bytes;
 			gprofk[i].calls++;
 			return;
 		}
@@ -599,6 +603,7 @@ gprofkadd(const char *name, unsigned long long ns)
 	if(ngprofk < 64){
 		gprofk[ngprofk].name = name;
 		gprofk[ngprofk].ns = ns;
+		gprofk[ngprofk].bytes = bytes;
 		gprofk[ngprofk].calls = 1;
 		ngprofk++;
 	}
@@ -627,7 +632,7 @@ gpuprofdrain(int waitall)
 				gpuprof.hwns[b] += (unsigned long long)(t1 - t0);
 				gpuprof.calls[b]++;
 				if(getenv("AIGPU_PROF_K") != NULL)
-					gprofkadd(gpuprof.kname[idx], (unsigned long long)(t1 - t0));
+					gprofkadd(gpuprof.kname[idx], (unsigned long long)(t1 - t0), gpuprof.kbytes[idx]);
 				if(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_SUBMIT, sizeof(ts), &ts, NULL) == CL_SUCCESS && t0 >= ts)
 					gpuprof.waitns[b] += (unsigned long long)(t0 - ts);
 				/* Each ring slot carries its step tag (set at push). A gap is
@@ -672,6 +677,7 @@ gpuprofpush(cl_event ev, int bucket)
 	gpuprof.bkt[gpuprof.head] = (unsigned char)bucket;
 	gpuprof.sid[gpuprof.head] = (unsigned char)(gpuprof.nsteps & 0xFF);
 	gpuprof.kname[gpuprof.head] = NULL;
+	gpuprof.kbytes[gpuprof.head] = 0;
 	gpuprof.head = next;
 }
 
@@ -704,8 +710,13 @@ cllaunch(cl_kernel k, const char *name, cl_uint dim, const size_t *gsz, const si
 	}
 	if(gpuprof.sampleon && evp != NULL && *evp != NULL){
 		int slot = gpuprof.head;
+		unsigned long long nb = gpuprof.nextbytes;
+		gpuprof.nextbytes = 0;
 		gpuprofpush(*evp, gpuprof.bucket);
 		gpuprof.kname[slot] = name;
+		gpuprof.kbytes[slot] = nb;
+	} else {
+		gpuprof.nextbytes = 0;
 	}
 	if(ev != NULL)
 		clReleaseEvent(ev);
@@ -1247,6 +1258,8 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 			size_t gsz[3] = { (size_t)((ntok + 31) / 32) * 16, 16, (size_t)((nrg + 15) / 16) };
 			size_t l32[3] = { 16, 16, 1 };
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
+			gpuprof.nextbytes = (unsigned long long)gsz[0] / 16ULL * (unsigned long long)nrg * 16ULL * (unsigned long long)nblk * 1056ULL
+				+ (unsigned long long)ntok * ((unsigned long long)nsb * V3XACTSZ + (unsigned long long)nrg * 64ULL);
 			cllaunch(k_q8_t32_xmx, "q8_t32_xmx", 3, gsz, l32, a, 10, NULL);
 		} else {
 			size_t gsz[3] = { gx, 4, (size_t)((ntok + 7) / 8) };
@@ -1408,6 +1421,8 @@ enqueuegemm_qkv(cl_mem o1, int s1, GpuTensor *g1, cl_mem o2, int s2, GpuTensor *
 			AMEM(out3), AINT(s3), AMEM(b3), AINT(nrg3),
 			AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(ntok),
 		};
+		gpuprof.nextbytes = (unsigned long long)gsz[2] * (unsigned long long)ntot * 16ULL * (unsigned long long)nblk * 1056ULL
+			+ (unsigned long long)ntok * ((unsigned long long)nsb * V3XACTSZ + (unsigned long long)ntot * 64ULL);
 		cllaunch(k_q8_qkv_t32_xmx, "q8_qkv_t32_xmx", 3, gsz, l32, a, 16, NULL);
 	} else {
 		size_t gsz[3] = { (size_t)((ntot + 3) / 4) * 16, 4, (size_t)((ntok + 7) / 8) };
@@ -3281,6 +3296,8 @@ enqgemvab(cl_mem outa, cl_mem outb, int idwa, int idwb, cl_mem xbuf, int rows, i
 		size_t tgsz[2] = { (size_t)((nrg + 15) >> 4) * 16UL, 16UL * (size_t)((ntok + 31) >> 5) };
 		size_t tlsz[2] = { 16UL, 16UL };
 		ClArg ta[] = { AMEM(outa), AMEM(outb), AMEM(wabuf), AMEM(wbbuf), AMEM(xbuf), AINT(rows), AINT(cols), AINT(ntok) };
+		gpuprof.nextbytes = (unsigned long long)((ntok + 31) >> 5) * (unsigned long long)(2 * rows) * (unsigned long long)cols * 4ULL
+			+ (unsigned long long)ntok * (unsigned long long)(cols + 2 * rows) * 4ULL;
 		cllaunch(kgemvf32abt16, "gemvf32abt16", 2, tgsz, tlsz, ta, 8, NULL);
 		return;
 	}
@@ -4169,6 +4186,8 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 					AINT(usemaxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits),
 					AINT(comp), AINT(maxu), AINT(cur), AINT(tokoff), AINT(taildelta),
 				};
+				gpuprof.nextbytes = (unsigned long long)m->nkvheads * (unsigned long long)ngrp * (unsigned long long)(maxnblk < kblk ? maxnblk : kblk) * (unsigned long long)comp * 264ULL
+					+ (unsigned long long)cur * (unsigned long long)m->nheads * 256ULL * 4ULL * (m->attngate ? 3ULL : 2ULL);
 				cllaunch(kattnflashsparsexmx, "attnflashsparsexmx", 3, xgsz, xlsz, a, 22, (nsplits == 1) ? curev : NULL);
 			} else {
 				ClArg a[] = {
@@ -4342,6 +4361,8 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 				AMEM(devmoelogits.mem), AMEM(devshgate.mem), AMEM(wg), AMEM(wsh), AMEM(devxb.mem),
 				AINT(m->nexperts), AINT(m->dmodel), AINT(hasshg), AINT(ntok),
 			};
+			gpuprof.nextbytes = (unsigned long long)((ntok + 31) >> 5) * (unsigned long long)nrows * (unsigned long long)m->dmodel * 4ULL
+				+ (unsigned long long)ntok * (unsigned long long)(m->dmodel + m->nexperts) * 4ULL;
 			cllaunch(kmoegatef32t16, "moegatef32t16", 2, tgsz, tlsz, a, 9, NULL);
 		} else {
 			ClArg a[] = {
@@ -4810,6 +4831,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 					AMEM(devgdnconv.mem), AMEM(scratcho1.mem), AMEM(gs->gdn_conv), AMEM(cwbuf),
 					AINT(lidx), AINT(m->convdim), AINT(m->K), AINT(tot),
 				};
+				gpuprof.nextbytes = 2ULL * convbytes + (unsigned long long)m->K * (unsigned long long)m->convdim * 4ULL;
 				cllaunch(k_gdn_conv1d_par, "gdn_conv1d_par", 2, gsz, lsz, a, 8, NULL);
 			}
 			if(km1 > 0){
@@ -4875,6 +4897,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 					AMEM(qkvbuf), AMEM(devga.mem), AMEM(devgb.mem), AMEM(dtbuf), AMEM(albuf),
 					AINT(m->convdim), AINT(m->valdim), AINT(m->nvheads), AINT(tot), AINT(nchunks),
 				};
+				gpuprof.nextbytes = (unsigned long long)tot * (unsigned long long)m->convdim * 4ULL + 4ULL * hvsz + qksz;
 				cllaunch(k_gdn_chunk_prep, "gdn_chunk_prep", 2, pgsz, plsz, pa, 16, NULL);
 			}
 			gpuprof.bucket = GPROFGDNSTATE;
@@ -4885,6 +4908,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 					AMEM(devgdnqk.mem), AMEM(devgdnglast.mem),
 					AINT(lidx), AINT(gs->nlinear), AINT(m->valdim), AINT(m->nvheads), AINT(tot), AINT(nchunks),
 				};
+				gpuprof.nextbytes = 2ULL * (unsigned long long)m->nvheads * 16384ULL * 4ULL + 4ULL * hvsz + qksz + (unsigned long long)tot * (unsigned long long)m->valdim * 4ULL;
 				cllaunch(k_gdn_chunk_state, "gdn_chunk_state", 2, sgsz, slsz, sa, 14, NULL);
 			}
 		} else {
@@ -5415,15 +5439,24 @@ gpuprofformat(char *buf, int sz, long long ngen, double genms)
 			for(j = i + 1; j < ngprofk; j++)
 				if(gprofk[j].ns > gprofk[i].ns){
 					const char *tn = gprofk[i].name;
-					unsigned long long tns = gprofk[i].ns, tc = gprofk[i].calls;
-					gprofk[i].name = gprofk[j].name; gprofk[i].ns = gprofk[j].ns; gprofk[i].calls = gprofk[j].calls;
-					gprofk[j].name = tn; gprofk[j].ns = tns; gprofk[j].calls = tc;
+					unsigned long long tns = gprofk[i].ns, tb = gprofk[i].bytes, tc = gprofk[i].calls;
+					gprofk[i].name = gprofk[j].name; gprofk[i].ns = gprofk[j].ns; gprofk[i].bytes = gprofk[j].bytes; gprofk[i].calls = gprofk[j].calls;
+					gprofk[j].name = tn; gprofk[j].ns = tns; gprofk[j].bytes = tb; gprofk[j].calls = tc;
 				}
 		fprintf(stderr, "--- TOP KERNELS ---\n");
-		for(i = 0; i < ngprofk && i < 24; i++)
-			fprintf(stderr, "  %-24s %8.2f ms  %5llu calls  %7.1f us avg\n",
-				gprofk[i].name, (double)gprofk[i].ns / 1e6, gprofk[i].calls,
-				gprofk[i].calls ? (double)gprofk[i].ns / ((double)gprofk[i].calls * 1e3) : 0.0);
+		for(i = 0; i < ngprofk && i < 24; i++){
+			double ms = (double)gprofk[i].ns / 1e6;
+			double gb = (double)gprofk[i].bytes / 1e9;
+			if(gprofk[i].bytes > 0 && ms > 0.0)
+				fprintf(stderr, "  %-24s %8.2f ms  %5llu calls  %7.1f us avg  %7.2f GB  %7.1f GB/s\n",
+					gprofk[i].name, ms, gprofk[i].calls,
+					gprofk[i].calls ? (ms * 1e3) / (double)gprofk[i].calls : 0.0,
+					gb, gb / (ms * 1e-3));
+			else
+				fprintf(stderr, "  %-24s %8.2f ms  %5llu calls  %7.1f us avg\n",
+					gprofk[i].name, ms, gprofk[i].calls,
+					gprofk[i].calls ? (ms * 1e3) / (double)gprofk[i].calls : 0.0);
+		}
 		ngprofk = 0;
 	}
 }
@@ -10587,6 +10620,8 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		size_t lsz[3] = { 16, 16, 1 };
 		cl_mem dm = buf_dummy;
 		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(devhotxq8.mem), AINT(zero), AINT(moedff), AINT(nrg13), AINT(dmodel), AMEM(pf_slab[slotbuf]), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
+		gpuprof.nextbytes = (unsigned long long)((tottoks + 31) >> 5) * 2ULL * (unsigned long long)moedff * (unsigned long long)(dmodel >> 6) * 1056ULL
+			+ (unsigned long long)tottoks * (2ULL * (unsigned long long)moedff * 4ULL + (unsigned long long)insb * V3XACTSZ);
 		cllaunch(kgrq8ew13t32, "grouped_q8_ew13_t32", 3, gsz, lsz, a, 16, NULL);
 	} else {
 		if(mask13 & (1 << GPU_Z7_K128))
@@ -10613,6 +10648,8 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		size_t lsz[3] = { 16, 16, 1 };
 		cl_mem dm = buf_dummy;
 		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(dmodel), AINT(nrg2), AINT(moedff), AMEM(pf_slab[slotbuf]), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
+		gpuprof.nextbytes = (unsigned long long)((tottoks + 31) >> 5) * (unsigned long long)dmodel * (unsigned long long)(moedff >> 6) * 1056ULL
+			+ (unsigned long long)tottoks * ((unsigned long long)dmodel * 4ULL + (unsigned long long)nsb * V3XACTSZ);
 		cllaunch(kgrq8ew2t32, "grouped_q8_ew2_t32", 3, gsz, lsz, a, 14, NULL);
 	} else {
 		if(mask2 & (1 << GPU_Z7_K128))
