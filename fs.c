@@ -647,6 +647,31 @@ static struct {
 };
 
 static void
+sessgpufree(Session *s)
+{
+#ifdef USE_GPU
+	if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK){
+		gpusessionfree(s->session.gpusessid);
+		s->session.gpusessid = 0;
+	}
+#else
+	USED(s);
+#endif
+}
+
+static void
+sessgpupin(Session *s, int pin)
+{
+#ifdef USE_GPU
+	if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
+		gpusessionpin(s->session.gpusessid, pin);
+#else
+	USED(s);
+	USED(pin);
+#endif
+}
+
+static void
 closesession(Session *s)
 {
 	File *fdir, *files[NSESSFILES];
@@ -664,12 +689,8 @@ closesession(Session *s)
 	drainwaiters(s);
 	if(s->inqueue)
 		rwakeup(&srvstate.saveqrendez);
-#ifdef USE_GPU
-	if(!s->generating && !s->saving && s->session.gpusessid > 0 && srvstate.model.arch != ACHONK){
-		gpusessionfree(s->session.gpusessid);
-		s->session.gpusessid = 0;
-	}
-#endif
+	if(!s->generating && !s->saving)
+		sessgpufree(s);
 
 	fdir = s->fdir;
 	s->fdir = nil;
@@ -1698,12 +1719,8 @@ saveproc(void *arg)
 			s->lastturnsnap = snappath;
 		}
 		s->saving = 0;
-#ifdef USE_GPU
-		if(s->closing && !s->generating && s->session.gpusessid > 0 && srvstate.model.arch != ACHONK){
-			gpusessionfree(s->session.gpusessid);
-			s->session.gpusessid = 0;
-		}
-#endif
+		if(s->closing && !s->generating)
+			sessgpufree(s);
 		rwakeupall(&srvstate.saverendez);
 		decrefsess(s);
 		qunlock(&srvstate.lk);
@@ -1738,10 +1755,7 @@ turnabortprefill(ActiveTurn *at, int ret)
 	s->done = 1;
 	s->generating = 0;
 	drainwaiters(s);
-#ifdef USE_GPU
-	if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
-		gpusessionpin(s->session.gpusessid, 0);
-#endif
+	sessgpupin(s, 0);
 	decrefsess(s);
 	qunlock(&srvstate.lk);
 
@@ -2034,10 +2048,7 @@ turnfinish(ActiveTurn *at)
 		}
 	}
 
-#ifdef USE_GPU
-	if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
-		gpusessionpin(s->session.gpusessid, 0);
-#endif
+	sessgpupin(s, 0);
 	qlock(&srvstate.lk);
 	s->lastactive = nsec();
 	s->done = 1;
@@ -2047,12 +2058,8 @@ turnfinish(ActiveTurn *at)
 	if(!stopnow && at->gentokens != nil)
 		savequeueaddlocked(s);
 	drainwaiters(s);
-#ifdef USE_GPU
-	if(s->closing && !s->saving && s->session.gpusessid > 0 && srvstate.model.arch != ACHONK){
-		gpusessionfree(s->session.gpusessid);
-		s->session.gpusessid = 0;
-	}
-#endif
+	if(s->closing && !s->saving)
+		sessgpufree(s);
 	decrefsess(s);
 	qunlock(&srvstate.lk);
 
@@ -2081,10 +2088,7 @@ turnfailbatch(ActiveTurn *at)
 	s->done = 1;
 	s->generating = 0;
 	drainwaiters(s);
-#ifdef USE_GPU
-	if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
-		gpusessionpin(s->session.gpusessid, 0);
-#endif
+	sessgpupin(s, 0);
 	decrefsess(s);
 	qunlock(&srvstate.lk);
 	fprint(2, "aifs: decode failed; session %d reset\n", sid);
@@ -2174,10 +2178,7 @@ schedadmit(ActiveTurn *slots, int *nactive, int maxslots)
 			hadactive = 1;
 		}
 		if(turnbegin(&slots[*nactive], s, pbuf) == 0){
-#ifdef USE_GPU
-			if(s->session.gpusessid > 0 && srvstate.model.arch != ACHONK)
-				gpusessionpin(s->session.gpusessid, 1);
-#endif
+			sessgpupin(s, 1);
 			(*nactive)++;
 		}
 	}
