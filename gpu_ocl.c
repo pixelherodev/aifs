@@ -8397,8 +8397,10 @@ gpuchonkmoecacheinit(int nlayers, int nexperts, int moe_lat, int moe_dff, long l
 	for(i = 0; i < nchtensors; i++)
 		spinebytes += chtensors[i].bytes;
 	clGetDeviceInfo(gpudev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(maxalloc), &maxalloc, NULL);
-	/* Keep ~2.5 GiB headroom for KV/state/driver/display (1.5 GiB reset xe with 2 sessions). */
-	budget = gpuvramtotal - spinebytes - (2560LL << 20);
+	/* Match MAXUSAGE so init does not allocate slabs that chmoecacheshrink() immediately frees. */
+	budget = (gpuvramtotal * MAXUSAGE) / 100 - spinebytes;
+	if(gpuvramtotal - spinebytes - (2560LL << 20) < budget)
+		budget = gpuvramtotal - spinebytes - (2560LL << 20);
 	if(budget <= 0){
 		pthread_mutex_unlock(&gpulock);
 		return;
