@@ -1,6 +1,7 @@
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl.h>
 #include <assert.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -240,6 +241,103 @@ static GpuTensor gputensors[MAXGPUTENSORS];
 static int ngputensors;
 static long long gpuvrambytes;
 static long long gpuvramtotal;
+
+static long long
+gpuvramext(void)
+{
+	static long long cached;
+	static double lastms;
+	static int logged;
+	struct timespec ts;
+	double nowms;
+	DIR *pd, *fd;
+	struct dirent *pe, *fe;
+	unsigned long long seen[256];
+	int nseen = 0, selfpid = (int)getpid();
+	long long total = 0;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	nowms = (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+	if(lastms > 0.0 && nowms - lastms < 500.0)
+		return cached;
+	lastms = nowms;
+
+	pd = opendir("/proc");
+	if(pd == NULL)
+		return cached;
+	while((pe = readdir(pd)) != NULL){
+		char path[320];
+		int pid = atoi(pe->d_name);
+		if(pid <= 0 || pid == selfpid || pe->d_name[0] < '0' || pe->d_name[0] > '9')
+			continue;
+		snprintf(path, sizeof(path), "/proc/%d/fdinfo", pid);
+		fd = opendir(path);
+		if(fd == NULL)
+			continue;
+		while((fe = readdir(fd)) != NULL){
+			char fpath[640], line[256];
+			FILE *fp;
+			int isxe = 0, haveid = 0, i, dup = 0;
+			unsigned long long cid = 0;
+			long long kib = 0;
+
+			if(fe->d_name[0] == '.')
+				continue;
+			snprintf(fpath, sizeof(fpath), "%s/%s", path, fe->d_name);
+			fp = fopen(fpath, "r");
+			if(fp == NULL)
+				continue;
+			while(fgets(line, sizeof(line), fp) != NULL){
+				if(strncmp(line, "drm-driver:", 11) == 0){
+					char *p = line + 11;
+					while(*p == ' ' || *p == '\t') p++;
+					isxe = (strncmp(p, "xe", 2) == 0 && (p[2] == '\n' || p[2] == '\r' || p[2] == '\0' || p[2] == ' '));
+				} else if(strncmp(line, "drm-client-id:", 14) == 0){
+					cid = strtoull(line + 14, NULL, 10);
+					haveid = 1;
+				} else if(strncmp(line, "drm-resident-vram0:", 19) == 0){
+					kib = strtoll(line + 19, NULL, 10);
+				}
+			}
+			fclose(fp);
+			if(!isxe || kib <= 0)
+				continue;
+			if(haveid){
+				for(i = 0; i < nseen; i++)
+					if(seen[i] == cid){ dup = 1; break; }
+				if(dup)
+					continue;
+				if(nseen < (int)(sizeof(seen) / sizeof(seen[0])))
+					seen[nseen++] = cid;
+			}
+			total += kib * 1024LL;
+		}
+		closedir(fd);
+	}
+	closedir(pd);
+	cached = total;
+	if(!logged && total >= (256LL << 20)){
+		long long lim = (gpuvramtotal * MAXUSAGE) / 100 - total;
+		if(lim < 0) lim = 0;
+		logged = 1;
+		fprintf(stderr, "gpu_ocl: external xe VRAM in use: %.2f GiB (budget %.2f / %.2f GiB)\n",
+			(double)total / (1024.0 * 1024.0 * 1024.0),
+			(double)lim / (1024.0 * 1024.0 * 1024.0),
+			(double)gpuvramtotal / (1024.0 * 1024.0 * 1024.0));
+	}
+	return cached;
+}
+
+static long long
+gpuvramlimit(void)
+{
+	long long lim;
+
+	if(gpuvramtotal <= 0)
+		return 0;
+	lim = (gpuvramtotal * MAXUSAGE) / 100 - gpuvramext();
+	return (lim > 0) ? lim : 0;
+}
 /* VRAM frees >= MOEREGROWTRIGGER latch moeregrow; gpumoepromesync consumes
  * it between steps and pre-allocates MoE slabs back toward the headroom,
  * then spends regrowleft steps on an elevated promote budget so a shrunk hot
@@ -1837,9 +1935,9 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 			if(nfull > 0 && gs->capseq > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16){
 				if(kvforcedram){
 					gs->kvresident = 0;
-				} else if(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100){
+				} else if(gpuvramtotal > 0 && gpuvrambytes + need > gpuvramlimit()){
 					evict_idle_sessions_locked(need, sid);
-					if(gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100)
+					if(gpuvrambytes + need > gpuvramlimit())
 						gs->kvresident = 0;
 				}
 			}
@@ -1950,7 +2048,7 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 		if(allockvpair(gs, sid, &gs->df_kcache, &gs->df_vcache, dfsz, dfsz, "gpusessioninit df_kcache", "gpusessioninit df_vcache") < 0)
 			goto initfail;
 	}
-	if(gpuvramtotal > 0 && gpuvrambytes > (gpuvramtotal * (MAXUSAGE-5)) / 100)
+	if(gpuvramtotal > 0 && gpuvrambytes > gpuvramlimit() - (gpuvramtotal * 5) / 100)
 		fprintf(stderr, "gpu_ocl: warning: %.2f / %.2f GiB VRAM allocated across %d session(s); eviction may cause GPU timeouts\n",
 			(double)gpuvrambytes / (1024.0 * 1024.0 * 1024.0),
 			(double)gpuvramtotal / (1024.0 * 1024.0 * 1024.0), nused + 1);
@@ -2059,7 +2157,7 @@ evictfail:
 static void
 evict_idle_sessions_locked(long long need, int exclude_sid)
 {
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100){
+	while(gpuvramtotal > 0 && gpuvrambytes + need > gpuvramlimit()){
 		int best = -1;
 		unsigned long long bestuse = ~0ULL;
 		int i;
@@ -2356,7 +2454,7 @@ demote_kv_locked(long long need, int exclude_sid)
 
 	if(m->idxnheads <= 0)
 		return;
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100){
+	while(gpuvramtotal > 0 && gpuvrambytes + need > gpuvramlimit()){
 		int best = -1, bestcap = -1, i;
 		unsigned long long bestuse = ~0ULL;
 		for(i = 0; i < MAXGPUSESSIONS; i++){
@@ -2870,10 +2968,10 @@ retry:
 	 * otherwise wipe the MoE cache and OOM instead of self-demoting to DRAM KV. */
 	if(!retried && gs->kvresident && gs->kcache != NULL && gs->nfull > 0
 	&& newcap > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16
-	&& gpuvramtotal > 0 && gpuvrambytes + peakneed > (gpuvramtotal * MAXUSAGE) / 100){
+	&& gpuvramtotal > 0 && gpuvrambytes + peakneed > gpuvramlimit()){
 		evict_idle_sessions_locked(peakneed, sessid);
 		demote_kv_locked(peakneed, sessid);
-		if(gpuvrambytes + peakneed > (gpuvramtotal * MAXUSAGE) / 100 && demotekv_locked(sessid) == 0){
+		if(gpuvrambytes + peakneed > gpuvramlimit() && demotekv_locked(sessid) == 0){
 			retried = 1;
 			goto retry;
 		}
@@ -5584,12 +5682,12 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 			cl_mem m;
 			size_t slabsz = MOESLABSZ;
 			if(gpuvramtotal > 0){
-				long long cap = (gpuvramtotal * MAXUSAGE) / 100 - gpuvrambytes - MOEKVHEADROOM;
+				long long cap = gpuvramlimit() - gpuvrambytes - MOEKVHEADROOM;
 				if(cap < (long long)slabsz && gpuactivesid > 0){
 					evict_idle_sessions_locked((long long)slabsz + MOEKVHEADROOM, gpuactivesid);
 					/* Safe to demote gpuactivesid here: moeslaballoc runs only in gpumoepromesync between steps. */
 					demote_kv_locked((long long)slabsz + MOEKVHEADROOM, 0);
-					cap = (gpuvramtotal * MAXUSAGE) / 100 - gpuvrambytes - MOEKVHEADROOM;
+					cap = gpuvramlimit() - gpuvrambytes - MOEKVHEADROOM;
 				}
 				if(cap < (long long)aligned || cap < 64LL * 1024 * 1024)
 					return -1;
@@ -5625,7 +5723,7 @@ moecacheshrink(long long need)
 		chmoecacheshrink(need);
 		return;
 	}
-	while(gpuvramtotal > 0 && gpuvrambytes + need > (gpuvramtotal * MAXUSAGE) / 100){
+	while(gpuvramtotal > 0 && gpuvrambytes + need > gpuvramlimit()){
 		int dropk = -1, busy = 0, i;
 		cl_mem mem;
 
@@ -5702,7 +5800,7 @@ moecacheregrow(void)
 			continue;
 		if(gpuvramtotal <= 0)
 			break;
-		cap = (gpuvramtotal * MAXUSAGE) / 100 - gpuvrambytes - MOEKVHEADROOM;
+		cap = gpuvramlimit() - gpuvrambytes - MOEKVHEADROOM;
 		if(cap < (long long)MOESLABSZ)
 			break;
 		m = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, (size_t)MOESLABSZ, NULL, &err);
@@ -8581,7 +8679,7 @@ gpuchonkmoecacheinit(int nlayers, int nexperts, int moe_lat, int moe_dff, long l
 		spinebytes += chtensors[i].bytes;
 	clGetDeviceInfo(gpudev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(maxalloc), &maxalloc, NULL);
 	/* Match MAXUSAGE so init does not allocate slabs that chmoecacheshrink() immediately frees. */
-	budget = (gpuvramtotal * MAXUSAGE) / 100 - spinebytes;
+	budget = gpuvramlimit() - spinebytes;
 	if(gpuvramtotal - spinebytes - (2560LL << 20) < budget)
 		budget = gpuvramtotal - spinebytes - (2560LL << 20);
 	if(budget <= 0){
@@ -10346,9 +10444,9 @@ gpumoepfbegin(void)
 			return -1;
 		}
 	}
-	if(gpuvramtotal > 0 && gpuvrambytes + need * PF_NSLABS > (gpuvramtotal * MAXUSAGE) / 100)
+	if(gpuvramtotal > 0 && gpuvrambytes + need * PF_NSLABS > gpuvramlimit())
 		moecacheshrink(need * PF_NSLABS);
-	if(gpuvramtotal > 0 && gpuvrambytes + need * PF_NSLABS > (gpuvramtotal * MAXUSAGE) / 100){
+	if(gpuvramtotal > 0 && gpuvrambytes + need * PF_NSLABS > gpuvramlimit()){
 		pthread_mutex_unlock(&gpulock);
 		return -1;
 	}
@@ -11853,7 +11951,7 @@ gpuchonkpffree(void)
 		chpffree_locked();
 	/* Restore decode MoE slabs reclaimed during large prefill, respecting VRAM budget. */
 	if(chmoenslabs < chmoeinitnslabs && chmoeperslab > 0 && chmoestride > 0){
-		long long limit = (gpuvramtotal > 0) ? (gpuvramtotal * MAXUSAGE) / 100 : 0;
+		long long limit = (gpuvramtotal > 0) ? gpuvramlimit() : 0;
 		long long used = gpuvrambytes + chvramused();
 		int si, restored = 0;
 		for(si = chmoenslabs; si < chmoeinitnslabs; si++){
@@ -11901,7 +11999,7 @@ chvramused(void)
 static void
 chmoecacheshrink(long long need)
 {
-	while(chready && gpuvramtotal > 0 && gpuvrambytes + chvramused() + need > (gpuvramtotal * MAXUSAGE) / 100 && chmoenslabs > 0){
+	while(chready && gpuvramtotal > 0 && gpuvrambytes + chvramused() + need > gpuvramlimit() && chmoenslabs > 0){
 		int dropk = chmoenslabs - 1;
 		int i;
 		cl_mem mem = chmoeslabs[dropk];
