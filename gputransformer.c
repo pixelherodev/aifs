@@ -744,12 +744,22 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 	pool.wall.router += nsec() - w0;
 	moerouterhook(&mh, 0);
 	if(st->moe_nu > 0){
+		if(cnt >= 64){
+			moerouterhook(&mh, 1);
+			if(gpumoecoldgpu(cachelayer, cnt, (int)s->ai->nexperts_used, MOE_CHUNK,
+				st->moe_uexp, st->moe_ucnt, st->moe_uslot, st->moe_utok, st->moe_w, st->moe_nu,
+				hasshared, mh.hashot > 0) == 0){
+				metricstep(0, M_GPUMOE, s, lw, nil, st->moe_nu + mh.hashot);
+				return;
+			}
+		}
 		if(!prefq8){
 			vlong rw0 = nsec();
 			gpureadffnin(needxb ? (float*)st->xb.data : nil, st->xbq8, bstride, cnt);
 			pool.wall.moehook += nsec() - rw0;
 		}
-		moerouterhook(&mh, 1);
+		if(cnt < 64)
+			moerouterhook(&mh, 1);
 		pool.gpucpulayer = layer;
 		pool.moecoldnext = 0;
 		if(st->moe_nu > 0 && st->moe_nu <= (int)nelem(pool.moecoldord)){
