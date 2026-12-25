@@ -855,10 +855,13 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 			gpucoldworker(s, ai->layers, bstride, tid, nactive, localsense);
 		} else {
 			int pfstream = (pool.ntokens >= 2048 && pool.batchn <= 1 && gpumoepfbegin() == 0);
-			if(pfstream)
+			if(pfstream){
 				gpumoepfdma(0, 0);
+				if((int)ai->nlayers > 1)
+					gpumoepfdma(1, 1);
+			}
 			for(layer = 0; layer < (int)ai->nlayers; layer++){
-				int pfslot = pfstream ? (layer & 1) : -1;
+				int pfslot = pfstream ? (layer % 3) : -1;
 				/* C1: a latched GPU error must stop us issuing more work. Breaking
 				 * at this layer boundary lets the gpucpulayer=-1 epilogue below
 				 * release the cold workers uniformly; the barrier senses stay
@@ -866,8 +869,8 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 				 * timeout storm across every batched session. */
 				if(gpuhaserr())
 					break;
-				if(pfstream && layer + 1 < (int)ai->nlayers)
-					gpumoepfdma(pfslot ^ 1, layer + 1);
+				if(pfstream && layer + 2 < (int)ai->nlayers)
+					gpumoepfdma((layer + 2) % 3, layer + 2);
 				if(ai->arch == AQWEN4 && ai->layerple[layer] && ai->plefd >= 0){
 					vlong pw0 = nsec();
 					if(doasyncple && layer == ai->plelayer){

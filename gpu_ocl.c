@@ -10043,10 +10043,11 @@ struct QwenPfLayerCtx {
 	long long str;
 };
 
-static cl_mem pf_slab[2];
+enum { PF_NSLABS = 3 };
+static cl_mem pf_slab[PF_NSLABS];
 static size_t pf_slabsz;
-static size_t *pf_expoff[2];
-static cl_event pf_evdma[2], pf_evcomp[2];
+static size_t *pf_expoff[PF_NSLABS];
+static cl_event pf_evdma[PF_NSLABS], pf_evcomp[PF_NSLABS];
 static int pf_active;
 
 static void
@@ -10106,37 +10107,42 @@ gpumoepfbegin(void)
 			return -1;
 		}
 	}
-	if(gpuvramtotal > 0 && gpuvrambytes + need * 2 > (gpuvramtotal * MAXUSAGE) / 100)
-		moecacheshrink(need * 2);
-	if(gpuvramtotal > 0 && gpuvrambytes + need * 2 > (gpuvramtotal * MAXUSAGE) / 100){
+	if(gpuvramtotal > 0 && gpuvrambytes + need * PF_NSLABS > (gpuvramtotal * MAXUSAGE) / 100)
+		moecacheshrink(need * PF_NSLABS);
+	if(gpuvramtotal > 0 && gpuvrambytes + need * PF_NSLABS > (gpuvramtotal * MAXUSAGE) / 100){
 		pthread_mutex_unlock(&gpulock);
 		return -1;
 	}
-	pf_slab[0] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, (size_t)need, NULL, &err);
-	if(err == CL_SUCCESS && pf_slab[0] != NULL)
-		pf_slab[1] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, (size_t)need, NULL, &err);
-	if(pf_slab[0] == NULL || pf_slab[1] == NULL || err != CL_SUCCESS){
-		if(pf_slab[0] != NULL) clReleaseMemObject(pf_slab[0]);
-		if(pf_slab[1] != NULL) clReleaseMemObject(pf_slab[1]);
-		pf_slab[0] = pf_slab[1] = NULL;
+	for(l = 0; l < PF_NSLABS; l++){
+		pf_slab[l] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, (size_t)need, NULL, &err);
+		if(pf_slab[l] == NULL || err != CL_SUCCESS)
+			break;
+	}
+	if(l < PF_NSLABS){
+		while(--l >= 0){
+			clReleaseMemObject(pf_slab[l]);
+			pf_slab[l] = NULL;
+		}
 		pthread_mutex_unlock(&gpulock);
 		return -1;
 	}
-	pf_expoff[0] = (size_t*)malloc((size_t)ne * sizeof(size_t));
-	pf_expoff[1] = (size_t*)malloc((size_t)ne * sizeof(size_t));
-	if(pf_expoff[0] == NULL || pf_expoff[1] == NULL){
-		free(pf_expoff[0]); free(pf_expoff[1]);
-		pf_expoff[0] = pf_expoff[1] = NULL;
-		clReleaseMemObject(pf_slab[0]); clReleaseMemObject(pf_slab[1]);
-		pf_slab[0] = pf_slab[1] = NULL;
-		pthread_mutex_unlock(&gpulock);
-		return -1;
+	for(l = 0; l < PF_NSLABS; l++){
+		pf_expoff[l] = (size_t*)malloc((size_t)ne * sizeof(size_t));
+		if(pf_expoff[l] == NULL){
+			int j;
+			for(j = 0; j < PF_NSLABS; j++){
+				free(pf_expoff[j]); pf_expoff[j] = NULL;
+				clReleaseMemObject(pf_slab[j]); pf_slab[j] = NULL;
+			}
+			pthread_mutex_unlock(&gpulock);
+			return -1;
+		}
 	}
 	pf_slabsz = (size_t)need;
-	gpuvrambytes += need * 2;
+	gpuvrambytes += need * PF_NSLABS;
 	pf_active = 1;
-	fprintf(stderr, "gpu_ocl: Qwen4 tick-tock prefill slabs ready (2x%.0f MiB VRAM, decode cache kept warm)\n",
-		(double)need / (1024.0 * 1024.0));
+	fprintf(stderr, "gpu_ocl: Qwen4 prefill ring ready (%dx%.0f MiB VRAM, decode cache kept warm)\n",
+		PF_NSLABS, (double)need / (1024.0 * 1024.0));
 	pthread_mutex_unlock(&gpulock);
 	return 0;
 }
@@ -10149,7 +10155,7 @@ gpumoepfdma(int slotbuf, int layer)
 	QwenPfLayerCtx cctx;
 	cl_int err = CL_SUCCESS;
 
-	if(!pf_active || slotbuf < 0 || slotbuf >= 2 || layer < 0 || layer >= moecache.nlayers)
+	if(!pf_active || slotbuf < 0 || slotbuf >= PF_NSLABS || layer < 0 || layer >= moecache.nlayers)
 		return;
 	for(e = 0; e < ne; e++){
 		MoeExpSrc *src = &moecache.srcs[layer * ne + e];
@@ -10242,7 +10248,7 @@ gpumoepflayer(int slotbuf, int layer, int ntok, int nused, int chunkstride,
 	int ne = moecache.nexperts;
 	cl_int err;
 
-	if(!pf_active || slotbuf < 0 || slotbuf >= 2 || nu <= 0)
+	if(!pf_active || slotbuf < 0 || slotbuf >= PF_NSLABS || nu <= 0)
 		return -1;
 	for(u = 0; u < nu; u++)
 		tottoks += ucnt[u];
@@ -10407,14 +10413,14 @@ gpumoepfend(void)
 	clFinish(gpuq);
 	if(gpudmaq != NULL)
 		clFinish(gpudmaq);
-	for(i = 0; i < 2; i++){
+	for(i = 0; i < PF_NSLABS; i++){
 		if(pf_evdma[i] != NULL){ clReleaseEvent(pf_evdma[i]); pf_evdma[i] = NULL; }
 		if(pf_evcomp[i] != NULL){ clReleaseEvent(pf_evcomp[i]); pf_evcomp[i] = NULL; }
 		if(pf_slab[i] != NULL){ clReleaseMemObject(pf_slab[i]); pf_slab[i] = NULL; }
 		free(pf_expoff[i]);
 		pf_expoff[i] = NULL;
 	}
-	gpuvrambytes -= (long long)(pf_slabsz * 2);
+	gpuvrambytes -= (long long)(pf_slabsz * PF_NSLABS);
 	pf_slabsz = 0;
 	pf_active = 0;
 	pthread_mutex_unlock(&gpulock);
