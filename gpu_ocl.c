@@ -96,7 +96,6 @@ static cl_kernel k_q8_qkv_t8_xmx;
 static cl_kernel k_q8_qkv_t32_xmx;
 static cl_kernel k_q4_t1;
 static cl_kernel k_q4_t1_nosk;
-static cl_kernel k_q4_tn;
 static cl_kernel k_q4_t8_xmx;
 static cl_kernel kq4t4nosk;
 static cl_kernel k_q4_t8_nosk;
@@ -779,7 +778,6 @@ initkernels(void)
 		{ &k_q8_qkv_t32_xmx,       "gemm_q8_k64_qkv_t32_xmx", 0 },
 		{ &k_q4_t1,                "gemv_q4_k128_t1", 0 },
 		{ &k_q4_t1_nosk,           "gemv_q4_k128_t1_nosk", 0 },
-		{ &k_q4_tn,                "gemm_q4_k128_tn", 0 },
 		{ &k_q4_t8_xmx,            "gemm_q4_k128_t8_xmx", 0 },
 		{ &kq4t4nosk,              "gemmq4k128t4nosk", 0 },
 		{ &k_q4_t8_nosk,           "gemm_q4_k128_t8_nosk", 0 },
@@ -7220,10 +7218,10 @@ static ChonkBuf chtensors[MAXCHONKTENSORS];
 static int nchtensors;
 static ChonkSess chsess[MAXCHONKSESS];
 static cl_program chprog;
-static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32, chk_rht32_q8, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
-static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum, chk_moe_w1_relu2_b, chk_moe_w2_sum_b, chk_moe_w1_relu2_d, chk_moe_w2_sum_d;
+static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32_q8, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
+static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum, chk_moe_w1_relu2_d, chk_moe_w2_sum_d;
 static cl_kernel chk_moe_pf_w1_relu2, chk_moe_pf_w2, chk_moe_pf_reduce, chk_quant32_i8;
-static cl_kernel chk_conv1d, chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn, chk_attn_split, chk_attn_merge;
+static cl_kernel chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn, chk_attn_split, chk_attn_merge;
 static cl_kernel chk_gemv_q4g64, chk_rhtfwd_lamq, chk_gemv_lm6, chk_moe_rtr_w1_relu2, chk_moe_rtr_w2_sum;
 static cl_kernel chk_gemm_q4g64_xmx, chk_gemm_lm6_xmx;
 static cl_kernel chk_moe_rtr_pf_w1_xmx, chk_moe_rtr_pf_w2_xmx;
@@ -7359,7 +7357,6 @@ chbuildprog(void)
 #define CHK(var, name) do { var = clCreateKernel(chprog, name, &err); if(err != CL_SUCCESS) cldie("chonk kernel " name, err); } while(0)
 	CHK(chk_gemv_bf16, "ch_gemv_bf16");
 	CHK(chk_gemv_f32, "ch_gemv_f32");
-	CHK(chk_rht32, "ch_rht32");
 	CHK(chk_rht32_q8, "ch_rht32_q8");
 	CHK(chk_gemv_q8k64, "ch_gemv_q8k64");
 	CHK(chk_wr_init, "ch_wr_init");
@@ -7371,15 +7368,12 @@ chbuildprog(void)
 	CHK(chk_vec_add, "ch_vec_add");
 	CHK(chk_moe_w1_relu2, "ch_moe_w1_relu2");
 	CHK(chk_moe_w2_sum, "ch_moe_w2_sum");
-	CHK(chk_moe_w1_relu2_b, "ch_moe_w1_relu2_b");
-	CHK(chk_moe_w2_sum_b, "ch_moe_w2_sum_b");
 	CHK(chk_moe_w1_relu2_d, "ch_moe_w1_relu2_d");
 	CHK(chk_moe_w2_sum_d, "ch_moe_w2_sum_d");
 	CHK(chk_moe_pf_w1_relu2, "ch_moe_pf_w1_relu2");
 	CHK(chk_moe_pf_w2, "ch_moe_pf_w2");
 	CHK(chk_moe_pf_reduce, "ch_moe_pf_reduce");
 	CHK(chk_quant32_i8, "ch_quant32_i8");
-	CHK(chk_conv1d, "ch_conv1d_silu");
 	CHK(chk_conv1d_qkv, "ch_conv1d_qkv");
 	CHK(chk_gdp, "ch_gdp_step");
 	CHK(chk_dsa_score, "ch_dsa_score");
@@ -10586,36 +10580,6 @@ gpuchonkpfmoefinish(int layer, int nt, int topk)
 }
 
 void
-gpuchonkpfmoerun(int sessid, int layer, int slotbuf, int nt, int nact, int topk,
-	int *act, int *eoff, int *ecnt, int *etok, float *ewt, int *tslot)
-{
-	int npairs = nt * topk;
-	int ntiles = 0, ti, jb, z = 0;
-	static int h_tile_ai[16384], h_tile_jb[16384];
-	double t0 = 0.0;
-	(void)sessid;
-
-	if(!chready || layer < 0 || layer >= chcfg.nlayers || slotbuf < 0 || slotbuf >= 2)
-		return;
-	for(ti = 0; ti < nact; ti++){
-		int eid = act[ti];
-		int cnt = ecnt[eid];
-		for(jb = 0; jb < cnt; jb += 32){
-			if(ntiles < 16384){
-				h_tile_ai[ntiles] = ti;
-				h_tile_jb[ntiles] = jb;
-				ntiles++;
-			}
-		}
-	}
-	t0 = chnowms();
-	gpuchonkpfmoebegin(nt, nact, topk, act, eoff, ecnt, etok, ewt, tslot, h_tile_ai, h_tile_jb, ntiles);
-	gpuchonkpfmoewave(slotbuf, z, z, ntiles, z, npairs);
-	gpuchonkpfmoefinish(layer, nt, topk);
-	chpfstat_runtot += chnowms() - t0;
-}
-
-void
 gpuchonkpfstats(double *dmatot, double *dmawait, double *dmacopy, double *dmaenq,
 	double *runtot, double *runq1, double *runw1, double *runq2, double *runw2, double *runred, double *runpost)
 {
@@ -11233,24 +11197,6 @@ gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void 
 	clread(ch_ver_hotsum, CL_FALSE, 0, nb, hotsums, "chpf hot moe b");
 	clFlush(gpuq);
 	pthread_mutex_unlock(&gpulock);
-}
-
-unsigned int
-gpuchonkpfmoecache(int sessid, int layer, int t, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs, float *hotsum, int sync)
-{
-	unsigned int mask;
-	size_t nb = (size_t)chmoelat * 4;
-
-	if(!chready || chmoecap <= 0 || layer < 0 || layer >= chmoenl)
-		return (topk >= 32) ? ~0u : ((1u << topk) - 1u);
-	pthread_mutex_lock(&gpulock);
-	clEnqueueCopyBuffer(gpuq, chp_mlatx, ch_mlatx, (size_t)t * nb, 0, nb, 0, NULL, NULL);
-	pthread_mutex_unlock(&gpulock);
-	mask = gpuchonkmoerun(sessid, layer, sel, wt, topk, w1ptrs, w2ptrs);
-	pthread_mutex_lock(&gpulock);
-	clread(ch_mlatsum_gpu, sync ? CL_TRUE : CL_FALSE, 0, nb, hotsum, "chpf hot moe");
-	pthread_mutex_unlock(&gpulock);
-	return mask;
 }
 
 void

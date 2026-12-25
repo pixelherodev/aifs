@@ -236,7 +236,6 @@ void gpuchonkclsv(float *hn, float *logitsout);
 int gpuchonkverifybegin(int sessid, int nt);
 void gpuchonkverifyend(int sessid, int nt, float *logitsout);
 void gpuchonkverifyrestore(int sessid, int acc);
-unsigned int gpuchonkpfmoecache(int sessid, int layer, int t, int *sel, float *wt, int topk, void **w1ptrs, void **w2ptrs, float *hotsum, int sync);
 void gpuchonkpfmoebatch(int layer, int nt, int topk, int *allsel, float *allwt, void **allw1, void **allw2, unsigned int *cmasks, float *hotsums);
 void gpuchonkpfmoewait(void);
 int gpuchonkpfinit(int maxb);
@@ -247,8 +246,6 @@ void gpuchonkpfmoepre(int sessid, int layer, int nt, float *mglog, float *latx);
 int gpuchonkpfmoeready(void);
 void gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
 	void (*parcopy)(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long str, long long w1b));
-void gpuchonkpfmoerun(int sessid, int layer, int slotbuf, int nt, int nact, int topk,
-	int *act, int *eoff, int *ecnt, int *etok, float *ewt, int *tslot);
 void gpuchonkpfmoebegin(int nt, int nact, int topk, int *act, int *eoff, int *ecnt,
 	int *etok, float *ewt, int *tslot, int *tile_ai, int *tile_jb, int ntiles);
 void gpuchonkpfmoewave(int slotbuf, int abase, int tbase, int ntiles_w, int pair0, int npairs_w);
