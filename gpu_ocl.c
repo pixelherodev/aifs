@@ -3329,7 +3329,7 @@ enqrmsnorm(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idw, int dim, float ep
 }
 
 static void
-enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int idup, int idinj, int ntok, int writef32, int writeq8)
+enqhcreadone(cl_mem outf32, cl_mem outq8, cl_mem inbuf, cl_mem injout, cl_mem injpart, int idnorm, int iddown, int idup, int idinj, int ntok, int writef32, int writeq8)
 {
 	GpuModelCfg *m = &gpumodel;
 	int hcc = m->hccount;
@@ -3351,26 +3351,23 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 		size_t sn = (size_t)ntok * (size_t)hcdim * sizeof(float);
 		size_t sq = (size_t)ntok * (size_t)nsbhc * V3XACTSZ;
 		size_t sm = (size_t)ksplit * (size_t)ntok * (size_t)m->hclowrank * sizeof(float);
-		size_t sg = sn;
+		int usefused = (gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && (m->hclowrank >> 6) <= 4 && ntok >= 16);
+		size_t sg = usefused ? 0 : sn;
 		size_t o1 = arenaalignup(sn), o2 = o1 + arenaalignup(sq), o3 = o2 + arenaalignup(sm);
-		arenaensure(o3 + arenaalignup(sg));
+		arenaensure(o3 + (sg > 0 ? arenaalignup(sg) : 0));
 		arenasub(&devhcnorm, 0, sn);
 		arenasub(&devhcq8, o1, sq);
 		arenasub(&devhcmid, o2, sm);
-		arenasub(&devhcgate, o3, sg);
-	}
-	if(idinj > 0){
-		devbufensure(&devhcinj, (size_t)ntok * (size_t)hcc * sizeof(float), CL_MEM_READ_WRITE);
-		if(hcc <= 4)
-			devbufensure(&devhcinjpart, (size_t)ntok * (size_t)hcc * (size_t)hcc * sizeof(float), CL_MEM_READ_WRITE);
+		if(sg > 0)
+			arenasub(&devhcgate, o3, sg);
 	}
 
 	{
 		int prevb = gpuprof.bucket;
 		int fuseinj = (idinj > 0 && hcc <= 4) ? 1 : 0;
 		cl_mem winj = (idinj > 0) ? gpubuf(idinj) : buf_dummy;
-		cl_mem ipart = fuseinj ? devhcinjpart.mem : buf_dummy;
-		cl_mem iout = fuseinj ? devhcinj.mem : buf_dummy;
+		cl_mem ipart = fuseinj ? injpart : buf_dummy;
+		cl_mem iout = fuseinj ? injout : buf_dummy;
 		gpuprof.bucket = GPROFHCAUX;
 		{
 			size_t gsz[2] = { 256, (size_t)ntok * (size_t)hcc };
@@ -3454,6 +3451,65 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 			}
 		}
 		gpuprof.bucket = prevb;
+	}
+}
+
+static void
+enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int idup, int idinj, int ntok, int writef32, int writeq8)
+{
+	enum { HCSUB = 8192 };
+	GpuModelCfg *m = &gpumodel;
+	int hcc = m->hccount;
+	int nsbd = (m->dmodel + 127) >> 7;
+	int off;
+
+	if(idinj > 0){
+		devbufensure(&devhcinj, (size_t)ntok * (size_t)hcc * sizeof(float), CL_MEM_READ_WRITE);
+		if(hcc <= 4)
+			devbufensure(&devhcinjpart, (size_t)ntok * (size_t)hcc * (size_t)hcc * sizeof(float), CL_MEM_READ_WRITE);
+	}
+	if(ntok <= HCSUB){
+		enqhcreadone(outf32, outq8, inbuf,
+			idinj > 0 ? devhcinj.mem : buf_dummy,
+			(idinj > 0 && hcc <= 4) ? devhcinjpart.mem : buf_dummy,
+			idnorm, iddown, idup, idinj, ntok, writef32, writeq8);
+		return;
+	}
+	for(off = 0; off < ntok; off += HCSUB){
+		int sub = (ntok - off < HCSUB) ? (ntok - off) : HCSUB;
+		cl_int serr = CL_SUCCESS;
+		size_t f32row = (size_t)m->dmodel * sizeof(float);
+		size_t q8row = (size_t)nsbd * V3XACTSZ;
+		size_t inrow = (size_t)hcc * (size_t)m->dmodel * sizeof(float);
+		cl_buffer_region rf = { (size_t)off * f32row, (size_t)sub * f32row };
+		cl_buffer_region rq = { (size_t)off * q8row, (size_t)sub * q8row };
+		cl_buffer_region ri = { (size_t)off * inrow, (size_t)sub * inrow };
+		cl_mem sf = clCreateSubBuffer(outf32, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rf, &serr);
+		cl_mem sq = clCreateSubBuffer(outq8, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rq, &serr);
+		cl_mem sin = clCreateSubBuffer(inbuf, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &ri, &serr);
+		cl_mem sio = buf_dummy, sip = buf_dummy;
+		if(serr != CL_SUCCESS) cldie("clCreateSubBuffer enqhcread", serr);
+		if(idinj > 0){
+			size_t iorow = (size_t)hcc * sizeof(float);
+			cl_buffer_region rio = { (size_t)off * iorow, (size_t)sub * iorow };
+			sio = clCreateSubBuffer(devhcinj.mem, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rio, &serr);
+			if(serr != CL_SUCCESS) cldie("clCreateSubBuffer enqhcread inj", serr);
+			if(hcc <= 4){
+				size_t iprow = (size_t)hcc * (size_t)hcc * sizeof(float);
+				cl_buffer_region rip = { (size_t)off * iprow, (size_t)sub * iprow };
+				sip = clCreateSubBuffer(devhcinjpart.mem, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rip, &serr);
+				if(serr != CL_SUCCESS) cldie("clCreateSubBuffer enqhcread ipart", serr);
+			}
+		}
+		enqhcreadone(sf, sq, sin, sio, sip, idnorm, iddown, idup, idinj, sub, writef32, writeq8);
+		clReleaseMemObject(sf);
+		clReleaseMemObject(sq);
+		clReleaseMemObject(sin);
+		if(idinj > 0){
+			clReleaseMemObject(sio);
+			if(hcc <= 4)
+				clReleaseMemObject(sip);
+		}
 	}
 }
 
