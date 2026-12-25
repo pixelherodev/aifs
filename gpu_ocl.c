@@ -242,22 +242,27 @@ static int ngputensors;
 static long long gpuvrambytes;
 static long long gpuvramtotal;
 
+static double
+gpunowms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
 static long long
 gpuvramext(void)
 {
 	static long long cached;
 	static double lastms;
 	static int logged;
-	struct timespec ts;
-	double nowms;
+	double nowms = gpunowms();
 	DIR *pd, *fd;
 	struct dirent *pe, *fe;
 	unsigned long long seen[256];
 	int nseen = 0, selfpid = (int)getpid();
 	long long total = 0;
 
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	nowms = (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 	if(lastms > 0.0 && nowms - lastms < 500.0)
 		return cached;
 	lastms = nowms;
@@ -7508,7 +7513,7 @@ static int nchtensors;
 static ChonkSess chsess[MAXCHONKSESS];
 static cl_program chprog;
 static cl_kernel chk_gemv_bf16, chk_gemv_f32, chk_rht32_q8, chk_gemv_q8k64, chk_wr_init, chk_wr_read_rms, chk_wr_write;
-static cl_kernel chk_rmsnorm, chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum, chk_moe_w1_relu2_d, chk_moe_w2_sum_d;
+static cl_kernel chk_layernorm, chk_clamped_relu2, chk_vec_add, chk_moe_w1_relu2, chk_moe_w2_sum, chk_moe_w1_relu2_d, chk_moe_w2_sum_d;
 static cl_kernel chk_moe_pf_w1_relu2, chk_moe_pf_w2, chk_moe_pf_reduce, chk_quant32_i8;
 static cl_kernel chk_conv1d_qkv, chk_gdp, chk_dsa_score, chk_attn, chk_attn_split, chk_attn_merge;
 static cl_kernel chk_gemv_q4g64, chk_rhtfwd_lamq, chk_gemv_lm6, chk_moe_rtr_w1_relu2, chk_moe_rtr_w2_sum;
@@ -7651,7 +7656,6 @@ chbuildprog(void)
 	CHK(chk_wr_init, "ch_wr_init");
 	CHK(chk_wr_read_rms, "ch_wr_read_rms");
 	CHK(chk_wr_write, "ch_wr_write");
-	CHK(chk_rmsnorm, "ch_rmsnorm");
 	CHK(chk_layernorm, "ch_layernorm");
 	CHK(chk_clamped_relu2, "ch_clamped_relu2");
 	CHK(chk_vec_add, "ch_vec_add");
@@ -8183,17 +8187,17 @@ chrmsnorm(cl_mem out, cl_mem in, int wtid, int d, float eps)
 {
 	cl_mem wm = chmem(wtid);
 	int wf = chf32(wtid);
-	size_t lsz = 256, gsz = 256;
+	size_t lsz[2] = { 256, 1 }, gsz[2] = { 256, 1 };
 	cl_int err;
 
-	err = clSetKernelArg(chk_rmsnorm, 0, sizeof(cl_mem), &out);
-	err |= clSetKernelArg(chk_rmsnorm, 1, sizeof(cl_mem), &in);
-	err |= clSetKernelArg(chk_rmsnorm, 2, sizeof(cl_mem), &wm);
-	err |= clSetKernelArg(chk_rmsnorm, 3, sizeof(int), &wf);
-	err |= clSetKernelArg(chk_rmsnorm, 4, sizeof(int), &d);
-	err |= clSetKernelArg(chk_rmsnorm, 5, sizeof(float), &eps);
+	err = clSetKernelArg(chk_rmsnorm_b, 0, sizeof(cl_mem), &out);
+	err |= clSetKernelArg(chk_rmsnorm_b, 1, sizeof(cl_mem), &in);
+	err |= clSetKernelArg(chk_rmsnorm_b, 2, sizeof(cl_mem), &wm);
+	err |= clSetKernelArg(chk_rmsnorm_b, 3, sizeof(int), &wf);
+	err |= clSetKernelArg(chk_rmsnorm_b, 4, sizeof(int), &d);
+	err |= clSetKernelArg(chk_rmsnorm_b, 5, sizeof(float), &eps);
 	if(err == CL_SUCCESS)
-		err = clEnqueueNDRangeKernel(gpuq, chk_rmsnorm, 1, NULL, &gsz, &lsz, 0, NULL, NULL);
+		err = clEnqueueNDRangeKernel(gpuq, chk_rmsnorm_b, 2, NULL, gsz, lsz, 0, NULL, NULL);
 	if(err != CL_SUCCESS) gpuwarn("chrmsnorm", err);
 	if(out == ch_xrht_src) ch_xrht_src = NULL;
 }
@@ -10182,14 +10186,6 @@ gpuchonkpfmoeready(void)
 	return chready && gpudmaq != NULL && chmoenslabs >= 2 && chmoeperslab >= chmoene && chp_moe_maxb > 0;
 }
 
-static double
-chnowms(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
-}
-
 static double chpfstat_dmatot, chpfstat_dmawait, chpfstat_dmacopy, chpfstat_dmaenq;
 static double chpfstat_runtot, chpfstat_runq1, chpfstat_runw1, chpfstat_runq2, chpfstat_runw2, chpfstat_runred, chpfstat_runpost;
 
@@ -10286,21 +10282,21 @@ pfdmarun(cl_mem slab, int nexp, long long str,
 		chpf_rev[ri] = NULL;
 		pthread_mutex_unlock(&gpulock);
 		if(wev != NULL){
-			ta = chnowms();
+			ta = gpunowms();
 			clWaitForEvents(1, &wev);
 			clReleaseEvent(wev);
-			twait += chnowms() - ta;
+			twait += gpunowms() - ta;
 		}
-		ta = chnowms();
+		ta = gpunowms();
 		copyfn(chpf_ring[ri], eid, e1, copyctx);
-		tb = chnowms();
+		tb = gpunowms();
 		tcopy += tb - ta;
 		pthread_mutex_lock(&gpulock);
 		err |= clEnqueueWriteBuffer(gpudmaq, slab, CL_FALSE, off, sz,
 			chpf_ring[ri], 0, NULL, &chpf_rev[ri]);
 		clFlush(gpudmaq);
 		pthread_mutex_unlock(&gpulock);
-		tenq += chnowms() - tb;
+		tenq += gpunowms() - tb;
 		ri ^= 1;
 	}
 	pthread_mutex_lock(&gpulock);
@@ -10359,14 +10355,6 @@ static int pf_qslot[PF_NSLABS * 2];
 static int pf_qlayer[PF_NSLABS * 2];
 static int pf_slotbusy[PF_NSLABS];
 static double pf_dbg_copy, pf_dbg_wait, pf_dbg_mwait, pf_dbg_lock, pf_dbg_enq;
-
-static double
-pfnowms(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
-}
 
 static void gpumoepfdmarun(int slotbuf, int layer);
 
@@ -10496,10 +10484,10 @@ pfdmawait(int slotbuf)
 		return;
 	pthread_mutex_lock(&pf_mu);
 	if(pf_slotbusy[slotbuf]){
-		if(dbg) t0 = pfnowms();
+		if(dbg) t0 = gpunowms();
 		while(pf_slotbusy[slotbuf])
 			pthread_cond_wait(&pf_cond, &pf_mu);
-		if(dbg) pf_dbg_mwait += pfnowms() - t0;
+		if(dbg) pf_dbg_mwait += gpunowms() - t0;
 	}
 	pthread_mutex_unlock(&pf_mu);
 }
@@ -10547,22 +10535,22 @@ gpumoepfdmarun(int slotbuf, int layer)
 		wev = chpf_rev[ri];
 		chpf_rev[ri] = NULL;
 		if(wev != NULL){
-			double t0 = dbg ? pfnowms() : 0.0;
+			double t0 = dbg ? gpunowms() : 0.0;
 			clWaitForEvents(1, &wev);
 			clReleaseEvent(wev);
-			if(dbg) pf_dbg_wait += pfnowms() - t0;
+			if(dbg) pf_dbg_wait += gpunowms() - t0;
 		}
 		{
-			double t0 = dbg ? pfnowms() : 0.0;
+			double t0 = dbg ? gpunowms() : 0.0;
 			qwenpflayercopy(chpf_ring[ri], e, e1, &cctx);
-			if(dbg) pf_dbg_copy += pfnowms() - t0;
+			if(dbg) pf_dbg_copy += gpunowms() - t0;
 		}
 		{
-			double t0 = dbg ? pfnowms() : 0.0;
+			double t0 = dbg ? gpunowms() : 0.0;
 			err |= clEnqueueWriteBuffer(gpudmaq, pf_slab[slotbuf], CL_FALSE, base, sz,
 				chpf_ring[ri], 0, NULL, &chpf_rev[ri]);
 			clFlush(gpudmaq);
-			if(dbg) pf_dbg_enq += pfnowms() - t0;
+			if(dbg) pf_dbg_enq += gpunowms() - t0;
 		}
 		ri ^= 1;
 	}
@@ -11046,7 +11034,7 @@ gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
 		return;
 	if(nexp > chmoeperslab)
 		nexp = chmoeperslab;
-	t0 = chnowms();
+	t0 = gpunowms();
 
 	pthread_mutex_lock(&gpulock);
 	for(i = 0; i < chmoeperslab; i++){
@@ -11072,7 +11060,7 @@ gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
 	if(err != CL_SUCCESS)
 		gpuwarn("chpf moe dma", err);
 	{
-		double dt = chnowms() - t0;
+		double dt = gpunowms() - t0;
 		chpfstat_dmatot += dt;
 		chpfstat_dmawait += twait;
 		chpfstat_dmacopy += tcopy;
