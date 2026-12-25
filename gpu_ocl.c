@@ -10232,6 +10232,35 @@ chpfdmacopy(unsigned char *dst, int e0, int e1, void *arg)
 /* Generic double-buffered async MoE prefill DMA streamer on gpudmaq.
  * Shared backbone for streaming expert blobs of fixed stride into slab
  * buffers while the previous layer's compute runs on the alternate slab. */
+static void
+pfringensure(size_t ringsz)
+{
+	int ri0;
+
+	if(chpf_ring[0] != NULL && chpf_ring[1] != NULL)
+		return;
+	pthread_mutex_lock(&gpulock);
+	for(ri0 = 0; ri0 < 2; ri0++){
+		cl_int merr = CL_SUCCESS;
+		if(chpf_ring[ri0] != NULL)
+			continue;
+		chpf_ring_mem[ri0] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, ringsz, NULL, &merr);
+		if(merr == CL_SUCCESS && chpf_ring_mem[ri0] != NULL){
+			chpf_ring[ri0] = (unsigned char*)clEnqueueMapBuffer(gpudmaq, chpf_ring_mem[ri0], CL_TRUE,
+				CL_MAP_WRITE, 0, ringsz, 0, NULL, NULL, &merr);
+			if(merr != CL_SUCCESS || chpf_ring[ri0] == NULL){
+				clReleaseMemObject(chpf_ring_mem[ri0]);
+				chpf_ring_mem[ri0] = NULL;
+				chpf_ring[ri0] = malloc(ringsz);
+			}
+		} else {
+			chpf_ring_mem[ri0] = NULL;
+			chpf_ring[ri0] = malloc(ringsz);
+		}
+	}
+	pthread_mutex_unlock(&gpulock);
+}
+
 static cl_int
 pfdmarun(cl_mem slab, int nexp, long long str,
 	cl_event *evcomp, cl_event *evdma,
@@ -10243,29 +10272,7 @@ pfdmarun(cl_mem slab, int nexp, long long str,
 	cl_int err = CL_SUCCESS;
 	double twait = 0.0, tcopy = 0.0, tenq = 0.0;
 
-	if(chpf_ring[0] == NULL || chpf_ring[1] == NULL){
-		int ri0;
-		pthread_mutex_lock(&gpulock);
-		for(ri0 = 0; ri0 < 2; ri0++){
-			cl_int merr = CL_SUCCESS;
-			if(chpf_ring[ri0] != NULL)
-				continue;
-			chpf_ring_mem[ri0] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, ringsz, NULL, &merr);
-			if(merr == CL_SUCCESS && chpf_ring_mem[ri0] != NULL){
-				chpf_ring[ri0] = (unsigned char*)clEnqueueMapBuffer(gpudmaq, chpf_ring_mem[ri0], CL_TRUE,
-					CL_MAP_WRITE, 0, ringsz, 0, NULL, NULL, &merr);
-				if(merr != CL_SUCCESS || chpf_ring[ri0] == NULL){
-					clReleaseMemObject(chpf_ring_mem[ri0]);
-					chpf_ring_mem[ri0] = NULL;
-					chpf_ring[ri0] = malloc(ringsz);
-				}
-			} else {
-				chpf_ring_mem[ri0] = NULL;
-				chpf_ring[ri0] = malloc(ringsz);
-			}
-		}
-		pthread_mutex_unlock(&gpulock);
-	}
+	pfringensure(ringsz);
 	per = (int)(ringsz / (size_t)str);
 	if(per < 1)
 		per = 1;
@@ -10524,28 +10531,7 @@ gpumoepfdmarun(int slotbuf, int layer)
 		pf_expoff[slotbuf][e] = off;
 		off += (src->totbytes + 255) & ~255ULL;
 	}
-	if(chpf_ring[0] == NULL || chpf_ring[1] == NULL){
-		int ri0;
-		pthread_mutex_lock(&gpulock);
-		for(ri0 = 0; ri0 < 2; ri0++){
-			cl_int merr = CL_SUCCESS;
-			if(chpf_ring[ri0] != NULL) continue;
-			chpf_ring_mem[ri0] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, ringsz, NULL, &merr);
-			if(merr == CL_SUCCESS && chpf_ring_mem[ri0] != NULL){
-				chpf_ring[ri0] = (unsigned char*)clEnqueueMapBuffer(gpudmaq, chpf_ring_mem[ri0], CL_TRUE,
-					CL_MAP_WRITE, 0, ringsz, 0, NULL, NULL, &merr);
-				if(merr != CL_SUCCESS || chpf_ring[ri0] == NULL){
-					clReleaseMemObject(chpf_ring_mem[ri0]);
-					chpf_ring_mem[ri0] = NULL;
-					chpf_ring[ri0] = malloc(ringsz);
-				}
-			} else {
-				chpf_ring_mem[ri0] = NULL;
-				chpf_ring[ri0] = malloc(ringsz);
-			}
-		}
-		pthread_mutex_unlock(&gpulock);
-	}
+	pfringensure(ringsz);
 	pthread_mutex_lock(&pf_mu);
 	{
 		cl_event ec = pf_evcomp[slotbuf];
