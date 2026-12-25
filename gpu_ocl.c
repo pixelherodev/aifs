@@ -252,6 +252,92 @@ gpunowms(void)
 }
 
 static long long
+gpuvramscan(int selfonly)
+{
+	DIR *pd = NULL, *fd;
+	struct dirent *pe, *fe;
+	unsigned long long seen[256];
+	int nseen = 0, selfpid = (int)getpid();
+	long long total = 0;
+
+	if(!selfonly){
+		pd = opendir("/proc");
+		if(pd == NULL)
+			return -1;
+	}
+	for(;;){
+		char path[320];
+		int pid;
+		if(selfonly){
+			pid = selfpid;
+			snprintf(path, sizeof(path), "/proc/self/fdinfo");
+		} else {
+			pe = readdir(pd);
+			if(pe == NULL)
+				break;
+			pid = atoi(pe->d_name);
+			if(pid <= 0 || pid == selfpid || pe->d_name[0] < '0' || pe->d_name[0] > '9')
+				continue;
+			snprintf(path, sizeof(path), "/proc/%d/fdinfo", pid);
+		}
+		fd = opendir(path);
+		if(fd != NULL){
+			while((fe = readdir(fd)) != NULL){
+				char fpath[640], line[256];
+				FILE *fp;
+				int isxe = 0, haveid = 0, i, dup = 0;
+				unsigned long long cid = 0;
+				long long kib = 0;
+
+				if(fe->d_name[0] == '.')
+					continue;
+				snprintf(fpath, sizeof(fpath), "%s/%s", path, fe->d_name);
+				fp = fopen(fpath, "r");
+				if(fp == NULL)
+					continue;
+				while(fgets(line, sizeof(line), fp) != NULL){
+					if(strncmp(line, "drm-driver:", 11) == 0){
+						char *p = line + 11;
+						while(*p == ' ' || *p == '\t') p++;
+						isxe = (strncmp(p, "xe", 2) == 0 && (p[2] == '\n' || p[2] == '\r' || p[2] == '\0' || p[2] == ' '));
+					} else if(strncmp(line, "drm-client-id:", 14) == 0){
+						cid = strtoull(line + 14, NULL, 10);
+						haveid = 1;
+					} else if(strncmp(line, "drm-resident-vram0:", 19) == 0){
+						kib = strtoll(line + 19, NULL, 10);
+					}
+				}
+				fclose(fp);
+				if(!isxe || kib <= 0)
+					continue;
+				if(haveid){
+					for(i = 0; i < nseen; i++)
+						if(seen[i] == cid){ dup = 1; break; }
+					if(dup)
+						continue;
+					if(nseen < (int)(sizeof(seen) / sizeof(seen[0])))
+						seen[nseen++] = cid;
+				}
+				total += kib * 1024LL;
+			}
+			closedir(fd);
+		}
+		if(selfonly)
+			break;
+	}
+	if(pd != NULL)
+		closedir(pd);
+	return total;
+}
+
+static long long
+gpuvramself(void)
+{
+	long long v = gpuvramscan(1);
+	return (v > 0) ? v : 0;
+}
+
+static long long
 gpuvramext(void)
 {
 	static long long cached;
@@ -259,69 +345,15 @@ gpuvramext(void)
 	static int logged;
 	static long long lastlogged;
 	double nowms = gpunowms();
-	DIR *pd, *fd;
-	struct dirent *pe, *fe;
-	unsigned long long seen[256];
-	int nseen = 0, selfpid = (int)getpid();
-	long long total = 0;
+	long long total;
 
 	if(lastms > 0.0 && nowms - lastms < 500.0)
 		return cached;
 	lastms = nowms;
 
-	pd = opendir("/proc");
-	if(pd == NULL)
+	total = gpuvramscan(0);
+	if(total < 0)
 		return cached;
-	while((pe = readdir(pd)) != NULL){
-		char path[320];
-		int pid = atoi(pe->d_name);
-		if(pid <= 0 || pid == selfpid || pe->d_name[0] < '0' || pe->d_name[0] > '9')
-			continue;
-		snprintf(path, sizeof(path), "/proc/%d/fdinfo", pid);
-		fd = opendir(path);
-		if(fd == NULL)
-			continue;
-		while((fe = readdir(fd)) != NULL){
-			char fpath[640], line[256];
-			FILE *fp;
-			int isxe = 0, haveid = 0, i, dup = 0;
-			unsigned long long cid = 0;
-			long long kib = 0;
-
-			if(fe->d_name[0] == '.')
-				continue;
-			snprintf(fpath, sizeof(fpath), "%s/%s", path, fe->d_name);
-			fp = fopen(fpath, "r");
-			if(fp == NULL)
-				continue;
-			while(fgets(line, sizeof(line), fp) != NULL){
-				if(strncmp(line, "drm-driver:", 11) == 0){
-					char *p = line + 11;
-					while(*p == ' ' || *p == '\t') p++;
-					isxe = (strncmp(p, "xe", 2) == 0 && (p[2] == '\n' || p[2] == '\r' || p[2] == '\0' || p[2] == ' '));
-				} else if(strncmp(line, "drm-client-id:", 14) == 0){
-					cid = strtoull(line + 14, NULL, 10);
-					haveid = 1;
-				} else if(strncmp(line, "drm-resident-vram0:", 19) == 0){
-					kib = strtoll(line + 19, NULL, 10);
-				}
-			}
-			fclose(fp);
-			if(!isxe || kib <= 0)
-				continue;
-			if(haveid){
-				for(i = 0; i < nseen; i++)
-					if(seen[i] == cid){ dup = 1; break; }
-				if(dup)
-					continue;
-				if(nseen < (int)(sizeof(seen) / sizeof(seen[0])))
-					seen[nseen++] = cid;
-			}
-			total += kib * 1024LL;
-		}
-		closedir(fd);
-	}
-	closedir(pd);
 	cached = total;
 	if(total >= (256LL << 20) && (!logged || total - lastlogged >= (256LL << 20) || lastlogged - total >= (256LL << 20))){
 		long long lim = (gpuvramtotal * MAXUSAGE) / 100 - total;
@@ -620,11 +652,27 @@ devbufensure(DevBuf *b, size_t need, cl_mem_flags flags)
 	}
 	if(need < 65536)
 		need = 65536;
+	if(gpuvramtotal > 0 && gpuvrambytes + (long long)need > gpuvramlimit())
+		moecacheshrink((long long)need);
 	b->mem = clbufalloc_retry(flags, need, NULL, gpuactivesid, &err);
 	if(b->mem == NULL)
 		cldie("clCreateBuffer scratch failed", err);
 	b->cap = need;
 	gpuvrambytes += (long long)need;
+	if(need >= (16UL << 20)){
+		long long self = gpuvramself();
+		long long diff = self - gpuvrambytes;
+		if(diff >= (256LL << 20) || diff <= -(256LL << 20)){
+			struct tm tmv;
+			time_t nowt = time(NULL);
+			localtime_r(&nowt, &tmv);
+			fprintf(stderr, "[%02d:%02d:%02d] gpu_ocl: self xe VRAM resident=%.2f GiB tracked=%.2f GiB (limit %.2f GiB)\n",
+				tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
+				(double)self / (1024.0 * 1024.0 * 1024.0),
+				(double)gpuvrambytes / (1024.0 * 1024.0 * 1024.0),
+				(double)gpuvramlimit() / (1024.0 * 1024.0 * 1024.0));
+		}
+	}
 	return b->mem;
 }
 
