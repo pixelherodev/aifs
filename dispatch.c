@@ -432,9 +432,6 @@ dispatchinitbase(void)
 }
 
 #ifdef ARCH6
-extern void mxfp4gemv_avx2(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
-extern void mxfp4gemv_avx512(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
-
 static void
 gemvmxfp4run(Tensor *out, Tensor *w, Tensor *x, void (*kfn)(float*, uchar*, uchar*, float*, int, int))
 {

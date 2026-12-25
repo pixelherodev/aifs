@@ -1514,8 +1514,6 @@ chmoepar(AI *ai, LayerWeights *lw, float *scnorm, float *ffnnorm, float *out, in
 
 #ifdef USE_GPU
 #ifdef ARCH6
-extern void mxfp4gemv_avx2(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
-extern void mxfp4gemv_avx512(float *out, uchar *codes, uchar *scales, float *x, int rows, int cols);
 extern void mxfp4vnni_avx512(float *out, uchar *codes, uchar *scales, schar *xq, int *xsum, float *xs, int rows, int cols);
 extern void mxfp4vnni4_avx512(float *out, int outstride, uchar *codes, uchar *scales, schar **xq4, int **xsum4, float **xs4, int rows, int cols);
 #endif
@@ -3323,7 +3321,7 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 				}
 			}
 			if(lw->is_moe){
-				int nact = 0, run = 0;
+				int nact = 0;
 				vlong ebytes = 0;
 				static int sel[CHPFB_MAX][32];
 				static float wt[CHPFB_MAX][32];
@@ -3378,19 +3376,11 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 						for(i = 0; i < topk; i++){
 							if((cmasks[t] & (1u << i)) == 0)
 								sel[t][i] = -1;
-							else
-								cw.pf_ecnt[sel[t][i]]++;
 						}
-					}
-				} else {
-					for(t = 0; t < nt; t++){
-						for(i = 0; i < topk; i++)
-							cw.pf_ecnt[sel[t][i]]++;
 					}
 				}
 				nact = moecsrbuild(nt, topk, 32, ne, &sel[0][0], &wt[0][0],
 					cw.pf_act, cw.pf_eoff, cw.pf_ecnt, cw.pf_etok, cw.pf_ewt, cw.pf_tslot);
-				(void)run;
 				for(i = 0; i < nact; i++){
 					int eid = cw.pf_act[i];
 					ebytes += tbytes(&lw->mxw1[eid]) + tbytes(&lw->mxw2[eid]);
