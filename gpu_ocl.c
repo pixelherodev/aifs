@@ -1258,7 +1258,7 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 			size_t gsz[3] = { (size_t)((ntok + 31) / 32) * 16, 16, (size_t)((nrg + 15) / 16) };
 			size_t l32[3] = { 16, 16, 1 };
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
-			gpuprof.nextbytes = (unsigned long long)gsz[0] / 16ULL * (unsigned long long)nrg * 16ULL * (unsigned long long)nblk * 1056ULL
+			gpuprof.nextbytes = (unsigned long long)nrg * (unsigned long long)nblk * 1056ULL
 				+ (unsigned long long)ntok * ((unsigned long long)nsb * V3XACTSZ + (unsigned long long)nrg * 64ULL);
 			cllaunch(k_q8_t32_xmx, "q8_t32_xmx", 3, gsz, l32, a, 10, NULL);
 		} else {
@@ -1421,7 +1421,7 @@ enqueuegemm_qkv(cl_mem o1, int s1, GpuTensor *g1, cl_mem o2, int s2, GpuTensor *
 			AMEM(out3), AINT(s3), AMEM(b3), AINT(nrg3),
 			AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(ntok),
 		};
-		gpuprof.nextbytes = (unsigned long long)(gsz[0] / 16ULL) * (unsigned long long)ntot * 16ULL * (unsigned long long)nblk * 1056ULL
+		gpuprof.nextbytes = (unsigned long long)ntot * (unsigned long long)nblk * 1056ULL
 			+ (unsigned long long)ntok * ((unsigned long long)nsb * V3XACTSZ + (unsigned long long)ntot * 64ULL);
 		cllaunch(k_q8_qkv_t32_xmx, "q8_qkv_t32_xmx", 3, gsz, l32, a, 16, NULL);
 	} else {
@@ -3207,9 +3207,10 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 				AINT(m->dmodel), AINT(nblkup), AINT(nsbmid), AINT(hcc), AFLT(invhc), AINT(ntok), AINT(writef32), AINT(writeq8)
 			};
 			gpuprof.bucket = GPROFHCGEMM;
-			gpuprof.nextbytes = (unsigned long long)((ntok + 15) >> 4) * (unsigned long long)hcc * (unsigned long long)(m->dmodel >> 4) * (unsigned long long)nblkup * 1056ULL
+			gpuprof.nextbytes = (unsigned long long)hcc * (unsigned long long)(m->dmodel >> 4) * (unsigned long long)nblkup * 1056ULL
 				+ (unsigned long long)ntok * (unsigned long long)hcc * (unsigned long long)m->dmodel * 4ULL
-				+ (unsigned long long)ntok * (unsigned long long)nsbd * (unsigned long long)nsbmid * V3XACTSZ;
+				+ (unsigned long long)ntok * (unsigned long long)nsbmid * V3XACTSZ
+				+ (unsigned long long)ntok * ((unsigned long long)writef32 * (unsigned long long)m->dmodel * 4ULL + (unsigned long long)writeq8 * (unsigned long long)nsbd * V3XACTSZ);
 			cllaunch(khcupmixq8xmx16, "hcupmixq8xmx16", 3, gsz, lsz, a, 13, NULL);
 		/* ntok=1 is valid: the kernel zero-fills the 7 inactive token slots
 	 * (lx/ld/lxsum) and every write guards on nt, so m=1 contributes nothing
@@ -3299,7 +3300,7 @@ enqgemvab(cl_mem outa, cl_mem outb, int idwa, int idwb, cl_mem xbuf, int rows, i
 		size_t tgsz[2] = { (size_t)((nrg + 15) >> 4) * 16UL, 16UL * (size_t)((ntok + 31) >> 5) };
 		size_t tlsz[2] = { 16UL, 16UL };
 		ClArg ta[] = { AMEM(outa), AMEM(outb), AMEM(wabuf), AMEM(wbbuf), AMEM(xbuf), AINT(rows), AINT(cols), AINT(ntok) };
-		gpuprof.nextbytes = (unsigned long long)((ntok + 31) >> 5) * (unsigned long long)(2 * rows) * (unsigned long long)cols * 4ULL
+		gpuprof.nextbytes = (unsigned long long)(2 * rows) * (unsigned long long)cols * 4ULL
 			+ (unsigned long long)ntok * (unsigned long long)(cols + 2 * rows) * 4ULL;
 		cllaunch(kgemvf32abt16, "gemvf32abt16", 2, tgsz, tlsz, ta, 8, NULL);
 		return;
@@ -4364,7 +4365,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 				AMEM(devmoelogits.mem), AMEM(devshgate.mem), AMEM(wg), AMEM(wsh), AMEM(devxb.mem),
 				AINT(m->nexperts), AINT(m->dmodel), AINT(hasshg), AINT(ntok),
 			};
-			gpuprof.nextbytes = (unsigned long long)((ntok + 31) >> 5) * (unsigned long long)nrows * (unsigned long long)m->dmodel * 4ULL
+			gpuprof.nextbytes = (unsigned long long)nrows * (unsigned long long)m->dmodel * 4ULL
 				+ (unsigned long long)ntok * (unsigned long long)(m->dmodel + m->nexperts) * 4ULL;
 			cllaunch(kmoegatef32t16, "moegatef32t16", 2, tgsz, tlsz, a, 9, NULL);
 		} else {
@@ -10623,7 +10624,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		size_t lsz[3] = { 16, 16, 1 };
 		cl_mem dm = buf_dummy;
 		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(devhotxq8.mem), AINT(zero), AINT(moedff), AINT(nrg13), AINT(dmodel), AMEM(pf_slab[slotbuf]), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
-		gpuprof.nextbytes = (unsigned long long)((tottoks + 31) >> 5) * 2ULL * (unsigned long long)moedff * (unsigned long long)(dmodel >> 6) * 1056ULL
+		gpuprof.nextbytes = (unsigned long long)moecache.nexperts * 2ULL * (unsigned long long)nrg13 * (unsigned long long)(dmodel >> 6) * 1056ULL
 			+ (unsigned long long)tottoks * (2ULL * (unsigned long long)moedff * 4ULL + (unsigned long long)insb * V3XACTSZ);
 		cllaunch(kgrq8ew13t32, "grouped_q8_ew13_t32", 3, gsz, lsz, a, 16, NULL);
 	} else {
@@ -10651,7 +10652,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		size_t lsz[3] = { 16, 16, 1 };
 		cl_mem dm = buf_dummy;
 		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(dmodel), AINT(nrg2), AINT(moedff), AMEM(pf_slab[slotbuf]), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
-		gpuprof.nextbytes = (unsigned long long)((tottoks + 31) >> 5) * (unsigned long long)dmodel * (unsigned long long)(moedff >> 6) * 1056ULL
+		gpuprof.nextbytes = (unsigned long long)moecache.nexperts * (unsigned long long)nrg2 * (unsigned long long)(moedff >> 6) * 1056ULL
 			+ (unsigned long long)tottoks * ((unsigned long long)dmodel * 4ULL + (unsigned long long)nsb * V3XACTSZ);
 		cllaunch(kgrq8ew2t32, "grouped_q8_ew2_t32", 3, gsz, lsz, a, 14, NULL);
 	} else {
