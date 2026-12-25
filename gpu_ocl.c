@@ -3307,6 +3307,8 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 			size_t gsz[2] = { 256, (size_t)ntok * (size_t)hcc };
 			size_t lsz[2] = { 256, 1 };
 			ClArg a[] = { AMEM(devhcnorm.mem), AMEM(devhcq8.mem), AMEM(inbuf), AMEM(wnorm), AMEM(ipart), AMEM(winj), AINT(m->dmodel), AINT(hcc), AFLT(m->eps), AINT(fuseinj) };
+			gpuprof.nextbytes = (unsigned long long)ntok * (unsigned long long)hcc * (2ULL * (unsigned long long)m->dmodel * 4ULL + (unsigned long long)(m->dmodel >> 6) * V3XACTSZ)
+				+ (unsigned long long)hcc * (unsigned long long)m->dmodel * 4ULL;
 			cllaunch(k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 2, gsz, lsz, a, 10, NULL);
 		}
 		gpuprof.bucket = GPROFHCGEMM;
@@ -3393,6 +3395,7 @@ enqhcadd(cl_mem xbuf, cl_mem ybuf, cl_mem injbuf, int dim, int hccount, int ntok
 	size_t lsz[2] = { 256, 1 };
 	ClArg a[] = { AMEM(xbuf), AMEM(ybuf), AMEM(injbuf), AINT(dim), AINT(hccount), AINT(ntok) };
 
+	gpuprof.nextbytes = (unsigned long long)ntok * (2ULL * (unsigned long long)hccount * (unsigned long long)dim * 4ULL + (unsigned long long)dim * 4ULL + (unsigned long long)hccount * 4ULL);
 	cllaunch(k_hc_inject_add, "hc_inject_add", 2, gsz, lsz, a, 6, NULL);
 }
 
@@ -4259,6 +4262,8 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				AINT(fidx), AINT(maxblks), AINT(m->idxnheads), AINT(qkdim),
 				AINT(m->idxheaddim), AINT(comp), AINT(cursp), AINT(maxnblk), AINT(tokoff),
 			};
+			gpuprof.nextbytes = (unsigned long long)maxnblk * (unsigned long long)m->idxheaddim * 2ULL
+				+ (unsigned long long)cur * ((unsigned long long)qkdim * 4ULL + (unsigned long long)maxnblk * 4ULL);
 			cllaunch(kqsascore, "qsascore", 3, sgsz, slsz, sa, 12, NULL);
 		}
 		{
@@ -4268,6 +4273,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				AMEM(devqsatopblk.mem), AMEM(devqsascores.mem),
 				AINT(comp), AINT(kblk), AINT(cursp), AINT(maxnblk),
 			};
+			gpuprof.nextbytes = (unsigned long long)cur * ((unsigned long long)maxnblk + (unsigned long long)kblk) * 4ULL;
 			cllaunch(kqsatopk, "qsatopk", 2, tgsz, tlsz, ta, 6, NULL);
 		}
 		if(nsplits > 1){
@@ -5093,6 +5099,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 			size_t ngsz[3] = { 32, nhpad, (size_t)tot };
 			size_t nlsz[3] = { 32, 8, 1 };
 			ClArg na[] = { AMEM(devyq8.mem), AMEM(devgy.mem), AMEM(scratcho2.mem), AMEM(lnbuf), AINT(m->valdim), AINT(m->nvheads), AFLT(m->eps), AINT(m->gdnsigmoid) };
+			gpuprof.nextbytes = (unsigned long long)tot * (2ULL * (unsigned long long)m->valdim * 4ULL + (unsigned long long)m->nvheads * V3XACTSZ) + 512ULL;
 			cllaunch(k_gdn_gated_norm_quant, "gdn_gated_norm_quant", 3, ngsz, nlsz, na, 8, NULL);
 		}
 	}
@@ -5215,6 +5222,7 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 					AINT(m->idxheaddim), AINT(m->idxcompress), AINT(maxblks),
 					AINT(m->ropedim), AFLT(m->eps), AINT(sp), AINT(bntok), AINT(vflag), AINT(tokoff),
 				};
+				gpuprof.nextbytes = (unsigned long long)bntok * ((unsigned long long)idxqkdim * 4ULL + (unsigned long long)m->idxheaddim * 2ULL);
 				cllaunch(kqsakupdate, "qsakupdate", 1, &kgsz, &kgsz, ka, 20, NULL);
 			}
 			tokoff += bntok;
@@ -5269,6 +5277,7 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 				AINT(m->dhead), AINT(m->ropedim), AINT(wcap), AINT(m->attngate),
 				AINT(flags), AFLT(m->eps), AINT(sp), AINT(tokoff),
 			};
+			gpuprof.nextbytes = (unsigned long long)bntok * ((unsigned long long)(m->nheads * 2 + m->nkvheads * 2) * (unsigned long long)m->dhead * 4ULL + (unsigned long long)m->nkvheads * (unsigned long long)m->dhead);
 			cllaunch(k_attn_norm_rope_kv, "attn_norm_rope_kv", 2, gsz, lsz, a, 24, NULL);
 			if(!ismtp && !gs->kvresident){
 				int h;
@@ -6898,6 +6907,8 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 		if(m->hccount > 0){
 			size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
+			gpuprof.nextbytes = (unsigned long long)tottoks * (unsigned long long)dmodel * 4ULL
+				+ (unsigned long long)ntok * (2ULL * (unsigned long long)m->hccount + (hasshared ? 1ULL : 0ULL)) * (unsigned long long)dmodel * 4ULL;
 			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, hgsz, clsz, ca, 12, NULL);
 		} else {
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok) };
@@ -10275,6 +10286,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		size_t ggsz[2] = { ((size_t)rowu32 + 63) & ~63UL, (size_t)tottoks };
 		size_t glsz[2] = { 64, 1 };
 		ClArg ga[] = { AMEM(devhotxq8.mem), AMEM(scratchx.mem), AMEM(devtokidx.mem), AINT(rowu32), AINT(tottoks) };
+		gpuprof.nextbytes = (unsigned long long)tottoks * (2ULL * (unsigned long long)rowu32 * 4ULL + 4ULL);
 		cllaunch(kgatherq8all, "gatherq8all", 2, ggsz, glsz, ga, 5, NULL);
 	}
 
@@ -10306,6 +10318,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		size_t sgsz[2] = { (size_t)nsb * 32, (size_t)tottoks };
 		size_t slsz[2] = { 32, 1 };
 		ClArg a[] = { AMEM(scratchhbq8.mem), AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AINT(moedff) };
+		gpuprof.nextbytes = (unsigned long long)tottoks * (2ULL * (unsigned long long)moedff * 4ULL + (unsigned long long)nsb * V3XACTSZ);
 		cllaunch(k_swiglu_quant, "swiglu_rht32_quant", 2, sgsz, slsz, a, 4, NULL);
 	}
 
@@ -10340,6 +10353,8 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		if(m->hccount > 0){
 			size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
+			gpuprof.nextbytes = (unsigned long long)tottoks * (unsigned long long)dmodel * 4ULL
+				+ (unsigned long long)ntok * (2ULL * (unsigned long long)m->hccount + (hasshared ? 1ULL : 0ULL)) * (unsigned long long)dmodel * 4ULL;
 			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, hgsz, clsz, ca, 12, NULL);
 		} else {
 			size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
@@ -10488,6 +10503,7 @@ gpumoepflayer(int slotbuf, int layer, int ntok, int nused, int chunkstride,
 		size_t ggsz[2] = { ((size_t)rowu32 + 63) & ~63UL, (size_t)tottoks };
 		size_t glsz[2] = { 64, 1 };
 		ClArg ga[] = { AMEM(devhotxq8.mem), AMEM(scratchx.mem), AMEM(devtokidx.mem), AINT(rowu32), AINT(tottoks) };
+		gpuprof.nextbytes = (unsigned long long)tottoks * (2ULL * (unsigned long long)rowu32 * 4ULL + 4ULL);
 		cllaunch(kgatherq8all, "gatherq8all", 2, ggsz, glsz, ga, 5, NULL);
 	}
 
@@ -10504,6 +10520,7 @@ gpumoepflayer(int slotbuf, int layer, int ntok, int nused, int chunkstride,
 		size_t sgsz[2] = { (size_t)nsb * 32, (size_t)tottoks };
 		size_t slsz[2] = { 32, 1 };
 		ClArg a[] = { AMEM(scratchhbq8.mem), AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AINT(moedff) };
+		gpuprof.nextbytes = (unsigned long long)tottoks * (2ULL * (unsigned long long)moedff * 4ULL + (unsigned long long)nsb * V3XACTSZ);
 		cllaunch(k_swiglu_quant, "swiglu_rht32_quant", 2, sgsz, slsz, a, 4, NULL);
 	}
 
@@ -10525,6 +10542,8 @@ gpumoepflayer(int slotbuf, int layer, int ntok, int nused, int chunkstride,
 		if(m->hccount > 0){
 			size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
+			gpuprof.nextbytes = (unsigned long long)tottoks * (unsigned long long)dmodel * 4ULL
+				+ (unsigned long long)ntok * (2ULL * (unsigned long long)m->hccount + (hasshared ? 1ULL : 0ULL)) * (unsigned long long)dmodel * 4ULL;
 			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, hgsz, clsz, ca, 12, NULL);
 		} else {
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok) };
