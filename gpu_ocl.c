@@ -127,6 +127,7 @@ static cl_kernel kgatherq8all;
 static cl_kernel kscatteraddall;
 static cl_kernel kscatteraddcommit;
 static cl_kernel khcscatteraddcommit;
+static cl_kernel kscatteraddacc, khcscatteraddacc;
 static cl_kernel krepackz7inplace;
 static cl_kernel krepackd25hinplace;
 static cl_kernel kgrz7ew13, kgrz7ew13sw, kgrz7ew2, kgrd25hew13, kgrd25hew13sw, kgrd25hew2;
@@ -150,7 +151,7 @@ static cl_kernel kq8hcinjt8xmx;
 static cl_kernel kmoegatef32t16;
 static cl_kernel kmoepftopk, kmoepfmeta, kmoepfscatter;
 static cl_kernel kgrq4ew13t32, kgrq4ew2t32;
-static cl_kernel kgrq8ew13t32, kgrq8ew2t32;
+static cl_kernel kgrq8ew13t32, kgrq8ew2t32, kgrq8ew2t32acc;
 static cl_kernel kgemvf32abt16;
 static cl_kernel kq8pairskt1;
 static cl_kernel kq8pairskt8xmx;
@@ -768,11 +769,11 @@ arenasub(ArenaBuf *b, size_t off, size_t need)
 }
 
 static void
-arenamoebind(int tottoks, int moedff, int dmodel, int nsb, int insb, int needhb, int needhx)
+arenamoebind(int tottoks, int moedff, int dmodel, int nsb, int insb, int needhb, int needhx, int needtmp)
 {
 	size_t shb = needhb ? arenaalignup((size_t)tottoks * (size_t)moedff * sizeof(float)) : 0;
 	size_t shx = needhx ? arenaalignup((size_t)tottoks * (size_t)insb * V3XACTSZ) : 0;
-	size_t stmp = arenaalignup((size_t)tottoks * (size_t)dmodel * sizeof(float));
+	size_t stmp = needtmp ? arenaalignup((size_t)tottoks * (size_t)dmodel * sizeof(float)) : 0;
 	size_t shbq8 = arenaalignup((size_t)tottoks * (size_t)nsb * V3XACTSZ);
 	size_t oq8 = (2 * shb + shx > stmp) ? (2 * shb + shx) : stmp;
 	size_t tot = oq8 + shbq8;
@@ -784,8 +785,9 @@ arenamoebind(int tottoks, int moedff, int dmodel, int nsb, int insb, int needhb,
 	}
 	if(needhx)
 		arenasub(&devhotxq8, 2 * shb, shx);
-	/* devmoetmp is written by ew2 only after swiglu_rht32_quant finishes reading hb1/hb3. */
-	arenasub(&devmoetmp, 0, stmp);
+	if(needtmp)
+		/* devmoetmp is written by ew2 only after swiglu_rht32_quant finishes reading hb1/hb3. */
+		arenasub(&devmoetmp, 0, stmp);
 	arenasub(&scratchhbq8, oq8, shbq8);
 }
 
@@ -1191,6 +1193,8 @@ initkernels(void)
 		{ &kscatteraddall,         "scatteraddall", 0 },
 		{ &kscatteraddcommit,      "scatteraddcommit", 0 },
 		{ &khcscatteraddcommit,    "hcscatteraddcommit", 0 },
+		{ &kscatteraddacc,         "scatteraddacc", 0 },
+		{ &khcscatteraddacc,       "hcscatteraddacc", 0 },
 		{ &krepackz7inplace,       "repackz7inplace", 0 },
 		{ &krepackd25hinplace,     "repackd25hinplace", 0 },
 		{ &kgrz7ew13,              "groupedz7ew13", 1 },
@@ -1229,6 +1233,7 @@ initkernels(void)
 		{ &kgrq4ew2t32,              "groupedq4ew2t32", 0 },
 		{ &kgrq8ew13t32,             "groupedq8ew13t32", 0 },
 		{ &kgrq8ew2t32,              "groupedq8ew2t32", 0 },
+		{ &kgrq8ew2t32acc,           "groupedq8ew2t32acc", 0 },
 		{ &kgemvf32abt16,            "gemvf32abt16", 0 },
 		{ &kq8pairskt1,              "q8pairskt1", 0 },
 		{ &kq8pairskt8xmx,           "q8pairskt8xmx", 0 },
@@ -7112,7 +7117,7 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 
 	pthread_mutex_lock(&gpulock);
-	arenamoebind(tottoks, moedff, dmodel, nsb, insb, !fused13, ntok > 1);
+	arenamoebind(tottoks, moedff, dmodel, nsb, insb, !fused13, ntok > 1, 1);
 	devbufensure(&devhotmoe, outbytes, CL_MEM_READ_WRITE);
 	devbufensure(&devmoejobs, (size_t)njobs * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
 	devbufensure(&devtokidx, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
@@ -10528,7 +10533,9 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	}
 	devbufensure(&devexpcur, (size_t)ne * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devexpbase, (size_t)ne * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
-	arenamoebind(tottoks, moedff, dmodel, nsb, insb, 1, 1);
+	arenamoebind(tottoks, moedff, dmodel, nsb, insb, 1, 1, !useq8t32);
+	if(useq8t32)
+		devbufensure(&devhotmoe, (size_t)ntok * (size_t)dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devmoejobs, (size_t)maxjobs * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
 	devbufensure(&devtokidx, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devtokoff, (size_t)(ntok + 1) * sizeof(int), CL_MEM_READ_WRITE);
@@ -10610,15 +10617,19 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	if(useq4t32){
 		launchew2kind(kgrq4ew2t32, "grouped_q4_ew2_t32", GPU_Q4_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
 	} else if(useq8t32){
+		float zero = 0.0f;
+		size_t outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 		size_t gsz[3] = { (size_t)((nrg2 + 15) / 16) * 16, 16, (size_t)maxjobs };
 		size_t lsz[3] = { 16, 16, 1 };
-		cl_mem dm = buf_dummy;
-		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(dmodel), AINT(nrg2), AINT(moedff), AMEM(pf_slab[slotbuf]), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
-		gpuprof.nextbytes = (unsigned long long)moecache.nexperts * (unsigned long long)nrg2 * (unsigned long long)(moedff >> 6) * 1056ULL
-			+ (unsigned long long)tottoks * ((unsigned long long)dmodel * 4ULL + (unsigned long long)nsb * V3XACTSZ);
-		gpuprof.nextops = 2ULL * (unsigned long long)tottoks * (unsigned long long)dmodel * (unsigned long long)moedff;
-		gpuprof.nextopsf16 = 0;
-		cllaunch(kgrq8ew2t32, "grouped_q8_ew2_t32", 3, gsz, lsz, a, 14, NULL);
+		clEnqueueFillBuffer(gpuq, devhotmoe.mem, &zero, sizeof(zero), 0, outbytes, 0, NULL, NULL);
+		{
+			ClArg a[] = { AMEM(devhotmoe.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AINT(dmodel), AINT(nrg2), AINT(moedff), AMEM(pf_slab[slotbuf]) };
+			gpuprof.nextbytes = (unsigned long long)moecache.nexperts * (unsigned long long)nrg2 * (unsigned long long)(moedff >> 6) * 1056ULL
+				+ (unsigned long long)tottoks * ((unsigned long long)nsb * V3XACTSZ + 8ULL) + outbytes;
+			gpuprof.nextops = 2ULL * (unsigned long long)tottoks * (unsigned long long)dmodel * (unsigned long long)moedff;
+			gpuprof.nextopsf16 = 0;
+			cllaunch(kgrq8ew2t32acc, "grouped_q8_ew2_t32_acc", 3, gsz, lsz, a, 9, NULL);
+		}
 	} else {
 		if(mask2 & (1 << GPU_Z7_K128))
 			launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
@@ -10634,7 +10645,18 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 		size_t clsz[2] = { 256, 1 };
 		cl_mem shbuf = hasshared ? scratchshout.mem : buf_dummy;
 		gpuprof.bucket = GPROFMOECOMMIT;
-		if(m->hccount > 0){
+		if(useq8t32){
+			if(m->hccount > 0){
+				size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
+				ClArg ca[] = { AMEM(devx.mem), AMEM(devhotmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
+				gpuprof.nextbytes = (unsigned long long)ntok * (1ULL + 2ULL * (unsigned long long)m->hccount + (hasshared ? 1ULL : 0ULL)) * (unsigned long long)dmodel * 4ULL;
+				cllaunch(khcscatteraddacc, "hcscatteraddacc", 2, hgsz, clsz, ca, 9, NULL);
+			} else {
+				size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
+				ClArg ca[] = { AMEM(devx.mem), AMEM(devhotmoe.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok) };
+				cllaunch(kscatteraddacc, "scatteraddacc", 2, cgsz, clsz, ca, 7, NULL);
+			}
+		} else if(m->hccount > 0){
 			size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
 			gpuprof.nextbytes = (unsigned long long)tottoks * (unsigned long long)dmodel * 4ULL
@@ -10763,7 +10785,7 @@ gpumoepflayer(int slotbuf, int layer, int ntok, int nused, int chunkstride,
 			clReleaseEvent(ed);
 		}
 	}
-	arenamoebind(tottoks, moedff, dmodel, nsb, insb, 1, 1);
+	arenamoebind(tottoks, moedff, dmodel, nsb, insb, 1, 1, 1);
 	devbufensure(&devmoejobs, (size_t)njobs * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
 	devbufensure(&devtokidx, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devtokoff, (size_t)(ntok + 1) * sizeof(int), CL_MEM_READ_WRITE);
