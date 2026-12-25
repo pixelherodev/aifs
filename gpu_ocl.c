@@ -235,6 +235,38 @@ static DevBuf devroutexp, devroutwt, devexpcnt, devexpcur, devexpbase;
 static int gpupf_skipread;
 static ArenaBuf devhcnorm, devhcq8, devhcmid, devhcgate;
 static DevBuf devhcinj, devhcinjpart;
+static cl_mem kvrdpin_mem;
+static unsigned char *kvrdpin_ptr;
+static size_t kvrdpin_cap;
+static cl_event kvrdpin_ev;
+static GpuSession *kvrdpin_gs;
+static int kvrdpin_fidx, kvrdpin_sp0, kvrdpin_nkv;
+static size_t kvrdpin_kb, kvrdpin_vb;
+
+static void
+kvrdpindrain(void)
+{
+	int h;
+	if(kvrdpin_ev == NULL)
+		return;
+	clWaitForEvents(1, &kvrdpin_ev);
+	clReleaseEvent(kvrdpin_ev);
+	kvrdpin_ev = NULL;
+	if(kvrdpin_gs != NULL && kvrdpin_gs->hostkcache != NULL && kvrdpin_gs->hostvcache != NULL){
+		size_t pkstr = (size_t)kvrdpin_gs->capseq * kvrdpin_gs->krowb;
+		size_t pvstr = (size_t)kvrdpin_gs->capseq * kvrdpin_gs->vrowb;
+		size_t pko = (size_t)kvrdpin_nkv * kvrdpin_kb;
+		for(h = 0; h < kvrdpin_nkv; h++){
+			size_t psl = (size_t)kvrdpin_fidx * (size_t)kvrdpin_nkv + (size_t)h;
+			memcpy(kvrdpin_gs->hostkcache + psl * pkstr + (size_t)kvrdpin_sp0 * kvrdpin_gs->krowb,
+				kvrdpin_ptr + (size_t)h * kvrdpin_kb, kvrdpin_kb);
+			memcpy(kvrdpin_gs->hostvcache + psl * pvstr + (size_t)kvrdpin_sp0 * kvrdpin_gs->vrowb,
+				kvrdpin_ptr + pko + (size_t)h * kvrdpin_vb, kvrdpin_vb);
+		}
+	}
+	kvrdpin_gs = NULL;
+}
+
 static DevBuf devknew, devvnew, devkstage, devvstage, devkvmissdst, devklayer, devvlayer;
 static cl_mem kvpinbuf;
 static unsigned char *kvpinptr;
@@ -2291,7 +2323,9 @@ initfail:
 			if(*devp[i] != NULL)
 				clReleaseMemObject(*devp[i]);
 		}
-		free(gs->hostkcache);
+		if(kvrdpin_gs == gs)
+		kvrdpindrain();
+	free(gs->hostkcache);
 		free(gs->hostvcache);
 		kvcachefree(gs);
 		gpuvrambytes -= gs->vrambytes;
@@ -2757,6 +2791,8 @@ gpusessionfree(int sessid)
 	}
 	if(gs->hostkcache != NULL || gs->hostvcache != NULL)
 		gpufinish("gpusessionfree dramkv");
+	if(kvrdpin_gs == gs)
+		kvrdpindrain();
 	free(gs->hostkcache);
 	free(gs->hostvcache);
 	gs->hostkcache = NULL;
@@ -3120,7 +3156,9 @@ gpusessionensurecap(int sessid, GpuSession *gs, int needpos)
 			if(gs->hostvcache != NULL)
 				memcpy(nhv + si * newvs, gs->hostvcache + si * oldvs, oldvs);
 		}
-		free(gs->hostkcache);
+		if(kvrdpin_gs == gs)
+		kvrdpindrain();
+	free(gs->hostkcache);
 		free(gs->hostvcache);
 		gs->hostkcache = nhk;
 		gs->hostvcache = nhv;
@@ -5795,19 +5833,53 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 			GpuSession *kgs = &gpusessions[sessids[0] - 1];
 			size_t kstr = (size_t)kgs->capseq * kgs->krowb, vstr = (size_t)kgs->capseq * kgs->vrowb;
 			size_t kb = (size_t)tot * kgs->krowb, vb = (size_t)tot * kgs->vrowb;
+			size_t need = (size_t)m->nkvheads * (kb + vb);
 			cl_int err = CL_SUCCESS;
-			for(h = 0; h < m->nkvheads; h++){
-				size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
-				size_t ksrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->krowb;
-				size_t vsrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->vrowb;
-				err |= clEnqueueReadBuffer(gpuq, devklayer.mem, CL_FALSE, ksrc, kb,
-					kgs->hostkcache + sl * kstr + (size_t)sp0 * kgs->krowb, 0, NULL, NULL);
-				err |= clEnqueueReadBuffer(gpuq, devvlayer.mem, CL_FALSE, vsrc, vb,
-					kgs->hostvcache + sl * vstr + (size_t)sp0 * kgs->vrowb, 0, NULL, NULL);
+			kvrdpindrain();
+			if(kvrdpin_ptr == NULL || kvrdpin_cap < need){
+				if(kvrdpin_mem != NULL){
+					clEnqueueUnmapMemObject(gpuq, kvrdpin_mem, kvrdpin_ptr, 0, NULL, NULL);
+					clFinish(gpuq);
+					clReleaseMemObject(kvrdpin_mem);
+					kvrdpin_mem = NULL;
+					kvrdpin_ptr = NULL;
+				}
+				kvrdpin_ptr = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpuq, CL_MAP_READ, &kvrdpin_mem, &err);
+				kvrdpin_cap = (kvrdpin_ptr != NULL) ? need : 0;
+			}
+			if(kvrdpin_ptr != NULL){
+				size_t ko = (size_t)m->nkvheads * kb;
+				for(h = 0; h < m->nkvheads; h++){
+					size_t ksrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->krowb;
+					size_t vsrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->vrowb;
+					err |= clEnqueueReadBuffer(gpuq, devklayer.mem, CL_FALSE, ksrc, kb,
+						kvrdpin_ptr + (size_t)h * kb, 0, NULL, NULL);
+					err |= clEnqueueReadBuffer(gpuq, devvlayer.mem, CL_FALSE, vsrc, vb,
+						kvrdpin_ptr + ko + (size_t)h * vb, 0, NULL,
+						(h == m->nkvheads - 1) ? &kvrdpin_ev : NULL);
+				}
+				kvrdpin_gs = kgs;
+				kvrdpin_fidx = fidx;
+				kvrdpin_sp0 = sp0;
+				kvrdpin_nkv = m->nkvheads;
+				kvrdpin_kb = kb;
+				kvrdpin_vb = vb;
+			} else {
+				for(h = 0; h < m->nkvheads; h++){
+					size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
+					size_t ksrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->krowb;
+					size_t vsrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->vrowb;
+					err |= clEnqueueReadBuffer(gpuq, devklayer.mem, CL_FALSE, ksrc, kb,
+						kgs->hostkcache + sl * kstr + (size_t)sp0 * kgs->krowb, 0, NULL, NULL);
+					err |= clEnqueueReadBuffer(gpuq, devvlayer.mem, CL_FALSE, vsrc, vb,
+						kgs->hostvcache + sl * vstr + (size_t)sp0 * kgs->vrowb, 0, NULL, NULL);
+				}
 			}
 			if(err != CL_SUCCESS)
 				gpuwarn("dramkv read kvlayer", err);
 			kvcacheinval(kgs, fidx, sp0, tot, m->idxcompress > 0 ? m->idxcompress : 4);
+		} else {
+			kvrdpindrain();
 		}
 	}
 
