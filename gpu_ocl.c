@@ -9924,29 +9924,51 @@ chmoedbg(void)
 	return cached;
 }
 
-void
-gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
-	void (*parcopy)(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long str, long long w1b))
-{
-	int eid, i, per, ri = 0, dbg = chmoedbg();
-	double t0 = 0.0, tcopy = 0.0, twait = 0.0, tenq = 0.0;
-	cl_ulong w1b = (cl_ulong)chmoew1b, w2b = (cl_ulong)chmoew2b, str = (cl_ulong)chmoestride;
-	size_t ringsz = 64ULL << 20;
-	cl_int err = CL_SUCCESS;
+typedef struct PfDmaCopyCtx PfDmaCopyCtx;
+struct PfDmaCopyCtx {
+	void **w1ptrs, **w2ptrs;
+	long long str, w1b, w2b;
+	void (*parcopy)(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long str, long long w1b);
+};
 
-	if(!chready || gpudmaq == NULL || slotbuf < 0 || slotbuf >= 2)
+static void
+chpfdmacopy(unsigned char *dst, int e0, int e1, void *arg)
+{
+	PfDmaCopyCtx *c = (PfDmaCopyCtx*)arg;
+	int i;
+
+	if(c->parcopy != NULL){
+		c->parcopy(dst, e0, e1, c->w1ptrs, c->w2ptrs, c->str, c->w1b);
 		return;
-	if(nexp <= 0)
-		return;
-	if(nexp > chmoeperslab)
-		nexp = chmoeperslab;
-	t0 = chnowms();
+	}
+	for(i = e0; i < e1; i++){
+		size_t doff = (size_t)(i - e0) * (size_t)c->str;
+		memcpy(dst + doff, c->w1ptrs[i], (size_t)c->w1b);
+		memcpy(dst + doff + (size_t)c->w1b, c->w2ptrs[i], (size_t)c->w2b);
+	}
+}
+
+/* Generic double-buffered async MoE prefill DMA streamer on gpudmaq.
+ * Shared backbone for streaming expert blobs of fixed stride into slab
+ * buffers while the previous layer's compute runs on the alternate slab. */
+static cl_int
+pfdmarun(cl_mem slab, int nexp, long long str,
+	cl_event *evcomp, cl_event *evdma,
+	void (*copyfn)(unsigned char *dst, int e0, int e1, void *ctx), void *copyctx,
+	double *waitout, double *copyout, double *enqout)
+{
+	size_t ringsz = 64ULL << 20;
+	int eid, per, ri = 0;
+	cl_int err = CL_SUCCESS;
+	double twait = 0.0, tcopy = 0.0, tenq = 0.0;
+
 	if(chpf_ring[0] == NULL || chpf_ring[1] == NULL){
 		int ri0;
 		pthread_mutex_lock(&gpulock);
 		for(ri0 = 0; ri0 < 2; ri0++){
-			if(chpf_ring[ri0] != NULL) continue;
 			cl_int merr = CL_SUCCESS;
+			if(chpf_ring[ri0] != NULL)
+				continue;
 			chpf_ring_mem[ri0] = clCreateBuffer(gpuctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, ringsz, NULL, &merr);
 			if(merr == CL_SUCCESS && chpf_ring_mem[ri0] != NULL){
 				chpf_ring[ri0] = (unsigned char*)clEnqueueMapBuffer(gpudmaq, chpf_ring_mem[ri0], CL_TRUE,
@@ -9964,7 +9986,76 @@ gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
 		pthread_mutex_unlock(&gpulock);
 	}
 	per = (int)(ringsz / (size_t)str);
-	if(per < 1) per = 1;
+	if(per < 1)
+		per = 1;
+
+	pthread_mutex_lock(&gpulock);
+	if(evcomp != NULL && *evcomp != NULL){
+		clEnqueueBarrierWithWaitList(gpudmaq, 1, evcomp, NULL);
+		clReleaseEvent(*evcomp);
+		*evcomp = NULL;
+	}
+	pthread_mutex_unlock(&gpulock);
+
+	for(eid = 0; eid < nexp; eid += per){
+		int e1 = (eid + per < nexp) ? (eid + per) : nexp;
+		size_t sz = (size_t)(e1 - eid) * (size_t)str;
+		size_t off = (size_t)eid * (size_t)str;
+		cl_event wev = NULL;
+		double ta, tb;
+
+		pthread_mutex_lock(&gpulock);
+		wev = chpf_rev[ri];
+		chpf_rev[ri] = NULL;
+		pthread_mutex_unlock(&gpulock);
+		if(wev != NULL){
+			ta = chnowms();
+			clWaitForEvents(1, &wev);
+			clReleaseEvent(wev);
+			twait += chnowms() - ta;
+		}
+		ta = chnowms();
+		copyfn(chpf_ring[ri], eid, e1, copyctx);
+		tb = chnowms();
+		tcopy += tb - ta;
+		pthread_mutex_lock(&gpulock);
+		err |= clEnqueueWriteBuffer(gpudmaq, slab, CL_FALSE, off, sz,
+			chpf_ring[ri], 0, NULL, &chpf_rev[ri]);
+		clFlush(gpudmaq);
+		pthread_mutex_unlock(&gpulock);
+		tenq += chnowms() - tb;
+		ri ^= 1;
+	}
+	pthread_mutex_lock(&gpulock);
+	if(evdma != NULL){
+		if(*evdma != NULL)
+			clReleaseEvent(*evdma);
+		*evdma = NULL;
+		clEnqueueMarkerWithWaitList(gpudmaq, 0, NULL, evdma);
+	}
+	clFlush(gpudmaq);
+	pthread_mutex_unlock(&gpulock);
+
+	if(waitout) *waitout = twait;
+	if(copyout) *copyout = tcopy;
+	if(enqout) *enqout = tenq;
+	return err;
+}
+
+void
+gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
+	void (*parcopy)(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long str, long long w1b))
+{
+	int i, dbg = chmoedbg();
+	double t0 = 0.0, tcopy = 0.0, twait = 0.0, tenq = 0.0;
+	PfDmaCopyCtx cctx;
+	cl_int err;
+
+	if(!chready || gpudmaq == NULL || slotbuf < 0 || slotbuf >= 2 || nexp <= 0)
+		return;
+	if(nexp > chmoeperslab)
+		nexp = chmoeperslab;
+	t0 = chnowms();
 
 	pthread_mutex_lock(&gpulock);
 	for(i = 0; i < chmoeperslab; i++){
@@ -9976,67 +10067,19 @@ gpuchonkpfmoedma(int slotbuf, int nexp, void **w1ptrs, void **w2ptrs,
 			chmoeused--;
 		}
 	}
-	if(chpf_evcomp[slotbuf] != NULL){
-		clEnqueueBarrierWithWaitList(gpudmaq, 1, &chpf_evcomp[slotbuf], NULL);
-		clReleaseEvent(chpf_evcomp[slotbuf]);
-		chpf_evcomp[slotbuf] = NULL;
-	}
 	pthread_mutex_unlock(&gpulock);
 
-	if(chpf_ring[0] != NULL && chpf_ring[1] != NULL){
-		for(eid = 0; eid < nexp; eid += per){
-			int e1 = (eid + per < nexp) ? (eid + per) : nexp;
-			size_t sz = (size_t)(e1 - eid) * (size_t)str;
-			size_t off = (size_t)eid * (size_t)str;
-			cl_event wev = NULL;
-			double ta = 0.0, tb = 0.0;
-			pthread_mutex_lock(&gpulock);
-			wev = chpf_rev[ri];
-			chpf_rev[ri] = NULL;
-			pthread_mutex_unlock(&gpulock);
-			if(wev != NULL){
-				ta = chnowms();
-				clWaitForEvents(1, &wev);
-				clReleaseEvent(wev);
-				twait += chnowms() - ta;
-			}
-			ta = chnowms();
-			if(parcopy != NULL){
-				parcopy(chpf_ring[ri], eid, e1, w1ptrs, w2ptrs, chmoestride, chmoew1b);
-			} else {
-				for(i = eid; i < e1; i++){
-					size_t doff = (size_t)(i - eid) * (size_t)str;
-					memcpy(chpf_ring[ri] + doff, w1ptrs[i], (size_t)w1b);
-					memcpy(chpf_ring[ri] + doff + (size_t)w1b, w2ptrs[i], (size_t)w2b);
-				}
-			}
-			tb = chnowms();
-			tcopy += tb - ta;
-			pthread_mutex_lock(&gpulock);
-			err |= clEnqueueWriteBuffer(gpudmaq, chmoeslabs[slotbuf], CL_FALSE, off, sz,
-				chpf_ring[ri], 0, NULL, &chpf_rev[ri]);
-			clFlush(gpudmaq);
-			pthread_mutex_unlock(&gpulock);
-			tenq += chnowms() - tb;
-			ri ^= 1;
-		}
-	} else {
-		pthread_mutex_lock(&gpulock);
-		for(eid = 0; eid < nexp; eid++){
-			size_t off = (size_t)eid * (size_t)str;
-			err |= clEnqueueWriteBuffer(gpudmaq, chmoeslabs[slotbuf], CL_FALSE, off, (size_t)w1b, w1ptrs[eid], 0, NULL, NULL);
-			err |= clEnqueueWriteBuffer(gpudmaq, chmoeslabs[slotbuf], CL_FALSE, off + (size_t)w1b, (size_t)w2b, w2ptrs[eid], 0, NULL, NULL);
-		}
-		pthread_mutex_unlock(&gpulock);
-	}
-	pthread_mutex_lock(&gpulock);
-	if(err != CL_SUCCESS) gpuwarn("chpf moe dma", err);
-	if(chpf_evdma[slotbuf] != NULL)
-		clReleaseEvent(chpf_evdma[slotbuf]);
-	chpf_evdma[slotbuf] = NULL;
-	clEnqueueMarkerWithWaitList(gpudmaq, 0, NULL, &chpf_evdma[slotbuf]);
-	clFlush(gpudmaq);
-	pthread_mutex_unlock(&gpulock);
+	cctx.w1ptrs = w1ptrs;
+	cctx.w2ptrs = w2ptrs;
+	cctx.str = chmoestride;
+	cctx.w1b = chmoew1b;
+	cctx.w2b = chmoew2b;
+	cctx.parcopy = parcopy;
+	err = pfdmarun(chmoeslabs[slotbuf], nexp, chmoestride,
+		&chpf_evcomp[slotbuf], &chpf_evdma[slotbuf],
+		chpfdmacopy, &cctx, &twait, &tcopy, &tenq);
+	if(err != CL_SUCCESS)
+		gpuwarn("chpf moe dma", err);
 	{
 		double dt = chnowms() - t0;
 		chpfstat_dmatot += dt;
