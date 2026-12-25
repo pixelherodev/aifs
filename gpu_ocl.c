@@ -10549,11 +10549,20 @@ gpumoepfbegin(void)
 			return -1;
 		}
 	}
-	if(gpuvramtotal > 0 && gpuvrambytes + need * PF_NSLABS > gpuvramlimit())
-		moecacheshrink(need * PF_NSLABS);
-	if(gpuvramtotal > 0 && gpuvrambytes + need * PF_NSLABS > gpuvramlimit()){
-		pthread_mutex_unlock(&gpulock);
-		return -1;
+	if(gpuvramtotal > 0){
+		long long used = gpuvrambytes, self = gpuvramself();
+		if(self > used)
+			used = self;
+		if(used + need * PF_NSLABS > gpuvramlimit())
+			moecacheshrink(need * PF_NSLABS);
+		used = gpuvrambytes;
+		self = gpuvramself();
+		if(self > used)
+			used = self;
+		if(used + need * PF_NSLABS > gpuvramlimit()){
+			pthread_mutex_unlock(&gpulock);
+			return -1;
+		}
 	}
 	for(l = 0; l < PF_NSLABS; l++){
 		pf_slab[l] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, (size_t)need, NULL, &err);
@@ -10606,8 +10615,12 @@ pfdmawait(int slotbuf)
 	pthread_mutex_lock(&pf_mu);
 	if(pf_slotbusy[slotbuf]){
 		if(dbg) t0 = gpunowms();
-		while(pf_slotbusy[slotbuf])
-			pthread_cond_wait(&pf_cond, &pf_mu);
+		while(pf_slotbusy[slotbuf] && !gpuhaserr()){
+			struct timespec ts;
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_sec += 1;
+			pthread_cond_timedwait(&pf_cond, &pf_mu, &ts);
+		}
 		if(dbg) pf_dbg_mwait += gpunowms() - t0;
 	}
 	pthread_mutex_unlock(&pf_mu);
@@ -10656,6 +10669,19 @@ gpumoepfdmarun(int slotbuf, int layer)
 
 	if(!pf_active || slotbuf < 0 || slotbuf >= PF_NSLABS || layer < 0 || layer >= moecache.nlayers)
 		return;
+	if(gpuhaserr()){
+		if(pf_stage_ev != NULL){
+			clReleaseEvent(pf_stage_ev);
+			pf_stage_ev = NULL;
+		}
+		pthread_mutex_lock(&pf_mu);
+		if(pf_evcomp[slotbuf] != NULL){
+			clReleaseEvent(pf_evcomp[slotbuf]);
+			pf_evcomp[slotbuf] = NULL;
+		}
+		pthread_mutex_unlock(&pf_mu);
+		return;
+	}
 	for(e = 0; e < ne; e++){
 		MoeExpSrc *src = &moecache.srcs[layer * ne + e];
 		pf_expoff[slotbuf][e] = off;
@@ -10668,10 +10694,17 @@ gpumoepfdmarun(int slotbuf, int layer)
 	}
 	if(pf_stage_ev != NULL){
 		double t0 = dbg ? gpunowms() : 0.0;
-		clWaitForEvents(1, &pf_stage_ev);
+		cl_int werr;
+		gpuwdarm("pf_stage_ev wait", layer);
+		werr = clWaitForEvents(1, &pf_stage_ev);
+		gpuwddisarm();
 		clReleaseEvent(pf_stage_ev);
 		pf_stage_ev = NULL;
 		if(dbg) pf_dbg_wait += gpunowms() - t0;
+		if(werr != CL_SUCCESS){
+			gpuwarn("pf_stage_ev wait", werr);
+			return;
+		}
 	}
 	cctx.layer = layer;
 	cctx.offs = pf_expoff[slotbuf];
@@ -10720,9 +10753,19 @@ gpumoepfdma(int slotbuf, int layer)
 		gpumoepfdmarun(slotbuf, layer);
 		return;
 	}
+	if(pf_thr_on && gpuhaserr())
+		return;
 	pthread_mutex_lock(&pf_mu);
-	while(pf_slotbusy[slotbuf])
-		pthread_cond_wait(&pf_cond, &pf_mu);
+	while(pf_slotbusy[slotbuf] && !gpuhaserr()){
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec += 1;
+		pthread_cond_timedwait(&pf_cond, &pf_mu, &ts);
+	}
+	if(gpuhaserr()){
+		pthread_mutex_unlock(&pf_mu);
+		return;
+	}
 	pf_slotbusy[slotbuf] = 1;
 	pf_qslot[pf_qhead] = slotbuf;
 	pf_qlayer[pf_qhead] = layer;
