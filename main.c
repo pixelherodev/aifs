@@ -154,6 +154,13 @@ metricsprint(AISession *session, vlong nprefill, vlong ngen, vlong starttime, vl
 		nprefill, ngen, starttime, prefilltime, endtime, 0, 0, nil, baseslot);
 	if(n > 0)
 		write(2, buf, n);
+	if(gpu.profformat != nil && getenv("AIGPU_PROF") != nil){
+		char pbuf[4096];
+		double genms = (double)(endtime - prefilltime) * 1e-6;
+		gpu.profformat(pbuf, sizeof(pbuf), ngen, genms);
+		if(pbuf[0] != '\0')
+			write(2, pbuf, strlen(pbuf));
+	}
 }
 
 static void
