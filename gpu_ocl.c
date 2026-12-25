@@ -218,7 +218,8 @@ typedef struct ClArg {
 
 static DevBuf scratcharena;
 static size_t arenaalign = 4096;
-static DevBuf scratchx, scratcho1, scratcho2, scratcho3;
+static DevBuf scratchx;
+static ArenaBuf scratcho1, scratcho2, scratcho3;
 static ArenaBuf scratchhb1, scratchhb3, scratchhbq8;
 static DevBuf scratchshout;
 static DevBuf devx, devxb, devmoe, devhotmoe, devtokidx, devtokoff, devtokrows, devtokw, devmoejobs, devmoelogits, devshgate, devga, devgb;
@@ -698,6 +699,7 @@ arenaalignup(size_t n)
 
 static ArenaBuf * const arenabufs[] = {
 	&scratchhb1, &scratchhb3, &scratchhbq8,
+	&scratcho1, &scratcho2, &scratcho3,
 	&devmoetmp, &devhotxq8,
 	&devgdnw, &devgdnu, &devgdnqdec, &devgdnkdec, &devgdnqk, &devgdnglast, &devgdnconv,
 	&devq, &devgy, &devyq8, &devidxqk,
@@ -1881,7 +1883,8 @@ gpugemv1(float *out, long long outstride, int gpuid, void *xq8, int xq8stride, i
 
 	pthread_mutex_lock(&gpulock);
 	gpuprof.bucket = GPROFMTPFC;
-	devbufensure(&scratcho1, obytes, CL_MEM_WRITE_ONLY);
+	arenaensure(arenaalignup(obytes));
+	arenasub(&scratcho1, 0, obytes);
 	uploadx(xq8, xq8stride, gt->cols, ntok);
 	enqueuegemm(scratcho1.mem, gt->rows, gt, scratchx.mem, ntok, 0, gt->rows);
 	readout(out, outstride, scratcho1.mem, gt->rows, ntok, CL_TRUE);
@@ -1917,10 +1920,10 @@ gpumtpfcq4(int embid, int hidid, float *xb, float *hcnorm, int ntok)
 	gpuprof.bucket = GPROFMTPFC;
 	devbufensure(&devxb, embbytes, CL_MEM_READ_WRITE);
 	devbufensure(&devx, hbytes, CL_MEM_READ_WRITE);
-	arenaensure(arenaalignup(hbytes));
+	arenaensure(arenaalignup(hbytes) + arenaalignup(embbytes));
 	arenasub(&devhcnorm, 0, hbytes);
+	arenasub(&scratcho1, arenaalignup(hbytes), embbytes);
 	devbufensure(&scratchx, (size_t)nhrows * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&scratcho1, embbytes, CL_MEM_READ_WRITE);
 
 	{
 		static float *mtpstgemb;
@@ -1980,13 +1983,20 @@ clsgemmsplit(GpuTensor *gt, int ntok, int r0a, int r1a, int r0b, int r1b, cl_mem
 {
 	int na = r1a - r0a, nb = r1b - r0b;
 
-	if(na > 0){
-		devbufensure(&scratcho1, (size_t)ntok * (size_t)na * sizeof(float), oflags);
-		enqueuegemm(scratcho1.mem, na, gt, scratchx.mem, ntok, r0a, r1a);
-	}
-	if(nb > 0){
-		devbufensure(&scratcho2, (size_t)ntok * (size_t)nb * sizeof(float), oflags);
-		enqueuegemm(scratcho2.mem, nb, gt, scratchx.mem, ntok, r0b, r1b);
+	(void)oflags;
+	{
+		size_t sa = na > 0 ? (size_t)ntok * (size_t)na * sizeof(float) : 0;
+		size_t sb = nb > 0 ? (size_t)ntok * (size_t)nb * sizeof(float) : 0;
+		if(sa + sb > 0)
+			arenaensure(arenaalignup(sa) + arenaalignup(sb));
+		if(na > 0){
+			arenasub(&scratcho1, 0, sa);
+			enqueuegemm(scratcho1.mem, na, gt, scratchx.mem, ntok, r0a, r1a);
+		}
+		if(nb > 0){
+			arenasub(&scratcho2, arenaalignup(sa), sb);
+			enqueuegemm(scratcho2.mem, nb, gt, scratchx.mem, ntok, r0b, r1b);
+		}
 	}
 }
 
@@ -5176,11 +5186,8 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 
 	devbufensure(&devxb, (size_t)tot * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)tot * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&scratcho1, (size_t)tot * (size_t)m->convdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratcho2, (size_t)tot * (size_t)m->valdim * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devga, (size_t)tot * (size_t)m->nvheads * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devgb, (size_t)tot * (size_t)m->nvheads * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratcho3, (size_t)tot * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 
 	gpuprof.bucket = GPROFGDNNORM;
 	if(m->hccount > 0)
@@ -5189,17 +5196,16 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 		enqrmsnorm(devxb.mem, scratchx.mem, devx.mem, lc->rmsatt, m->dmodel, m->eps, tot, 1, 1);
 	enqdftap(layer, devxb.mem, tot);
 
-	gpuprof.bucket = GPROFGDNINPROJ;
-	enqueuegemm_qkv(scratcho1.mem, m->convdim, &gputensors[lc->qkv - 1],
-		scratcho2.mem, m->valdim, &gputensors[lc->z - 1],
-		buf_dummy, 0, NULL, scratchx.mem, tot);
-	enqgemvab(devga.mem, devgb.mem, lc->a, lc->b, devxb.mem, m->nvheads, m->dmodel, tot);
-
 	{
-		size_t csz = 0, hvsz = 0, qksz = 0, glsz = 0;
-		size_t gysz = (size_t)tot * (size_t)m->valdim * sizeof(float);
+		size_t o1sz = (size_t)tot * (size_t)m->convdim * sizeof(float);
+		size_t o2sz = (size_t)tot * (size_t)m->valdim * sizeof(float);
+		size_t o3sz = (size_t)tot * (size_t)m->dmodel * sizeof(float);
+		size_t gysz = o2sz;
 		size_t yq8sz = (size_t)tot * (size_t)nsbv * V3XACTSZ;
-		size_t o = 0;
+		size_t csz = 0, hvsz = 0, qksz = 0, glsz = 0;
+		size_t oo2 = 0;
+		size_t oconv = arenaalignup(o2sz);
+		size_t ostage, omid, oend, oout;
 		if(nbatch == 1 && !verify && tot > 16 && m->dk == 128 && m->dv == 128){
 			if((m->convdim & 3) == 0 && (m->K - 1) >= 0 && tot >= (m->K - 1))
 				csz = arenaalignup((size_t)tot * (size_t)m->convdim * sizeof(float));
@@ -5209,12 +5215,34 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 				qksz = arenaalignup((size_t)m->nvheads * (size_t)nchunks * 4096UL * sizeof(float));
 				glsz = arenaalignup((size_t)m->nvheads * (size_t)nchunks * sizeof(float));
 			}
-			o = csz + 4 * hvsz + qksz + glsz;
 		}
-		arenaensure(o + arenaalignup(gysz) + arenaalignup(yq8sz));
-		arenasub(&devgy, o, gysz);
-		arenasub(&devyq8, o + arenaalignup(gysz), yq8sz);
+		/* Lifetime stages inside GDN:
+		 *  1. inproj/conv1d: o2 (z) | devgdnconv (dst) | o1 (src)
+		 *  2. chunk_prep:    o2 (z) | devgdnconv (src) | devgdnw..glast (dst, over dead o1)
+		 *  3. chunk_state:   o2 (z) | devgy (dst, over dead devgdnconv) | devgdnw..glast (src)
+		 *  4. gnorm/outproj: o2 (z) | devgy (src) | devyq8 + o3 (dst, over dead devgdn*) */
+		omid = (csz > arenaalignup(gysz)) ? csz : arenaalignup(gysz);
+		ostage = oconv + omid;
+		oend = arenaalignup(o1sz);
+		if(4 * hvsz + qksz + glsz > oend)
+			oend = 4 * hvsz + qksz + glsz;
+		oout = arenaalignup(yq8sz) + arenaalignup(o3sz);
+		if(oout > oend)
+			oend = oout;
+		arenaensure(ostage + oend);
+		arenasub(&scratcho2, oo2, o2sz);
+		arenasub(&scratcho1, ostage, o1sz);
+		arenasub(&devgy, oconv, gysz);
+		arenasub(&devyq8, ostage, yq8sz);
+		arenasub(&scratcho3, ostage + arenaalignup(yq8sz), o3sz);
 	}
+
+	gpuprof.bucket = GPROFGDNINPROJ;
+	enqueuegemm_qkv(scratcho1.mem, m->convdim, &gputensors[lc->qkv - 1],
+		scratcho2.mem, m->valdim, &gputensors[lc->z - 1],
+		buf_dummy, 0, NULL, scratchx.mem, tot);
+	enqgemvab(devga.mem, devgb.mem, lc->a, lc->b, devxb.mem, m->nvheads, m->dmodel, tot);
+
 	cl_mem qkvbuf = scratcho1.mem;
 	gpuprof.bucket = GPROFGDNCONV;
 	{
@@ -5225,7 +5253,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 			size_t gsz[2] = { ((size_t)(m->convdim >> 2) + 255) & ~255UL, (size_t)tot };
 			size_t lsz[2] = { 256UL, 1UL };
 			gs = &gpusessions[sessids[0] - 1];
-			arenasub(&devgdnconv, 0, convbytes);
+			arenasub(&devgdnconv, arenaalignup((size_t)tot * (size_t)m->valdim * sizeof(float)), convbytes);
 			{
 				ClArg a[] = {
 					AMEM(devgdnconv.mem), AMEM(scratcho1.mem), AMEM(gs->gdn_conv), AMEM(cwbuf),
@@ -5285,8 +5313,10 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 
 			gs = &gpusessions[sessids[0] - 1];
 			{
-				size_t o = ((m->convdim & 3) == 0 && (m->K - 1) >= 0 && tot >= (m->K - 1))
+				size_t o2a = arenaalignup((size_t)tot * (size_t)m->valdim * sizeof(float));
+				size_t csz = ((m->convdim & 3) == 0 && (m->K - 1) >= 0 && tot >= (m->K - 1))
 					? arenaalignup((size_t)tot * (size_t)m->convdim * sizeof(float)) : 0;
+				size_t o = o2a + ((csz > o2a) ? csz : o2a);
 				size_t ahv = arenaalignup(hvsz), aqk = arenaalignup(qksz);
 				arenasub(&devgdnw, o, hvsz);
 				arenasub(&devgdnu, o + ahv, hvsz);
@@ -5406,9 +5436,6 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 
 	devbufensure(&devxb, (size_t)tot * (size_t)m->dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)tot * (size_t)nsbd * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&scratcho1, (size_t)tot * (size_t)qindim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratcho2, (size_t)tot * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
-	devbufensure(&scratcho3, (size_t)tot * (size_t)kvdim * sizeof(float), CL_MEM_READ_WRITE);
 
 	gpuprof.bucket = GPROFATTNNORM;
 	{
@@ -5421,23 +5448,31 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 			enqdftap(layer, devxb.mem, tot);
 	}
 
-	gpuprof.bucket = GPROFATTNQKV;
-	enqueuegemm_qkv(scratcho1.mem, qindim, &gputensors[lc->wq - 1],
-		scratcho2.mem, kvdim, &gputensors[lc->wk - 1],
-		scratcho3.mem, kvdim, &gputensors[lc->wv - 1], scratchx.mem, tot);
 	{
+		size_t o1sz = (size_t)tot * (size_t)qindim * sizeof(float);
+		size_t o2sz = (size_t)tot * (size_t)kvdim * sizeof(float);
+		size_t o3sz = o2sz;
 		size_t qsz = (size_t)tot * (size_t)qdim * sizeof(float);
 		size_t gysz = qsz;
 		size_t yq8sz = (size_t)tot * (size_t)nsbq * V3XACTSZ;
 		size_t idxsz = hasidx ? (size_t)tot * (size_t)((m->idxnheads + m->idxkvheads) * m->idxheaddim) * sizeof(float) : 0;
-		size_t o1 = arenaalignup(qsz), o2 = o1 + arenaalignup(gysz), o3 = o2 + arenaalignup(yq8sz);
-		arenaensure(o3 + (hasidx ? arenaalignup(idxsz) : 0));
-		arenasub(&devq, 0, qsz);
-		arenasub(&devgy, o1, gysz);
-		arenasub(&devyq8, o2, yq8sz);
+		size_t oo1 = 0, oo2 = arenaalignup(o1sz), oo3 = oo2 + arenaalignup(o2sz);
+		size_t oq = oo3 + arenaalignup(o3sz), ogy = oq + arenaalignup(qsz), oyq8 = ogy + arenaalignup(gysz), oidx = oyq8 + arenaalignup(yq8sz);
+		arenaensure(oidx + (hasidx ? arenaalignup(idxsz) : 0));
+		arenasub(&scratcho1, oo1, o1sz);
+		arenasub(&scratcho2, oo2, o2sz);
+		arenasub(&scratcho3, oo3, o3sz);
+		arenasub(&devq, oq, qsz);
+		arenasub(&devgy, ogy, gysz);
+		arenasub(&devyq8, oyq8, yq8sz);
 		if(hasidx)
-			arenasub(&devidxqk, o3, idxsz);
+			arenasub(&devidxqk, oidx, idxsz);
 	}
+
+	gpuprof.bucket = GPROFATTNQKV;
+	enqueuegemm_qkv(scratcho1.mem, qindim, &gputensors[lc->wq - 1],
+		scratcho2.mem, kvdim, &gputensors[lc->wk - 1],
+		scratcho3.mem, kvdim, &gputensors[lc->wv - 1], scratchx.mem, tot);
 
 	if(hasidx){
 		gpuprof.bucket = GPROFATTNQSA;
