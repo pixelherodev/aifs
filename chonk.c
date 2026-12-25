@@ -3390,43 +3390,15 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 							cw.pf_ecnt[sel[t][i]]++;
 					}
 				}
-				for(i = 0; i < ne; i++){
-					if(cw.pf_ecnt[i] > 0){
-						cw.pf_act[nact++] = i;
-						ebytes += tbytes(&lw->mxw1[i]) + tbytes(&lw->mxw2[i]);
-					}
-				}
-				/* Sort active experts descending by token count (LPT) to reduce tail skew. */
-				for(i = 1; i < nact; i++){
-					int key = cw.pf_act[i];
-					int kcnt = cw.pf_ecnt[key];
-					int k = i - 1;
-					while(k >= 0 && cw.pf_ecnt[cw.pf_act[k]] < kcnt){
-						cw.pf_act[k + 1] = cw.pf_act[k];
-						k--;
-					}
-					cw.pf_act[k + 1] = key;
-				}
-				/* Assign eoff in LPT act order so each wave is contiguous in meh/meout CSR. */
+				nact = moecsrbuild(nt, topk, 32, ne, &sel[0][0], &wt[0][0],
+					cw.pf_act, cw.pf_eoff, cw.pf_ecnt, cw.pf_etok, cw.pf_ewt, cw.pf_tslot);
+				(void)run;
 				for(i = 0; i < nact; i++){
 					int eid = cw.pf_act[i];
+					ebytes += tbytes(&lw->mxw1[eid]) + tbytes(&lw->mxw2[eid]);
 					if(!usecache && l < 64 && ne <= 512){
 						chpf_freq[l * ne + eid] += cw.pf_ecnt[eid];
 						chpf_freq_valid = 1;
-					}
-					cw.pf_eoff[eid] = run;
-					run += cw.pf_ecnt[eid];
-					cw.pf_ecnt[eid] = 0;
-				}
-				for(t = 0; t < nt; t++){
-					for(i = 0; i < topk; i++){
-						int eid = sel[t][i];
-						if(eid < 0)
-							continue;
-						int dst = cw.pf_eoff[eid] + cw.pf_ecnt[eid]++;
-						cw.pf_etok[dst] = t;
-						cw.pf_ewt[dst] = wt[t][i];
-						cw.pf_tslot[t * topk + i] = dst;
 					}
 				}
 				if(usegpumoe){

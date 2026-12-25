@@ -234,6 +234,57 @@ heapsiftdown(HeapCand *hp, int k, int cur)
 	}
 }
 
+/* Group routed (token, expert) pairs into LPT-sorted CSR arrays so each
+ * active expert is processed once across all its tokens. Entries with
+ * sel[idx] < 0 are skipped (already served from a hot cache). */
+int
+moecsrbuild(int nt, int topk, int stride, int ne, int *sel, float *wt,
+	int *act, int *eoff, int *ecnt, int *etok, float *ewt, int *tslot)
+{
+	int nact = 0, run = 0, t, i, k, eid, key, kcnt, dst;
+
+	memset(ecnt, 0, (ulong)ne * sizeof(int));
+	for(t = 0; t < nt; t++){
+		for(i = 0; i < topk; i++){
+			eid = sel[t * stride + i];
+			if(eid >= 0)
+				ecnt[eid]++;
+		}
+	}
+	for(i = 0; i < ne; i++){
+		if(ecnt[i] > 0)
+			act[nact++] = i;
+	}
+	for(i = 1; i < nact; i++){
+		key = act[i];
+		kcnt = ecnt[key];
+		k = i - 1;
+		while(k >= 0 && ecnt[act[k]] < kcnt){
+			act[k + 1] = act[k];
+			k--;
+		}
+		act[k + 1] = key;
+	}
+	for(i = 0; i < nact; i++){
+		eid = act[i];
+		eoff[eid] = run;
+		run += ecnt[eid];
+		ecnt[eid] = 0;
+	}
+	for(t = 0; t < nt; t++){
+		for(i = 0; i < topk; i++){
+			eid = sel[t * stride + i];
+			if(eid < 0)
+				continue;
+			dst = eoff[eid] + ecnt[eid]++;
+			etok[dst] = t;
+			ewt[dst] = wt[t * stride + i];
+			tslot[t * topk + i] = dst;
+		}
+	}
+	return nact;
+}
+
 void
 rht32(float *dst, float *src)
 {

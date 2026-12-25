@@ -181,6 +181,7 @@ float bf16tof32(ushort h);
 float f16tof32(ushort h);
 void rht32(float *dst, float *src);
 void heapsiftdown(HeapCand *hp, int k, int cur);
+int moecsrbuild(int nt, int topk, int stride, int ne, int *sel, float *wt, int *act, int *eoff, int *ecnt, int *etok, float *ewt, int *tslot);
 void v3lutsinit(void);
 int v3gsize(int cols);
 void v3geom(int kind, int rows, int cols, int *gsizeout, int *ngroupsout, vlong *blkbytesout);
