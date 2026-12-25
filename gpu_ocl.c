@@ -10102,10 +10102,11 @@ launchew2slab(cl_kernel k, const char *name, int kind, int outstride, int nrg, i
 	}
 }
 
-static cl_mem pf_coldslab;
+static cl_mem pf_coldslab[2];
 static size_t pf_coldslabsz;
 static DevBuf devcoldmoe;
-static cl_event pf_coldevdma, pf_coldevcomp;
+static cl_event pf_coldevdma[2], pf_coldevcomp[2];
+static int pf_coldsb;
 
 /* Stream cold prefill experts for one Qwen4 layer onto the GPU via the shared
  * pfdmarun() double-buffered DMA ring, accumulate into devcoldmoe with the
@@ -10127,7 +10128,9 @@ gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride,
 	int nrg13 = moedff >> 4, nrg2 = dmodel >> 4;
 	size_t outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 	float z = 0.0f;
-	int u = 0;
+	int u = 0, dbg = chmoedbg();
+	double t0 = dbg ? chnowms() : 0.0, tdwait = 0.0, tdcopy = 0.0, tdenq = 0.0;
+	int nwaves = 0;
 
 	if(!gpumoecacheactive() || ntok < 64 || nu <= 0 || layer < 0 || layer >= moecache.nlayers)
 		return -1;
@@ -10153,25 +10156,28 @@ gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride,
 			return -1;
 		}
 	}
-	if(pf_coldslab == NULL){
-		size_t want = 512ULL << 20;
+	if(pf_coldslab[0] == NULL){
+		size_t each = 256ULL << 20;
+		size_t tot = each * 2;
 		cl_int err = CL_SUCCESS;
-		if(gpuvramtotal > 0 && gpuvrambytes + (long long)want > (gpuvramtotal * MAXUSAGE) / 100){
-			moecacheshrink((long long)want);
-		}
-		if(gpuvramtotal > 0 && gpuvrambytes + (long long)want > (gpuvramtotal * MAXUSAGE) / 100)
-			want = 256ULL << 20;
-		pf_coldslab = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, want, NULL, &err);
-		if(pf_coldslab == NULL || err != CL_SUCCESS){
-			if(pf_coldslab != NULL) clReleaseMemObject(pf_coldslab);
-			pf_coldslab = NULL;
+		if(gpuvramtotal > 0 && gpuvrambytes + (long long)tot > (gpuvramtotal * MAXUSAGE) / 100)
+			moecacheshrink((long long)tot);
+		if(gpuvramtotal > 0 && gpuvrambytes + (long long)tot > (gpuvramtotal * MAXUSAGE) / 100)
+			each = 128ULL << 20;
+		pf_coldslab[0] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, each, NULL, &err);
+		if(err == CL_SUCCESS && pf_coldslab[0] != NULL)
+			pf_coldslab[1] = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, each, NULL, &err);
+		if(pf_coldslab[0] == NULL || pf_coldslab[1] == NULL || err != CL_SUCCESS){
+			if(pf_coldslab[0] != NULL) clReleaseMemObject(pf_coldslab[0]);
+			if(pf_coldslab[1] != NULL) clReleaseMemObject(pf_coldslab[1]);
+			pf_coldslab[0] = pf_coldslab[1] = NULL;
 			pthread_mutex_unlock(&gpulock);
 			return -1;
 		}
-		pf_coldslabsz = want;
-		gpuvrambytes += (long long)want;
-		fprintf(stderr, "gpu_ocl: Qwen4 prefill streaming slab ready (%.0f MiB VRAM)\n",
-			(double)want / (1024.0 * 1024.0));
+		pf_coldslabsz = each;
+		gpuvrambytes += (long long)(each * 2);
+		fprintf(stderr, "gpu_ocl: Qwen4 prefill ping-pong slabs ready (2x%.0f MiB VRAM)\n",
+			(double)each / (1024.0 * 1024.0));
 	}
 	if(ntok + 1 > hosttokcap){
 		int ncap = ntok + 1;
@@ -10276,22 +10282,29 @@ gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride,
 		}
 		moebuildtokcsr(ntok, tottoks, coldtoks, hosttokoff, hosttokcur, hosttokrows);
 
+		int sb = pf_coldsb;
+		pf_coldsb ^= 1;
+		nwaves++;
 		{
 			QwenPfCopyCtx cctx;
+			double ww = 0.0, wc = 0.0, we = 0.0;
 			cctx.srcs = wsrcs;
 			cctx.str = maxstr;
-			err = pfdmarun(pf_coldslab, nwave, maxstr,
-				&pf_coldevcomp, &pf_coldevdma,
-				qwenpfdmacopy, &cctx, NULL, NULL, NULL);
+			err = pfdmarun(pf_coldslab[sb], nwave, maxstr,
+				&pf_coldevcomp[sb], &pf_coldevdma[sb],
+				qwenpfdmacopy, &cctx, &ww, &wc, &we);
+			tdwait += ww;
+			tdcopy += wc;
+			tdenq += we;
 			if(err != CL_SUCCESS)
 				gpuwarn("gpumoecoldgpu dma", err);
 		}
 
 		pthread_mutex_lock(&gpulock);
-		if(pf_coldevdma != NULL){
-			clEnqueueBarrierWithWaitList(gpuq, 1, &pf_coldevdma, NULL);
-			clReleaseEvent(pf_coldevdma);
-			pf_coldevdma = NULL;
+		if(pf_coldevdma[sb] != NULL){
+			clEnqueueBarrierWithWaitList(gpuq, 1, &pf_coldevdma[sb], NULL);
+			clReleaseEvent(pf_coldevdma[sb]);
+			pf_coldevdma[sb] = NULL;
 		}
 		devbufensure(&scratchhb1, (size_t)tottoks * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
 		devbufensure(&scratchhb3, (size_t)tottoks * (size_t)moedff * sizeof(float), CL_MEM_READ_WRITE);
@@ -10322,13 +10335,13 @@ gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride,
 
 		gpuprof.bucket = GPROFMOEEW13;
 		if(mask13 & (1 << GPU_Z7_K128))
-			launchew13slab(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, 0, moedff, nrg13, dmodel, njobs, pf_coldslab);
+			launchew13slab(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
 		if(mask13 & (1 << GPU_D2_5H_K64))
-			launchew13slab(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, 0, moedff, nrg13, dmodel, njobs, pf_coldslab);
+			launchew13slab(kgrd25hew13, "grouped_d25h_ew13", GPU_D2_5H_K64, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
 		if(mask13 & (1 << GPU_Q4_K128))
-			launchew13slab(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, 0, moedff, nrg13, dmodel, njobs, pf_coldslab);
+			launchew13slab(kgrq4ew13, "grouped_q4_ew13", GPU_Q4_K128, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
 		if(mask13 & (1 << GPU_Q8_K64))
-			launchew13slab(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, 0, moedff, nrg13, dmodel, njobs, pf_coldslab);
+			launchew13slab(kgrq8ew13, "grouped_q8_ew13", GPU_Q8_K64, 0, moedff, nrg13, dmodel, njobs, pf_coldslab[sb]);
 		{
 			size_t sgsz[2] = { (size_t)nsb * 32, (size_t)tottoks };
 			size_t slsz[2] = { 32, 1 };
@@ -10338,13 +10351,13 @@ gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride,
 
 		gpuprof.bucket = GPROFMOEEW2;
 		if(mask2 & (1 << GPU_Z7_K128))
-			launchew2slab(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, njobs, pf_coldslab);
+			launchew2slab(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
 		if(mask2 & (1 << GPU_D2_5H_K64))
-			launchew2slab(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, njobs, pf_coldslab);
+			launchew2slab(kgrd25hew2, "grouped_d25h_ew2", GPU_D2_5H_K64, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
 		if(mask2 & (1 << GPU_Q4_K128))
-			launchew2slab(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, njobs, pf_coldslab);
+			launchew2slab(kgrq4ew2, "grouped_q4_ew2", GPU_Q4_K128, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
 		if(mask2 & (1 << GPU_Q8_K64))
-			launchew2slab(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, njobs, pf_coldslab);
+			launchew2slab(kgrq8ew2, "grouped_q8_ew2", GPU_Q8_K64, dmodel, nrg2, moedff, njobs, pf_coldslab[sb]);
 
 		{
 			size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
@@ -10353,13 +10366,16 @@ gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride,
 			ClArg ca[] = { AMEM(devcoldmoe.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(buf_dummy), AMEM(devshgate.mem), AINT(zero), AINT(dmodel), AINT(ntok) };
 			cllaunch(kscatteraddcommit, "scatteraddcommit cold", 2, cgsz, clsz, ca, 10, NULL);
 		}
-		if(pf_coldevcomp != NULL)
-			clReleaseEvent(pf_coldevcomp);
-		pf_coldevcomp = NULL;
-		clEnqueueMarkerWithWaitList(gpuq, 0, NULL, &pf_coldevcomp);
+		if(pf_coldevcomp[sb] != NULL)
+			clReleaseEvent(pf_coldevcomp[sb]);
+		pf_coldevcomp[sb] = NULL;
+		clEnqueueMarkerWithWaitList(gpuq, 0, NULL, &pf_coldevcomp[sb]);
 		clFlush(gpuq);
 		pthread_mutex_unlock(&gpulock);
 	}
+	if(dbg)
+		fprintf(stderr, "qpfmoe L=%d nt=%d nu=%d w=%d tot=%.1fms wait=%.1fms copy=%.1fms enq=%.1fms\n",
+			layer, ntok, nu, nwaves, chnowms() - t0, tdwait, tdcopy, tdenq);
 
 	pthread_mutex_lock(&gpulock);
 	{
