@@ -694,6 +694,38 @@ arenaalignup(size_t n)
 	return (n + arenaalign - 1) & ~(arenaalign - 1);
 }
 
+static ArenaBuf * const arenabufs[] = {
+	&scratchhb1, &scratchhb3, &scratchhbq8,
+	&devmoetmp, &devhotxq8,
+	&devgdnw, &devgdnu, &devgdnqdec, &devgdnkdec, &devgdnqk, &devgdnglast, &devgdnconv,
+	&devhcnorm, &devhcq8, &devhcmid, &devhcgate,
+};
+
+static void
+arenaensure(size_t need)
+{
+	int i;
+
+	if(scratcharena.mem != NULL && scratcharena.cap >= need)
+		return;
+	if(scratcharena.mem != NULL){
+		/* Drop all sub-buffers and drain queued work before replacing the parent so
+		 * the driver frees the old allocation immediately instead of peaking at old+new. */
+		for(i = 0; i < (int)(sizeof(arenabufs) / sizeof(arenabufs[0])); i++){
+			ArenaBuf *b = arenabufs[i];
+			if(b->mem != NULL){
+				clReleaseMemObject(b->mem);
+				b->mem = NULL;
+				b->parent = NULL;
+				b->off = 0;
+				b->cap = 0;
+			}
+		}
+		gpufinish("arenaensure grow");
+	}
+	devbufensure(&scratcharena, need, CL_MEM_READ_WRITE);
+}
+
 static cl_mem
 arenasub(ArenaBuf *b, size_t off, size_t need)
 {
@@ -735,7 +767,7 @@ arenamoebind(int tottoks, int moedff, int dmodel, int nsb, int insb, int needhb,
 	size_t oq8 = (2 * shb + shx > stmp) ? (2 * shb + shx) : stmp;
 	size_t tot = oq8 + shbq8;
 
-	devbufensure(&scratcharena, tot, CL_MEM_READ_WRITE);
+	arenaensure(tot);
 	if(needhb){
 		arenasub(&scratchhb1, 0, shb);
 		arenasub(&scratchhb3, shb, shb);
@@ -1877,7 +1909,7 @@ gpumtpfcq4(int embid, int hidid, float *xb, float *hcnorm, int ntok)
 	gpuprof.bucket = GPROFMTPFC;
 	devbufensure(&devxb, embbytes, CL_MEM_READ_WRITE);
 	devbufensure(&devx, hbytes, CL_MEM_READ_WRITE);
-	devbufensure(&scratcharena, arenaalignup(hbytes), CL_MEM_READ_WRITE);
+	arenaensure(arenaalignup(hbytes));
 	arenasub(&devhcnorm, 0, hbytes);
 	devbufensure(&scratchx, (size_t)nhrows * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
 	devbufensure(&scratcho1, embbytes, CL_MEM_READ_WRITE);
@@ -3449,7 +3481,7 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 		size_t sm = (size_t)ksplit * (size_t)ntok * (size_t)m->hclowrank * sizeof(float);
 		size_t sg = sn;
 		size_t o1 = arenaalignup(sn), o2 = o1 + arenaalignup(sq), o3 = o2 + arenaalignup(sm);
-		devbufensure(&scratcharena, o3 + arenaalignup(sg), CL_MEM_READ_WRITE);
+		arenaensure(o3 + arenaalignup(sg));
 		arenasub(&devhcnorm, 0, sn);
 		arenasub(&devhcq8, o1, sq);
 		arenasub(&devhcmid, o2, sm);
@@ -4607,7 +4639,7 @@ enqsharedasync(GpuLayerCfg *lc, cl_mem xq8buf, int ntok)
 
 	{
 		size_t o1 = arenaalignup(hbbytes), o2 = o1 + arenaalignup(hbbytes);
-		devbufensure(&scratcharena, o2 + arenaalignup(hbq8bytes), CL_MEM_READ_WRITE);
+		arenaensure(o2 + arenaalignup(hbq8bytes));
 		arenasub(&scratchhb1, 0, hbbytes);
 		arenasub(&scratchhb3, o1, hbbytes);
 		arenasub(&scratchhbq8, o2, hbq8bytes);
@@ -4989,7 +5021,7 @@ gpuplelayerrun(int *sessids, int *ntoks, int nbatch, int layer, float *pleemb, i
 
 	devbufensure(&devxb, embbytes > valbytes ? embbytes : valbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)tot * (size_t)nsbe * V3XACTSZ, CL_MEM_READ_WRITE);
-	devbufensure(&scratcharena, 2 * arenaalignup(hcbytes), CL_MEM_READ_WRITE);
+	arenaensure(2 * arenaalignup(hcbytes));
 	arenasub(&devhcgate, 0, hcbytes);
 	arenasub(&devhcnorm, arenaalignup(hcbytes), hcbytes);
 
@@ -5169,7 +5201,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 				glsz = arenaalignup((size_t)m->nvheads * (size_t)nchunks * sizeof(float));
 			}
 			if(csz + 4 * hvsz + qksz + glsz > 0)
-				devbufensure(&scratcharena, csz + 4 * hvsz + qksz + glsz, CL_MEM_READ_WRITE);
+				arenaensure(csz + 4 * hvsz + qksz + glsz);
 		}
 	}
 	cl_mem qkvbuf = scratcho1.mem;
@@ -10094,7 +10126,7 @@ struct QwenPfLayerCtx {
 	long long str;
 };
 
-enum { PF_NSLABS = 3 };
+enum { PF_NSLABS = 2 };
 static cl_mem pf_slab[PF_NSLABS];
 static size_t pf_slabsz;
 static size_t *pf_expoff[PF_NSLABS];
