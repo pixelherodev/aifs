@@ -235,7 +235,7 @@ static DevBuf devroutexp, devroutwt, devexpcnt, devexpcur, devexpbase;
 static int gpupf_skipread;
 static ArenaBuf devhcnorm, devhcq8, devhcmid, devhcgate;
 static DevBuf devhcinj, devhcinjpart;
-static DevBuf devknew, devvnew, devkstage, devvstage, devkvmissdst;
+static DevBuf devknew, devvnew, devkstage, devvstage, devkvmissdst, devklayer, devvlayer;
 static cl_mem kvpinbuf;
 static unsigned char *kvpinptr;
 static size_t kvpincap;
@@ -5495,7 +5495,43 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 		enum { ATTNBATCH = 8192 };
 		int useattnb = (nbatch == 1 && !verify && tot > ATTNBATCH);
 		int wtot = useattnb ? ATTNBATCH : tot;
-		int aoff;
+		int aoff, usekvlayer = 0, kvlayercap = 0;
+
+		if(nbatch == 1 && !verify && !ismtp && hasidx && tot >= 256){
+			gs = &gpusessions[sessids[0] - 1];
+			if(!gs->kvresident && gs->kvprec != KVBF16){
+				int needcap = startpos[0] + tot;
+				size_t kbytes = (size_t)m->nkvheads * (size_t)needcap * gs->krowb;
+				size_t vbytes = (size_t)m->nkvheads * (size_t)needcap * gs->vrowb;
+				size_t kadd = (kbytes > devklayer.cap) ? kbytes : 0;
+				size_t vadd = (vbytes > devvlayer.cap) ? vbytes : 0;
+				if(gpuvrambytes + (long long)(kadd + vadd) <= gpuvramlimit()){
+					int h;
+					cl_int uerr = CL_SUCCESS;
+					devbufensure(&devklayer, kbytes, CL_MEM_READ_WRITE);
+					devbufensure(&devvlayer, vbytes, CL_MEM_READ_WRITE);
+					if(startpos[0] > 0){
+						size_t kstr = (size_t)gs->capseq * gs->krowb, vstr = (size_t)gs->capseq * gs->vrowb;
+						size_t kpre = (size_t)startpos[0] * gs->krowb, vpre = (size_t)startpos[0] * gs->vrowb;
+						for(h = 0; h < m->nkvheads; h++){
+							size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
+							uerr |= clEnqueueWriteBuffer(gpuq, devklayer.mem, CL_FALSE,
+								(size_t)h * (size_t)needcap * gs->krowb, kpre,
+								gs->hostkcache + sl * kstr, 0, NULL, NULL);
+							uerr |= clEnqueueWriteBuffer(gpuq, devvlayer.mem, CL_FALSE,
+								(size_t)h * (size_t)needcap * gs->vrowb, vpre,
+								gs->hostvcache + sl * vstr, 0, NULL, NULL);
+						}
+					}
+					if(uerr == CL_SUCCESS){
+						usekvlayer = 1;
+						kvlayercap = needcap;
+					} else {
+						gpuwarn("kvlayer preload", uerr);
+					}
+				}
+			}
+		}
 
 		{
 			size_t o1sz = (size_t)wtot * (size_t)qindim * sizeof(float);
@@ -5650,7 +5686,12 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 					gpuactivesid = sessids[b];
 					gs = &gpusessions[sessids[b] - 1];
 					flags = baseflags | (gs->kvprec == KVBF16 ? 32 : 0);
-					if(!ismtp && !gs->kvresident){
+					if(usekvlayer){
+						kc = devklayer.mem;
+						vc = devvlayer.mem;
+						wfi = 0;
+						wcap = kvlayercap;
+					} else if(!ismtp && !gs->kvresident){
 						/* Once sparse scatter has touched kcache (kvcstep > 0), a rollback back
 						 * below idxbudget cannot use dense direct reads on scrambled slots. */
 						int dosparse = (hasidx && gs->kvprec != KVBF16 &&
@@ -5691,10 +5732,12 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 						cl_int err = CL_SUCCESS;
 						for(h = 0; h < m->nkvheads; h++){
 							size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
-							size_t ksrc = usedirect ? ((sl * (size_t)KVCCAP + (size_t)sp) * gs->krowb)
-								: (((size_t)h * (size_t)atot + (size_t)tokoff) * gs->krowb);
-							size_t vsrc = usedirect ? ((sl * (size_t)KVCCAP + (size_t)sp) * gs->vrowb)
-								: (((size_t)h * (size_t)atot + (size_t)tokoff) * gs->vrowb);
+							size_t ksrc = usekvlayer ? (((size_t)h * (size_t)kvlayercap + (size_t)sp) * gs->krowb)
+								: (usedirect ? ((sl * (size_t)KVCCAP + (size_t)sp) * gs->krowb)
+								: (((size_t)h * (size_t)atot + (size_t)tokoff) * gs->krowb));
+							size_t vsrc = usekvlayer ? (((size_t)h * (size_t)kvlayercap + (size_t)sp) * gs->vrowb)
+								: (usedirect ? ((sl * (size_t)KVCCAP + (size_t)sp) * gs->vrowb)
+								: (((size_t)h * (size_t)atot + (size_t)tokoff) * gs->vrowb));
 							err |= clEnqueueReadBuffer(gpuq, kc, CL_FALSE, ksrc, kb,
 								gs->hostkcache + sl * kstr + (size_t)sp * gs->krowb, 0, NULL, NULL);
 							err |= clEnqueueReadBuffer(gpuq, vc, CL_FALSE, vsrc, vb,
@@ -5722,7 +5765,12 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 				dosparse = (hasidx && gs->kvprec != KVBF16 &&
 					((sp + bntok) / m->idxcompress > m->idxbudget / m->idxcompress ||
 					 (!ismtp && !gs->kvresident && (gs->kvcstep > 0 || (sp + bntok) > KVCSLOTS * 4))));
-				if(dosparse)
+				if(usekvlayer){
+					if(dosparse)
+						attncoresparserun(devklayer.mem, devvlayer.mem, gs->idxkblk, 0, kvlayercap, sp, bntok, tokoff, gs->kvprec, NULL, NULL);
+					else
+						attncorerun(devklayer.mem, devvlayer.mem, 0, kvlayercap, sp, bntok, tokoff, gs->kvprec, NULL);
+				} else if(dosparse)
 					attncoresparserun(kc, vc, ismtp ? gs->mtpidxkblk : gs->idxkblk, fidx, gs->capseq, sp, bntok, tokoff, gs->kvprec, (!ismtp && !gs->kvresident) ? gs : NULL, NULL);
 				else
 					attncorerun(kc, vc, fidx, (!ismtp && !gs->kvresident) ? KVCCAP : gs->capseq, sp, bntok, tokoff, gs->kvprec, NULL);
