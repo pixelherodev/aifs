@@ -257,6 +257,7 @@ gpuvramext(void)
 	static long long cached;
 	static double lastms;
 	static int logged;
+	static long long lastlogged;
 	double nowms = gpunowms();
 	DIR *pd, *fd;
 	struct dirent *pe, *fe;
@@ -322,10 +323,11 @@ gpuvramext(void)
 	}
 	closedir(pd);
 	cached = total;
-	if(!logged && total >= (256LL << 20)){
+	if(total >= (256LL << 20) && (!logged || total - lastlogged >= (256LL << 20) || lastlogged - total >= (256LL << 20))){
 		long long lim = (gpuvramtotal * MAXUSAGE) / 100 - total;
 		if(lim < 0) lim = 0;
 		logged = 1;
+		lastlogged = total;
 		fprintf(stderr, "gpu_ocl: external xe VRAM in use: %.2f GiB (budget %.2f / %.2f GiB)\n",
 			(double)total / (1024.0 * 1024.0 * 1024.0),
 			(double)lim / (1024.0 * 1024.0 * 1024.0),
@@ -343,6 +345,25 @@ gpuvramlimit(void)
 		return 0;
 	lim = (gpuvramtotal * MAXUSAGE) / 100 - gpuvramext();
 	return (lim > 0) ? lim : 0;
+}
+
+static void moecacheshrink(long long need);
+static void chmoecacheshrink(long long need);
+static long long chvramused(void);
+
+static void
+gpuvramreclaim(void)
+{
+	long long lim;
+
+	if(gpuvramtotal <= 0)
+		return;
+	lim = gpuvramlimit();
+	if(gpuvrambytes + chvramused() <= lim)
+		return;
+	chmoecacheshrink(0);
+	if(gpuvrambytes + chvramused() > lim)
+		moecacheshrink(0);
 }
 /* VRAM frees >= MOEREGROWTRIGGER latch moeregrow; gpumoepromesync consumes
  * it between steps and pre-allocates MoE slabs back toward the headroom,
@@ -1713,6 +1734,7 @@ gpumtpfcq4(int embid, int hidid, float *xb, float *hcnorm, int ntok)
 	cl_int err;
 
 	pthread_mutex_lock(&gpulock);
+	gpuvramreclaim();
 	if(gpuprof.active){
 		gpuprof.sampleon = (gpuprof.fullprof || (gpuprof.nsteps % 7ULL) == 0);
 		gpuprof.nsteps++;
@@ -4734,6 +4756,7 @@ gpuxupload(float *x, int width, int ntok, int expand)
 	cl_int err;
 
 	pthread_mutex_lock(&gpulock);
+	gpuvramreclaim();
 	if(gpuprof.active){
 		gpuprof.sampleon = (gpuprof.fullprof || (gpuprof.nsteps % 7ULL) == 0);
 		gpuprof.nsteps++;
@@ -5911,6 +5934,7 @@ gpumoehwns(int reset)
 	if(!gpuenabled)
 		return 0;
 	pthread_mutex_lock(&gpulock);
+	gpuvramreclaim();
 	if(gpuprof.active){
 		double scale = (gpuprof.nprofsteps > 0 && gpuprof.nsteps > gpuprof.nprofsteps) ? ((double)gpuprof.nsteps / (double)gpuprof.nprofsteps) : 1.0;
 		gpuprofdrain(1);
