@@ -4561,6 +4561,9 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 			gpupf_skipread = 0;
 			if(lc->shw1 > 0 && lc->shw3 > 0 && lc->shw2 > 0)
 				enqsharedasync(lc, scratchx.mem, ntok);
+			/* Flush per layer during large streaming prefills so xe/GuC never sees
+			 * a multi-second un-flushed command buffer that trips ccs reset. */
+			clFlush(gpuq);
 			pthread_mutex_unlock(&gpulock);
 			gpuwddisarm();
 			return;
