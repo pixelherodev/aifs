@@ -3698,8 +3698,8 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 				pacc = buf_dummy;
 			}
 			{
-				size_t gsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 2UL, (size_t)ntoktiles * 4UL };
-				size_t lsz[3] = { 16UL, 2UL, 4UL };
+				size_t gsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 4UL, (size_t)ntoktiles * 4UL };
+				size_t lsz[3] = { 16UL, 4UL, 4UL };
 				ClArg a[] = {
 					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
 					AMEM(kc), AMEM(vc),
@@ -4415,6 +4415,23 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 		cl_event *curev = (off + cur == ntok) ? evout : NULL;
 		cl_mem pml = buf_dummy, pacc = buf_dummy;
 
+		if(useflash && dramgs == NULL && maxnblk <= kblk && gqa == 8 && m->dhead == 256 && kvprec != KVBF16){
+			size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 4UL, (size_t)ngrp * 4UL };
+			size_t xlsz[3] = { 16UL, 4UL, 4UL };
+			if(nsplits > 1){
+				size_t nparts = (size_t)cur * (size_t)m->nheads * (size_t)nsplits;
+				pml = devbufensure(&devattnml, nparts * 2 * sizeof(float), CL_MEM_READ_WRITE);
+				pacc = devbufensure(&devattnacc, nparts * (size_t)m->dhead * sizeof(float), CL_MEM_READ_WRITE);
+			}
+			ClArg a[] = {
+				AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
+				AMEM(kc), AMEM(vc),
+				AINT(fidx), AINT(m->nheads), AINT(m->nkvheads),
+				AINT(maxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits), AINT(cur), AINT(tokoff),
+			};
+			gpuprof.bucket = GPROFATTNCORE;
+			cllaunch(kattnflashxmx, "attnflashxmx", 3, xgsz, xlsz, a, 16, (nsplits == 1) ? curev : NULL);
+		} else {
 		devbufensure(&devqsascores, (size_t)cur * (size_t)(maxnblk > 0 ? maxnblk : 1) * sizeof(float), CL_MEM_READ_WRITE);
 		devbufensure(&devqsatopblk, (size_t)cur * (size_t)kblk * sizeof(int), CL_MEM_READ_WRITE);
 
@@ -4593,6 +4610,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				};
 				cllaunch(kattncoresparse, "attncoresparse", 3, gsz, lsz, a, 21, (nsplits == 1) ? curev : NULL);
 			}
+		}
 		}
 		if(nsplits > 1){
 			size_t gsz[3] = { (size_t)m->dhead, (size_t)m->nheads, (size_t)cur };
