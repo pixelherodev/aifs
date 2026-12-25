@@ -3205,11 +3205,28 @@ chonkpfbufinit(AI *ai, int maxb, int nactive)
 }
 
 static void
+chonkdispatch(int nactive)
+{
+	u32int targetgen;
+	int i, sense;
+
+	pool.taskmode = TASK_CHONK;
+	pool.nactive = nactive;
+	coherence();
+	targetgen = pool.taskgen + 1;
+	pool.taskgen = targetgen;
+	sense = pool.bar.releasesense;
+	chonksteppar(0, nactive, &sense);
+	for(i = 1; i < nactive; i++)
+		mwait(&pool.donegen[i], targetgen);
+	pool.taskmode = TASK_FORWARD;
+}
+
+static void
 chonkparcopy(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long str, long long w1b)
 {
 	int nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
-	int i, sense = 0;
-	u32int targetgen;
+	int sense = 0;
 
 	cw.gpupf = 4;
 	cw.pf_cpdst = dst;
@@ -3225,16 +3242,7 @@ chonkparcopy(unsigned char *dst, int e0, int e1, void **w1, void **w2, long long
 		cw.gpupf = 0;
 		return;
 	}
-	pool.taskmode = TASK_CHONK;
-	pool.nactive = nactive;
-	coherence();
-	targetgen = pool.taskgen + 1;
-	pool.taskgen = targetgen;
-	sense = pool.bar.releasesense;
-	chonksteppar(0, nactive, &sense);
-	for(i = 1; i < nactive; i++)
-		mwait(&pool.donegen[i], targetgen);
-	pool.taskmode = TASK_FORWARD;
+	chonkdispatch(nactive);
 	cw.gpupf = 0;
 }
 
@@ -3260,10 +3268,9 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 	int topk = (int)ai->nexperts_used;
 	int nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
 	int sid = chonkgpusess(s);
-	int pos, l, t, i, sense;
+	int pos, l, t, i;
 	int usegpumoe, slotbuf = 0;
 	void *w1ptrs[512], *w2ptrs[512];
-	u32int targetgen;
 	vlong w0;
 	char *pe = getenv("AIGPU_PFB");
 
@@ -3334,16 +3341,7 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 				cw.gpulw = lw;
 				cw.pf_nt = nt;
 				cw.s = s;
-				pool.taskmode = TASK_CHONK;
-				pool.nactive = nactive;
-				coherence();
-				targetgen = pool.taskgen + 1;
-				pool.taskgen = targetgen;
-				sense = pool.bar.releasesense;
-				chonksteppar(0, nactive, &sense);
-				for(i = 1; i < nactive; i++)
-					mwait(&pool.donegen[i], targetgen);
-				pool.taskmode = TASK_FORWARD;
+				chonkdispatch(nactive);
 				cw.gpupf = 0;
 				int usecache = (ai->ch_quantfmt == 0 && !chgpu_rtr_mode && !usegpumoe && nt <= 4 && chgpu_inited);
 				float *hotsums = nil;
@@ -3500,24 +3498,9 @@ chonkgpuprefill(AISession *s, u32int *tokens, int ntokens, u32int startpos)
 						cw.pf_nact = nact;
 						cw.gpujob1 = 0;
 						cw.s = s;
-						pool.taskmode = TASK_CHONK;
-						pool.nactive = nactive;
-						coherence();
-						targetgen = pool.taskgen + 1;
-						pool.taskgen = targetgen;
-						sense = pool.bar.releasesense;
-						chonksteppar(0, nactive, &sense);
-						for(i = 1; i < nactive; i++)
-							mwait(&pool.donegen[i], targetgen);
+						chonkdispatch(nactive);
 						cw.gpupf = 2;
-						coherence();
-						targetgen = pool.taskgen + 1;
-						pool.taskgen = targetgen;
-						sense = pool.bar.releasesense;
-						chonksteppar(0, nactive, &sense);
-						for(i = 1; i < nactive; i++)
-							mwait(&pool.donegen[i], targetgen);
-						pool.taskmode = TASK_FORWARD;
+						chonkdispatch(nactive);
 						cw.gpupf = 0;
 					} else {
 						memset(cw.pf_mlatsum, 0, (ulong)nt * (ulong)ai->moe_latentdim * sizeof(float));
@@ -3558,8 +3541,7 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 	AI *ai = s->ai;
 	int d = (int)ai->dmodel, nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
 	int sid = chonkgpusess(s);
-	int t, l, i, sense;
-	u32int targetgen;
+	int t, l, i;
 	vlong w0;
 
 	if(ntokens >= 4 && (logitsout == nil || pool.prefillmore))
@@ -3661,16 +3643,7 @@ chonkgpuforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, floa
 					cw.gpujob1 = 0;
 					cw.gpujob2 = 0;
 					cw.s = s;
-					pool.taskmode = TASK_CHONK;
-					pool.nactive = nactive;
-					coherence();
-					targetgen = pool.taskgen + 1;
-					pool.taskgen = targetgen;
-					sense = pool.bar.releasesense;
-					chonksteppar(0, nactive, &sense);
-					for(i = 1; i < nactive; i++)
-						mwait(&pool.donegen[i], targetgen);
-					pool.taskmode = TASK_FORWARD;
+					chonkdispatch(nactive);
 					cw.gpumoe = 0;
 				} else {
 					memset(cw.mlatsum, 0, (ulong)ai->moe_latentdim * sizeof(float));
@@ -3726,8 +3699,6 @@ int
 chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *logitsout)
 {
 	int nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
-	int sense, i;
-	u32int targetgen;
 
 	if(ntokens <= 0)
 		return 0;
@@ -3748,18 +3719,7 @@ chonkforward(AISession *s, u32int *tokens, int ntokens, u32int startpos, float *
 	cw.ntokens = ntokens;
 	cw.startpos = startpos;
 	cw.logitsout = logitsout;
-
-	pool.taskmode = TASK_CHONK;
-	pool.nactive = nactive;
-	coherence();
-	targetgen = pool.taskgen + 1;
-	pool.taskgen = targetgen;
-
-	sense = pool.bar.releasesense;
-	chonksteppar(0, nactive, &sense);
-	for(i = 1; i < nactive; i++)
-		mwait(&pool.donegen[i], targetgen);
-	pool.taskmode = TASK_FORWARD;
+	chonkdispatch(nactive);
 	return 0;
 }
 
@@ -3803,8 +3763,8 @@ chonkmtpstep(AISession *s, u32int tok0, int k, u32int *drafts, int *ndraftout)
 	int d = (int)ai->dmodel, nv = (int)ai->nvocab;
 	int nactive = (pool.nthreads > 0) ? pool.nthreads : 1;
 	AISession ms;
-	int j, i, sense;
-	u32int curtok = tok0, targetgen;
+	int j, i;
+	u32int curtok = tok0;
 	float *hcur, *hnext;
 
 	if(ndraftout != nil)
@@ -3841,17 +3801,7 @@ chonkmtpstep(AISession *s, u32int tok0, int k, u32int *drafts, int *ndraftout)
 		cw.mtp_pos = (int)s->pos + j;
 		cw.mtp_hin = hcur;
 		cw.mtp_hout = hnext;
-
-		pool.taskmode = TASK_CHONK;
-		pool.nactive = nactive;
-		coherence();
-		targetgen = pool.taskgen + 1;
-		pool.taskgen = targetgen;
-		sense = pool.bar.releasesense;
-		chonksteppar(0, nactive, &sense);
-		for(i = 1; i < nactive; i++)
-			mwait(&pool.donegen[i], targetgen);
-		pool.taskmode = TASK_FORWARD;
+		chonkdispatch(nactive);
 		cw.mtpmode = 0;
 
 #ifdef USE_GPU
