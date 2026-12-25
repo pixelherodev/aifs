@@ -10582,7 +10582,12 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	if(useq4t32){
 		launchew13kind(kgrq4ew13t32, "grouped_q4_ew13_t32", GPU_Q4_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
 	} else if(useq8t32){
-		launchew13kind(kgrq8ew13t32, "grouped_q8_ew13_t32", GPU_Q8_K64, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
+		int zero = 0;
+		size_t gsz[3] = { (size_t)((nrg13 + 15) / 16) * 16, 16 * (size_t)maxjobs, 2 };
+		size_t lsz[3] = { 16, 16, 1 };
+		cl_mem dm = buf_dummy;
+		ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(devhotxq8.mem), AINT(zero), AINT(moedff), AINT(nrg13), AINT(dmodel), AMEM(pf_slab[slotbuf]), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
+		cllaunch(kgrq8ew13t32, "grouped_q8_ew13_t32", 3, gsz, lsz, a, 16, NULL);
 	} else {
 		if(mask13 & (1 << GPU_Z7_K128))
 			launchew13kind(kgrz7ew13, "grouped_z7_ew13", GPU_Z7_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
@@ -10604,7 +10609,11 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	if(useq4t32){
 		launchew2kind(kgrq4ew2t32, "grouped_q4_ew2_t32", GPU_Q4_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
 	} else if(useq8t32){
-		launchew2kind(kgrq8ew2t32, "grouped_q8_ew2_t32", GPU_Q8_K64, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
+		size_t gsz[3] = { (size_t)((nrg2 + 15) / 16) * 16, 16, (size_t)maxjobs };
+		size_t lsz[3] = { 16, 16, 1 };
+		cl_mem dm = buf_dummy;
+		ClArg a[] = { AMEM(devmoetmp.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AINT(dmodel), AINT(nrg2), AINT(moedff), AMEM(pf_slab[slotbuf]), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
+		cllaunch(kgrq8ew2t32, "grouped_q8_ew2_t32", 3, gsz, lsz, a, 14, NULL);
 	} else {
 		if(mask2 & (1 << GPU_Z7_K128))
 			launchew2kind(kgrz7ew2, "grouped_z7_ew2", GPU_Z7_K128, dmodel, nrg2, moedff, maxjobs, pf_slab[slotbuf]);
