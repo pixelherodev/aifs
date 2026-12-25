@@ -6601,8 +6601,9 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 		cl_mem shbuf = hasshared ? scratchshout.mem : buf_dummy;
 		gpuprof.bucket = GPROFMOECOMMIT;
 		if(m->hccount > 0){
+			size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
-			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, cgsz, clsz, ca, 12, NULL);
+			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, hgsz, clsz, ca, 12, NULL);
 		} else {
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok) };
 			cllaunch(kscatteraddcommit, "scatteraddcommit", 2, cgsz, clsz, ca, 10, NULL);
@@ -10387,8 +10388,9 @@ gpumoepflayer(int slotbuf, int layer, int ntok, int nused, int chunkstride,
 		cl_mem shbuf = hasshared ? scratchshout.mem : buf_dummy;
 		gpuprof.bucket = GPROFMOECOMMIT;
 		if(m->hccount > 0){
+			size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
-			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, cgsz, clsz, ca, 12, NULL);
+			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, hgsz, clsz, ca, 12, NULL);
 		} else {
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AINT(hasshared), AINT(dmodel), AINT(ntok) };
 			cllaunch(kscatteraddcommit, "scatteraddcommit", 2, cgsz, clsz, ca, 10, NULL);
