@@ -5725,19 +5725,17 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 					};
 					gpuprof.nextbytes = (unsigned long long)bntok * ((unsigned long long)(m->nheads * 2 + m->nkvheads * 2) * (unsigned long long)m->dhead * 4ULL + (unsigned long long)m->nkvheads * (unsigned long long)m->dhead);
 					cllaunch(k_attn_norm_rope_kv, "attn_norm_rope_kv", 2, gsz, lsz, a, 24, NULL);
-					if(!ismtp && !gs->kvresident){
+					if(!usekvlayer && !ismtp && !gs->kvresident){
 						int h;
 						size_t kstr = (size_t)gs->capseq * gs->krowb, vstr = (size_t)gs->capseq * gs->vrowb;
 						size_t kb = (size_t)bntok * gs->krowb, vb = (size_t)bntok * gs->vrowb;
 						cl_int err = CL_SUCCESS;
 						for(h = 0; h < m->nkvheads; h++){
 							size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
-							size_t ksrc = usekvlayer ? (((size_t)h * (size_t)kvlayercap + (size_t)sp) * gs->krowb)
-								: (usedirect ? ((sl * (size_t)KVCCAP + (size_t)sp) * gs->krowb)
-								: (((size_t)h * (size_t)atot + (size_t)tokoff) * gs->krowb));
-							size_t vsrc = usekvlayer ? (((size_t)h * (size_t)kvlayercap + (size_t)sp) * gs->vrowb)
-								: (usedirect ? ((sl * (size_t)KVCCAP + (size_t)sp) * gs->vrowb)
-								: (((size_t)h * (size_t)atot + (size_t)tokoff) * gs->vrowb));
+							size_t ksrc = usedirect ? ((sl * (size_t)KVCCAP + (size_t)sp) * gs->krowb)
+								: (((size_t)h * (size_t)atot + (size_t)tokoff) * gs->krowb);
+							size_t vsrc = usedirect ? ((sl * (size_t)KVCCAP + (size_t)sp) * gs->vrowb)
+								: (((size_t)h * (size_t)atot + (size_t)tokoff) * gs->vrowb);
 							err |= clEnqueueReadBuffer(gpuq, kc, CL_FALSE, ksrc, kb,
 								gs->hostkcache + sl * kstr + (size_t)sp * gs->krowb, 0, NULL, NULL);
 							err |= clEnqueueReadBuffer(gpuq, vc, CL_FALSE, vsrc, vb,
@@ -5791,6 +5789,25 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 				if(m->hccount > 0)
 					clReleaseMemObject(ainj);
 			}
+		}
+		if(usekvlayer){
+			int h, sp0 = startpos[0];
+			GpuSession *kgs = &gpusessions[sessids[0] - 1];
+			size_t kstr = (size_t)kgs->capseq * kgs->krowb, vstr = (size_t)kgs->capseq * kgs->vrowb;
+			size_t kb = (size_t)tot * kgs->krowb, vb = (size_t)tot * kgs->vrowb;
+			cl_int err = CL_SUCCESS;
+			for(h = 0; h < m->nkvheads; h++){
+				size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
+				size_t ksrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->krowb;
+				size_t vsrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->vrowb;
+				err |= clEnqueueReadBuffer(gpuq, devklayer.mem, CL_FALSE, ksrc, kb,
+					kgs->hostkcache + sl * kstr + (size_t)sp0 * kgs->krowb, 0, NULL, NULL);
+				err |= clEnqueueReadBuffer(gpuq, devvlayer.mem, CL_FALSE, vsrc, vb,
+					kgs->hostvcache + sl * vstr + (size_t)sp0 * kgs->vrowb, 0, NULL, NULL);
+			}
+			if(err != CL_SUCCESS)
+				gpuwarn("dramkv read kvlayer", err);
+			kvcacheinval(kgs, fidx, sp0, tot, m->idxcompress > 0 ? m->idxcompress : 4);
 		}
 	}
 
