@@ -727,6 +727,11 @@ arenaensure(size_t need)
 		gpufinish("arenaensure grow");
 	}
 	devbufensure(&scratcharena, need, CL_MEM_READ_WRITE);
+	if(getenv("AIGPU_PF_DBG") != NULL)
+		fprintf(stderr, "gpu_ocl: scratcharena=%.1f MiB tracked=%.2f GiB self=%.2f GiB\n",
+			(double)scratcharena.cap / (1024.0 * 1024.0),
+			(double)gpuvrambytes / (1024.0 * 1024.0 * 1024.0),
+			(double)gpuvramself() / (1024.0 * 1024.0 * 1024.0));
 }
 
 static cl_mem
@@ -5606,8 +5611,8 @@ enum {
 	MOESLOTREADY = 2,
 	MOEMAXSLOTS = 7168,
 	MOEMAXHOT = 256,
-	MOEMAXTOKS = 131072,
-	MOEMAXJOBS = 16384,
+	MOEMAXTOKS = 262144,
+	MOEMAXJOBS = 32768,
 	MOEPROFCAP = 128,
 	MOEMAXSLABS = 8,
 	MOEKVHEADROOM = 256LL * 1024 * 1024,
