@@ -10523,13 +10523,45 @@ pfdmawait(int slotbuf)
 	pthread_mutex_unlock(&pf_mu);
 }
 
+static cl_mem pf_stage_mem;
+static unsigned char *pf_stage_ptr;
+static size_t pf_stage_cap;
+static cl_event pf_stage_ev;
+
+static void
+pfstageensure(size_t need)
+{
+	cl_int merr = CL_SUCCESS;
+	if(pf_stage_ptr != NULL && pf_stage_cap >= need)
+		return;
+	pthread_mutex_lock(&gpulock);
+	if(pf_stage_ptr == NULL || pf_stage_cap < need){
+		if(pf_stage_mem != NULL){
+			clEnqueueUnmapMemObject(gpudmaq, pf_stage_mem, pf_stage_ptr, 0, NULL, NULL);
+			clFinish(gpudmaq);
+			clReleaseMemObject(pf_stage_mem);
+			pf_stage_mem = NULL;
+			pf_stage_ptr = NULL;
+		} else {
+			free(pf_stage_ptr);
+			pf_stage_ptr = NULL;
+		}
+		pf_stage_ptr = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpudmaq, CL_MAP_WRITE, &pf_stage_mem, &merr);
+		if(pf_stage_ptr == NULL)
+			pf_stage_ptr = malloc(need);
+		pf_stage_cap = (pf_stage_ptr != NULL) ? need : 0;
+	}
+	pthread_mutex_unlock(&gpulock);
+}
+
 static void
 gpumoepfdmarun(int slotbuf, int layer)
 {
-	int e, e1, ri = 0, ne = moecache.nexperts;
-	size_t off = 0, ringsz = 64ULL << 20;
+	int e, ne = moecache.nexperts;
+	size_t off = 0;
 	QwenPfLayerCtx cctx;
 	cl_int err = CL_SUCCESS;
+	cl_event ec = NULL, ed = NULL;
 	int dbg = (getenv("AIGPU_PF_DBG") != NULL);
 
 	if(!pf_active || slotbuf < 0 || slotbuf >= PF_NSLABS || layer < 0 || layer >= moecache.nlayers)
@@ -10539,64 +10571,54 @@ gpumoepfdmarun(int slotbuf, int layer)
 		pf_expoff[slotbuf][e] = off;
 		off += (src->totbytes + 255) & ~255ULL;
 	}
-	pfringensure(ringsz);
-	pthread_mutex_lock(&pf_mu);
-	{
-		cl_event ec = pf_evcomp[slotbuf];
-		pf_evcomp[slotbuf] = NULL;
-		pthread_mutex_unlock(&pf_mu);
-		if(ec != NULL){
-			clEnqueueBarrierWithWaitList(gpudmaq, 1, &ec, NULL);
-			clReleaseEvent(ec);
-		}
+	pfstageensure(off);
+	if(pf_stage_ptr == NULL){
+		gpuwarn("pfstageensure oom", CL_OUT_OF_HOST_MEMORY);
+		return;
 	}
-
+	if(pf_stage_ev != NULL){
+		double t0 = dbg ? gpunowms() : 0.0;
+		clWaitForEvents(1, &pf_stage_ev);
+		clReleaseEvent(pf_stage_ev);
+		pf_stage_ev = NULL;
+		if(dbg) pf_dbg_wait += gpunowms() - t0;
+	}
 	cctx.layer = layer;
 	cctx.offs = pf_expoff[slotbuf];
 	cctx.str = 0;
-	for(e = 0; e < ne; e = e1){
-		size_t base = pf_expoff[slotbuf][e], sz = 0;
-		cl_event wev = NULL;
-		for(e1 = e; e1 < ne; e1++){
-			size_t esz = (moecache.srcs[layer * ne + e1].totbytes + 255) & ~255ULL;
-			if(e1 > e && sz + esz > ringsz)
-				break;
-			sz += esz;
+	{
+		double t0 = dbg ? gpunowms() : 0.0;
+		qwenpflayercopy(pf_stage_ptr, 0, ne, &cctx);
+		if(dbg) pf_dbg_copy += gpunowms() - t0;
+	}
+	pthread_mutex_lock(&pf_mu);
+	ec = pf_evcomp[slotbuf];
+	pf_evcomp[slotbuf] = NULL;
+	pthread_mutex_unlock(&pf_mu);
+	{
+		double t0 = dbg ? gpunowms() : 0.0;
+		if(ec != NULL){
+			err |= clEnqueueWriteBuffer(gpudmaq, pf_slab[slotbuf], CL_FALSE, 0, off,
+				pf_stage_ptr, 1, &ec, &ed);
+			clReleaseEvent(ec);
+		} else {
+			err |= clEnqueueWriteBuffer(gpudmaq, pf_slab[slotbuf], CL_FALSE, 0, off,
+				pf_stage_ptr, 0, NULL, &ed);
 		}
-		wev = chpf_rev[ri];
-		chpf_rev[ri] = NULL;
-		if(wev != NULL){
-			double t0 = dbg ? gpunowms() : 0.0;
-			clWaitForEvents(1, &wev);
-			clReleaseEvent(wev);
-			if(dbg) pf_dbg_wait += gpunowms() - t0;
-		}
-		{
-			double t0 = dbg ? gpunowms() : 0.0;
-			qwenpflayercopy(chpf_ring[ri], e, e1, &cctx);
-			if(dbg) pf_dbg_copy += gpunowms() - t0;
-		}
-		{
-			double t0 = dbg ? gpunowms() : 0.0;
-			err |= clEnqueueWriteBuffer(gpudmaq, pf_slab[slotbuf], CL_FALSE, base, sz,
-				chpf_ring[ri], 0, NULL, &chpf_rev[ri]);
-			clFlush(gpudmaq);
-			if(dbg) pf_dbg_enq += gpunowms() - t0;
-		}
-		ri ^= 1;
+		clFlush(gpudmaq);
+		if(dbg) pf_dbg_enq += gpunowms() - t0;
 	}
 	if(err != CL_SUCCESS)
 		gpuwarn("gpumoepfdma", err);
-	{
-		cl_event ed = NULL;
-		clEnqueueMarkerWithWaitList(gpudmaq, 0, NULL, &ed);
-		clFlush(gpudmaq);
-		pthread_mutex_lock(&pf_mu);
-		if(pf_evdma[slotbuf] != NULL)
-			clReleaseEvent(pf_evdma[slotbuf]);
-		pf_evdma[slotbuf] = ed;
-		pthread_mutex_unlock(&pf_mu);
+	if(ed != NULL){
+		clRetainEvent(ed);
+		pf_stage_ev = ed;
 	}
+	pthread_mutex_lock(&pf_mu);
+	if(pf_evdma[slotbuf] != NULL)
+		clReleaseEvent(pf_evdma[slotbuf]);
+	pf_evdma[slotbuf] = ed;
+	pthread_mutex_unlock(&pf_mu);
 }
 
 void
