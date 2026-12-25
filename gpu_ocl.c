@@ -166,7 +166,7 @@ static cl_kernel k_df_sw_attn_reduce;
 static cl_kernel kplegatenorm;
 static cl_kernel kpleconvadd;
 static cl_kernel kqsaqnormrope;
-static cl_kernel kqsakupdate;
+static cl_kernel kqsakupdate, kqsakupdate_par;
 static cl_kernel kqsascore, kqsascore_t8, kqsascore_xmx;
 static cl_kernel kqsatopk;
 static cl_kernel kattncoresparse;
@@ -1251,6 +1251,7 @@ initkernels(void)
 		{ &kpleconvadd,              "pleconvadd", 0 },
 		{ &kqsaqnormrope,            "qsaqnormrope", 0 },
 		{ &kqsakupdate,              "qsakupdate", 0 },
+		{ &kqsakupdate_par,          "qsakupdate_par", 0 },
 		{ &kqsascore,                "qsascore", 0 },
 		{ &kqsascore_t8,             "qsascore_t8", 0 },
 		{ &kqsascore_xmx,            "qsascore_xmx", 0 },
@@ -5586,15 +5587,48 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 						cllaunch(kqsaqnormrope, "qsaqnormrope", 2, qgsz, qlsz, qa, 11, NULL);
 					}
 					{
-						ClArg ka[] = {
-							AMEM(devidxqk.mem), AMEM(knbuf), AMEM(rcbuf), AMEM(rsbuf),
-							AMEM(ikraw), AMEM(ikblk), AMEM(ikbak),
-							AINT(fidx), AINT(gs->nfull), AINT(m->idxnheads), AINT(idxqkdim),
-							AINT(m->idxheaddim), AINT(m->idxcompress), AINT(maxblks),
-							AINT(m->ropedim), AFLT(m->eps), AINT(sp), AINT(bntok), AINT(vflag), AINT(tokoff),
-						};
-						gpuprof.nextbytes = (unsigned long long)bntok * ((unsigned long long)idxqkdim * 4ULL + (unsigned long long)m->idxheaddim * 2ULL);
-						cllaunch(kqsakupdate, "qsakupdate", 1, &kgsz, &kgsz, ka, 20, NULL);
+						int comp = m->idxcompress;
+						int b0 = sp / comp;
+						int endpos = sp + bntok;
+						int bfull = endpos / comp;
+						int nblk_done = bfull - b0;
+						if(!vflag && bntok > comp && nblk_done > 0){
+							size_t pgsz[2] = { (size_t)m->idxheaddim, (size_t)nblk_done };
+							size_t plsz[2] = { (size_t)m->idxheaddim, 1UL };
+							int ttail = bfull * comp - sp;
+							int ntail = endpos - bfull * comp;
+							ClArg pa[] = {
+								AMEM(devidxqk.mem), AMEM(knbuf), AMEM(rcbuf), AMEM(rsbuf),
+								AMEM(ikraw), AMEM(ikblk),
+								AINT(fidx), AINT(m->idxnheads), AINT(idxqkdim),
+								AINT(m->idxheaddim), AINT(comp), AINT(maxblks),
+								AINT(m->ropedim), AFLT(m->eps), AINT(sp), AINT(bntok), AINT(tokoff), AINT(b0),
+							};
+							gpuprof.nextbytes = (unsigned long long)bntok * ((unsigned long long)idxqkdim * 4ULL + (unsigned long long)m->idxheaddim * 2ULL);
+							cllaunch(kqsakupdate_par, "qsakupdate_par", 2, pgsz, plsz, pa, 18, NULL);
+							if(ntail > 0){
+								int tsp = bfull * comp;
+								int tto = tokoff + ttail;
+								ClArg ka[] = {
+									AMEM(devidxqk.mem), AMEM(knbuf), AMEM(rcbuf), AMEM(rsbuf),
+									AMEM(ikraw), AMEM(ikblk), AMEM(ikbak),
+									AINT(fidx), AINT(gs->nfull), AINT(m->idxnheads), AINT(idxqkdim),
+									AINT(m->idxheaddim), AINT(comp), AINT(maxblks),
+									AINT(m->ropedim), AFLT(m->eps), AINT(tsp), AINT(ntail), AINT(vflag), AINT(tto),
+								};
+								cllaunch(kqsakupdate, "qsakupdate", 1, &kgsz, &kgsz, ka, 20, NULL);
+							}
+						} else {
+							ClArg ka[] = {
+								AMEM(devidxqk.mem), AMEM(knbuf), AMEM(rcbuf), AMEM(rsbuf),
+								AMEM(ikraw), AMEM(ikblk), AMEM(ikbak),
+								AINT(fidx), AINT(gs->nfull), AINT(m->idxnheads), AINT(idxqkdim),
+								AINT(m->idxheaddim), AINT(comp), AINT(maxblks),
+								AINT(m->ropedim), AFLT(m->eps), AINT(sp), AINT(bntok), AINT(vflag), AINT(tokoff),
+							};
+							gpuprof.nextbytes = (unsigned long long)bntok * ((unsigned long long)idxqkdim * 4ULL + (unsigned long long)m->idxheaddim * 2ULL);
+							cllaunch(kqsakupdate, "qsakupdate", 1, &kgsz, &kgsz, ka, 20, NULL);
+						}
 					}
 					tokoff += bntok;
 				}
