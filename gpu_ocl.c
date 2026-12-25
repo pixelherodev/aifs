@@ -167,7 +167,7 @@ static cl_kernel kplegatenorm;
 static cl_kernel kpleconvadd;
 static cl_kernel kqsaqnormrope;
 static cl_kernel kqsakupdate;
-static cl_kernel kqsascore, kqsascore_t8;
+static cl_kernel kqsascore, kqsascore_t8, kqsascore_xmx;
 static cl_kernel kqsatopk;
 static cl_kernel kattncoresparse;
 static cl_kernel kqsaunion;
@@ -1253,6 +1253,7 @@ initkernels(void)
 		{ &kqsakupdate,              "qsakupdate", 0 },
 		{ &kqsascore,                "qsascore", 0 },
 		{ &kqsascore_t8,             "qsascore_t8", 0 },
+		{ &kqsascore_xmx,            "qsascore_xmx", 0 },
 		{ &kqsatopk,                 "qsatopk", 0 },
 		{ &kattncoresparse,          "attncoresparse", 0 },
 		{ &kqsaunion,                "qsaunion", 0 },
@@ -4381,9 +4382,9 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 		gpuprof.bucket = GPROFATTNQSA;
 		if(maxnblk > kblk){
 			if(cur >= 8 && m->idxheaddim == 128){
-				size_t nbg = ((size_t)maxnblk + 7UL) / 8UL;
-				size_t sgsz[3] = { nbg * 32UL, 8UL, ((size_t)cur + 7UL) / 8UL };
-				size_t slsz[3] = { 32UL, 8UL, 1UL };
+				size_t nbg = ((size_t)maxnblk + 127UL) / 128UL;
+				size_t sgsz[3] = { nbg * 16UL, 8UL, ((size_t)cur + 7UL) / 8UL };
+				size_t slsz[3] = { 16UL, 8UL, 1UL };
 				ClArg sa[] = {
 					AMEM(devqsascores.mem), AMEM(devidxqk.mem), AMEM(idxkblk),
 					AINT(fidx), AINT(maxblks), AINT(m->idxnheads), AINT(qkdim),
@@ -4391,7 +4392,9 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 				};
 				gpuprof.nextbytes = (unsigned long long)maxnblk * (unsigned long long)m->idxheaddim * 2ULL
 					+ (unsigned long long)cur * ((unsigned long long)qkdim * 4ULL + (unsigned long long)maxnblk * 4ULL);
-				cllaunch(kqsascore_t8, "qsascore_t8", 3, sgsz, slsz, sa, 13, NULL);
+				gpuprof.nextops = 2ULL * (unsigned long long)cur * (unsigned long long)m->idxnheads * (unsigned long long)maxnblk * 128ULL;
+				gpuprof.nextopsf16 = 1;
+				cllaunch(kqsascore_xmx, "qsascore_xmx", 3, sgsz, slsz, sa, 13, NULL);
 			} else {
 				size_t nbg = ((size_t)maxnblk + 7UL) / 8UL;
 				size_t sgsz[3] = { nbg * 32UL, 8UL, (size_t)cur };
