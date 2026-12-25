@@ -10672,16 +10672,12 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	}
 
 	pthread_mutex_lock(&gpulock);
+	cl_event pfed = NULL;
 	{
-		cl_event ed;
 		pthread_mutex_lock(&pf_mu);
-		ed = pf_evdma[slotbuf];
+		pfed = pf_evdma[slotbuf];
 		pf_evdma[slotbuf] = NULL;
 		pthread_mutex_unlock(&pf_mu);
-		if(ed != NULL){
-			clEnqueueBarrierWithWaitList(gpuq, 1, &ed, NULL);
-			clReleaseEvent(ed);
-		}
 	}
 	int useq4t32 = (mask13 == (1 << GPU_Q4_K128) && mask2 == (1 << GPU_Q4_K128));
 	int useq8t32 = (mask13 == (1 << GPU_Q8_K64) && mask2 == (1 << GPU_Q8_K64));
@@ -10777,6 +10773,11 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 				}
 			}
 			gpuprof.bucket = GPROFMOEEW13;
+			if(pfed != NULL){
+				clEnqueueBarrierWithWaitList(gpuq, 1, &pfed, NULL);
+				clReleaseEvent(pfed);
+				pfed = NULL;
+			}
 			{
 				size_t gsz[3] = { (size_t)((nrg13 + 15) / 16) * 16, 16 * (size_t)maxjobs, 2 };
 				size_t lsz[3] = { 16, 16, 1 };
@@ -10827,6 +10828,11 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 			}
 		}
 	} else {
+		if(pfed != NULL){
+			clEnqueueBarrierWithWaitList(gpuq, 1, &pfed, NULL);
+			clReleaseEvent(pfed);
+			pfed = NULL;
+		}
 		gpuprof.bucket = GPROFMOEEW13;
 		if(mask13 & (1 << GPU_Q4_K128) && useq4t32){
 			launchew13kind(kgrq4ew13t32, "grouped_q4_ew13_t32", GPU_Q4_K128, 0, moedff, nrg13, dmodel, maxjobs, pf_slab[slotbuf]);
