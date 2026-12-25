@@ -1346,14 +1346,15 @@ enqueuegemm_qkv(cl_mem o1, int s1, GpuTensor *g1, cl_mem o2, int s2, GpuTensor *
 		};
 		cllaunch(k_q8_qkv_t1, "q8_qkv_t1", 2, gsz, lsz, a, 11, NULL);
 	} else if(ntok >= 32){
-		size_t gsz[3] = { (size_t)((ntot + 3) / 4) * 16, 4, (size_t)((ntok + 31) / 32) };
+		size_t gsz[3] = { (size_t)((ntot + 15) / 16) * 16, 16, (size_t)((ntok + 31) / 32) };
+		size_t l32[3] = { 16, 16, 1 };
 		ClArg a[] = {
 			AMEM(o1), AINT(s1), AMEM(g1->buf), AINT(nrg1),
 			AMEM(out2), AINT(s2), AMEM(b2), AINT(nrg2),
 			AMEM(out3), AINT(s3), AMEM(b3), AINT(nrg3),
 			AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(ntok),
 		};
-		cllaunch(k_q8_qkv_t32_xmx, "q8_qkv_t32_xmx", 3, gsz, lsz, a, 16, NULL);
+		cllaunch(k_q8_qkv_t32_xmx, "q8_qkv_t32_xmx", 3, gsz, l32, a, 16, NULL);
 	} else {
 		size_t gsz[3] = { (size_t)((ntot + 3) / 4) * 16, 4, (size_t)((ntok + 7) / 8) };
 		ClArg a[] = {
