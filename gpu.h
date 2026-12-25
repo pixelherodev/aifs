@@ -146,7 +146,10 @@ void gpumoerecord(int layer, int *uexp, int *ucnt, int nu, int wake, int isprefi
 int gpumoemargin(int layer, int ntok, int nexp, int nused, float tau, float *probs, int *idx, float *w);
 int gpumoepartition(int layer, int ntok, int nused, int chunkstride, int *uexp, int *ucnt, unsigned char *uslot, unsigned short *utok, float *w, int *nuio);
 void gpumoeenqueue(int ntok, int nhot, int commit, int hasshared);
-int gpumoecoldgpu(int layer, int ntok, int nused, int chunkstride, int *uexp, int *ucnt, unsigned char *uslot, unsigned short *utok, float *w, int nu, int hasshared, int hashot);
+int gpumoepfbegin(void);
+void gpumoepfdma(int slotbuf, int layer);
+int gpumoepflayer(int slotbuf, int layer, int ntok, int nused, int chunkstride, int *uexp, int *ucnt, unsigned char *uslot, unsigned short *utok, float *w, int nu, int hasshared);
+void gpumoepfend(void);
 void gpumoecachestats(char *buf, int sz);
 long long gpumoehwns(int reset);
 void gpuprofreset(int full);

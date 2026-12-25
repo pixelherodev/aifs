@@ -694,7 +694,7 @@ gpucoldworker(AISession *s, LayerWeights *layers, int bstride, int tid, int nact
 
 static void
 gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int fidx, int lidx,
-	int ismtp, int bstride, int nactive, int *localsense)
+	int ismtp, int bstride, int nactive, int *localsense, int pfslot)
 {
 	AIRunState *st = &s->state;
 	vlong dim = s->ai->dmodel, w0;
@@ -742,24 +742,22 @@ gpufastmoelayer(AISession *s, LayerWeights *lw, int layer, int cachelayer, int f
 		moeroutercpudecode(s, cnt);
 	}
 	pool.wall.router += nsec() - w0;
+	if(pfslot >= 0){
+		if(gpumoepflayer(pfslot, cachelayer, cnt, (int)s->ai->nexperts_used, MOE_CHUNK,
+			st->moe_uexp, st->moe_ucnt, st->moe_uslot, st->moe_utok, st->moe_w, st->moe_nu,
+			hasshared) == 0){
+			metricstep(0, M_GPUMOE, s, lw, nil, st->moe_nu);
+			return;
+		}
+	}
 	moerouterhook(&mh, 0);
 	if(st->moe_nu > 0){
-		if(cnt >= 64){
-			moerouterhook(&mh, 1);
-			if(gpumoecoldgpu(cachelayer, cnt, (int)s->ai->nexperts_used, MOE_CHUNK,
-				st->moe_uexp, st->moe_ucnt, st->moe_uslot, st->moe_utok, st->moe_w, st->moe_nu,
-				hasshared, mh.hashot > 0) == 0){
-				metricstep(0, M_GPUMOE, s, lw, nil, st->moe_nu + mh.hashot);
-				return;
-			}
-		}
 		if(!prefq8){
 			vlong rw0 = nsec();
 			gpureadffnin(needxb ? (float*)st->xb.data : nil, st->xbq8, bstride, cnt);
 			pool.wall.moehook += nsec() - rw0;
 		}
-		if(cnt < 64)
-			moerouterhook(&mh, 1);
+		moerouterhook(&mh, 1);
 		pool.gpucpulayer = layer;
 		pool.moecoldnext = 0;
 		if(st->moe_nu > 0 && st->moe_nu <= (int)nelem(pool.moecoldord)){
@@ -856,7 +854,11 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 			}
 			gpucoldworker(s, ai->layers, bstride, tid, nactive, localsense);
 		} else {
+			int pfstream = (pool.ntokens >= 256 && pool.batchn <= 1 && gpumoepfbegin() == 0);
+			if(pfstream)
+				gpumoepfdma(0, 0);
 			for(layer = 0; layer < (int)ai->nlayers; layer++){
+				int pfslot = pfstream ? (layer & 1) : -1;
 				/* C1: a latched GPU error must stop us issuing more work. Breaking
 				 * at this layer boundary lets the gpucpulayer=-1 epilogue below
 				 * release the cold workers uniformly; the barrier senses stay
@@ -864,6 +866,8 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 				 * timeout storm across every batched session. */
 				if(gpuhaserr())
 					break;
+				if(pfstream && layer + 1 < (int)ai->nlayers)
+					gpumoepfdma(pfslot ^ 1, layer + 1);
 				if(ai->arch == AQWEN4 && ai->layerple[layer] && ai->plefd >= 0){
 					vlong pw0 = nsec();
 					if(doasyncple && layer == ai->plelayer){
@@ -888,8 +892,10 @@ gputransformerforward(AISession *s, int tid, int nactive, int *localsense)
 					}
 					pool.wall.ple += nsec() - pw0;
 				}
-				gpufastmoelayer(s, &ai->layers[layer], layer, layer, st->full_idx[layer], st->gdn_idx[layer], 0, bstride, nactive, localsense);
+				gpufastmoelayer(s, &ai->layers[layer], layer, layer, st->full_idx[layer], st->gdn_idx[layer], 0, bstride, nactive, localsense, pfslot);
 			}
+			if(pfstream)
+				gpumoepfend();
 			pool.gpucpulayer = -1;
 			barriersync(0, nactive, localsense, nil, &pool.metrics[0].syncgpu);
 		}
@@ -1006,7 +1012,7 @@ gputransformermtp(AISession *s, int tid, int nactive, int *localsense)
 			gpucoldworker(s, ai->mtp_layers, bstride, tid, nactive, localsense);
 		} else {
 			for(l = 0; l < (int)ai->mtp_nlayers; l++)
-				gpufastmoelayer(s, &ai->mtp_layers[l], l, (int)ai->nlayers + l, l, -1, 1, bstride, nactive, localsense);
+				gpufastmoelayer(s, &ai->mtp_layers[l], l, (int)ai->nlayers + l, l, -1, 1, bstride, nactive, localsense, -1);
 			if(!pool.mtp_prefill){
 				float *xbout = (ai->arch == AQWEN4) ? nil : pool.mtp_h_out;
 				float *hcxout = (ai->arch == AQWEN4) ? pool.mtp_h_out : nil;
