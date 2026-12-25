@@ -108,6 +108,7 @@ static cl_kernel k_quant_v3;
 static cl_kernel k_gemv_f32_ab;
 static cl_kernel kmoegatef32;
 static cl_kernel k_gdn_conv1d;
+static cl_kernel k_gdn_conv1d_par;
 static cl_kernel k_gdn_conv_commit;
 static cl_kernel k_gdn_rec_panel;
 static cl_kernel k_gdn_commit;
@@ -209,7 +210,7 @@ static DevBuf devx, devxb, devmoe, devmoetmp, devhotmoe, devhotxq8, devtokidx, d
 static DevBuf devattnml, devattnacc;
 static DevBuf devidxqk, devqsascores, devqsatopblk, devqsaublk, devqsaumask, devqsaucnt;
 static DevBuf devlructr, devlrumiss, devlrudst;
-static DevBuf devgdnw, devgdnu, devgdnqdec, devgdnkdec, devgdnqk, devgdnglast;
+static DevBuf devgdnw, devgdnu, devgdnqdec, devgdnkdec, devgdnqk, devgdnglast, devgdnconv;
 static DevBuf devhcnorm, devhcq8, devhcmid, devhcgate, devhcinj, devhcinjpart;
 static DevBuf devknew, devvnew, devkstage, devvstage, devkvmissdst;
 static cl_mem kvpinbuf;
@@ -798,6 +799,7 @@ initkernels(void)
 		{ &k_gemv_f32_ab,          "gemvf32ab", 0 },
 		{ &kmoegatef32,            "moegatef32", 0 },
 		{ &k_gdn_conv1d,           "gdn_conv1d", 0 },
+		{ &k_gdn_conv1d_par,       "gdn_conv1d_par", 0 },
 		{ &k_gdn_conv_commit,      "gdn_conv_commit", 0 },
 		{ &k_gdn_rec_panel,        "gdnrecpanel", 0 },
 		{ &k_gdn_commit,           "gdn_commit", 0 },
@@ -4730,28 +4732,54 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 		buf_dummy, 0, NULL, scratchx.mem, tot);
 	enqgemvab(devga.mem, devgb.mem, lc->a, lc->b, devxb.mem, m->nvheads, m->dmodel, tot);
 
+	cl_mem qkvbuf = scratcho1.mem;
 	gpuprof.bucket = GPROFGDNCONV;
 	{
 		cl_mem cwbuf = gpubuf(lc->convw);
-		size_t gsz = ((size_t)m->convdim + 255) & ~255UL;
-		size_t lsz = 256;
-		tokoff = 0;
-		for(b = 0; b < nbatch; b++){
-			int bntok = (ntoks != NULL) ? ntoks[b] : 1;
-			int bver = (nbatch > 1) ? (bntok > 1) : (verify && bntok > 1);
-			int bslot = (nbatch > 1 && bver) ? b : 0;
-			gs = &gpusessions[sessids[b] - 1];
-			assert(!bver || bntok - 1 <= MTP_MAX_DRAFT_GPU);
-			if(bver)
-				ensurebakslot(gs, bslot);
-			cl_mem cbak = (gs->has_bak && gdnconvbak[bslot].mem != NULL) ? gdnconvbak[bslot].mem : buf_dummy;
-			int vflag = (bver && gs->has_bak && gdnconvbak[bslot].mem != NULL) ? 1 : 0;
-			ClArg a[] = {
-				AMEM(scratcho1.mem), AMEM(gs->gdn_conv), AMEM(cwbuf), AMEM(cbak),
-				AINT(lidx), AINT(gs->nlinear), AINT(m->convdim), AINT(m->K), AINT(bntok), AINT(vflag), AINT(tokoff),
-			};
-			cllaunch(k_gdn_conv1d, "gdn_conv1d", 1, &gsz, &lsz, a, 11, NULL);
-			tokoff += bntok;
+		size_t convbytes = (size_t)tot * (size_t)m->convdim * sizeof(float);
+		int km1 = m->K - 1;
+		if(nbatch == 1 && !verify && tot > 16 && m->dk == 128 && m->dv == 128 && km1 >= 0 && tot >= km1){
+			size_t gsz[2] = { ((size_t)m->convdim + 255) & ~255UL, (size_t)tot };
+			size_t lsz[2] = { 256UL, 1UL };
+			gs = &gpusessions[sessids[0] - 1];
+			devbufensure(&devgdnconv, convbytes, CL_MEM_READ_WRITE);
+			{
+				ClArg a[] = {
+					AMEM(devgdnconv.mem), AMEM(scratcho1.mem), AMEM(gs->gdn_conv), AMEM(cwbuf),
+					AINT(lidx), AINT(m->convdim), AINT(m->K), AINT(tot),
+				};
+				cllaunch(k_gdn_conv1d_par, "gdn_conv1d_par", 2, gsz, lsz, a, 8, NULL);
+			}
+			if(km1 > 0){
+				cl_int err = clEnqueueCopyBuffer(gpuq, scratcho1.mem, gs->gdn_conv,
+					(size_t)(tot - km1) * (size_t)m->convdim * sizeof(float),
+					(size_t)lidx * (size_t)km1 * (size_t)m->convdim * sizeof(float),
+					(size_t)km1 * (size_t)m->convdim * sizeof(float), 0, NULL, NULL);
+				if(err != CL_SUCCESS)
+					gpuwarn("gdn_conv1d_par save state", err);
+			}
+			qkvbuf = devgdnconv.mem;
+		} else {
+			size_t gsz = ((size_t)m->convdim + 255) & ~255UL;
+			size_t lsz = 256;
+			tokoff = 0;
+			for(b = 0; b < nbatch; b++){
+				int bntok = (ntoks != NULL) ? ntoks[b] : 1;
+				int bver = (nbatch > 1) ? (bntok > 1) : (verify && bntok > 1);
+				int bslot = (nbatch > 1 && bver) ? b : 0;
+				gs = &gpusessions[sessids[b] - 1];
+				assert(!bver || bntok - 1 <= MTP_MAX_DRAFT_GPU);
+				if(bver)
+					ensurebakslot(gs, bslot);
+				cl_mem cbak = (gs->has_bak && gdnconvbak[bslot].mem != NULL) ? gdnconvbak[bslot].mem : buf_dummy;
+				int vflag = (bver && gs->has_bak && gdnconvbak[bslot].mem != NULL) ? 1 : 0;
+				ClArg a[] = {
+					AMEM(scratcho1.mem), AMEM(gs->gdn_conv), AMEM(cwbuf), AMEM(cbak),
+					AINT(lidx), AINT(gs->nlinear), AINT(m->convdim), AINT(m->K), AINT(bntok), AINT(vflag), AINT(tokoff),
+				};
+				cllaunch(k_gdn_conv1d, "gdn_conv1d", 1, &gsz, &lsz, a, 11, NULL);
+				tokoff += bntok;
+			}
 		}
 	}
 
@@ -4782,7 +4810,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 				ClArg pa[] = {
 					AMEM(devgdnw.mem), AMEM(devgdnu.mem), AMEM(devgdnqdec.mem), AMEM(devgdnkdec.mem),
 					AMEM(devgdnqk.mem), AMEM(devgdnglast.mem),
-					AMEM(scratcho1.mem), AMEM(devga.mem), AMEM(devgb.mem), AMEM(dtbuf), AMEM(albuf),
+					AMEM(qkvbuf), AMEM(devga.mem), AMEM(devgb.mem), AMEM(dtbuf), AMEM(albuf),
 					AINT(m->convdim), AINT(m->valdim), AINT(m->nvheads), AINT(tot), AINT(nchunks),
 				};
 				cllaunch(k_gdn_chunk_prep, "gdn_chunk_prep", 2, pgsz, plsz, pa, 16, NULL);
