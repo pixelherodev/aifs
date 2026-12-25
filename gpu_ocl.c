@@ -2157,23 +2157,11 @@ gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconv
 		if(gpudflash.nlayers > 0)
 			need += 2LL * gpudflash.nlayers * gpudflash.nkvheads * gpudflash.sliding_window * gpudflash.dhead * (long long)sizeof(unsigned short);
 		{
-			static int kvforcedram = -1;
 			long long kvneed = (nfull > 0) ? ((long long)nfull * m->nkvheads * gs->capseq * (long long)(gs->krowb + gs->vrowb)) : 0;
 			long long kvcneed = (nfull > 0) ? ((long long)nfull * m->nkvheads * KVCCAP * (long long)(gs->krowb + gs->vrowb)) : 0;
-			if(kvforcedram < 0){
-				const char *e = getenv("AIGPU_KVDRAM");
-				kvforcedram = (e != NULL && e[0] == '1') ? 1 : 0;
-			}
 			gs->kvresident = 1;
-			if(nfull > 0 && gs->capseq > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16){
-				if(kvforcedram){
-					gs->kvresident = 0;
-				} else if(gpuvramtotal > 0 && gpuvrambytes + need > gpuvramlimit()){
-					evict_idle_sessions_locked(need, sid);
-					if(gpuvrambytes + need > gpuvramlimit())
-						gs->kvresident = 0;
-				}
-			}
+			if(nfull > 0 && gs->capseq > KVCCAP && m->idxnheads > 0 && gs->kvprec != KVBF16)
+				gs->kvresident = 0;
 			if(!gs->kvresident)
 				need -= (kvneed - kvcneed);
 			if(need > 0)
