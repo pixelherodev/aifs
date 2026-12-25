@@ -3207,6 +3207,9 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 				AINT(m->dmodel), AINT(nblkup), AINT(nsbmid), AINT(hcc), AFLT(invhc), AINT(ntok), AINT(writef32), AINT(writeq8)
 			};
 			gpuprof.bucket = GPROFHCGEMM;
+			gpuprof.nextbytes = (unsigned long long)((ntok + 15) >> 4) * (unsigned long long)hcc * (unsigned long long)(m->dmodel >> 4) * (unsigned long long)nblkup * 1056ULL
+				+ (unsigned long long)ntok * (unsigned long long)hcc * (unsigned long long)m->dmodel * 4ULL
+				+ (unsigned long long)ntok * (unsigned long long)nsbd * (unsigned long long)nsbmid * V3XACTSZ;
 			cllaunch(khcupmixq8xmx16, "hcupmixq8xmx16", 3, gsz, lsz, a, 13, NULL);
 		/* ntok=1 is valid: the kernel zero-fills the 7 inactive token slots
 	 * (lx/ld/lxsum) and every write guards on nt, so m=1 contributes nothing
