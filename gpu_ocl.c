@@ -5304,7 +5304,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 				size_t qksz = (size_t)m->nvheads * (size_t)wnchunks * 4096UL * sizeof(float);
 				size_t glsz = (size_t)m->nvheads * (size_t)wnchunks * sizeof(float);
 				size_t plsz[2] = { 256UL, 1UL };
-				size_t sgsz[2] = { 16UL, (size_t)(64 * m->nvheads) };
+				size_t sgsz[2] = { 16UL, (size_t)(32 * m->nvheads) };
 				size_t slsz[2] = { 16UL, 8UL };
 				int off;
 
