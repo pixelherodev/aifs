@@ -197,6 +197,15 @@ runprompt(AI *model, AISession *session, char *pbuf, int is_first_turn)
 
 	prefilltime = nsec();
 	nprefill = (vlong)session->pos - pos0;
+	if(gpu.profformat != nil && getenv("AIGPU_PROF_PF") != nil){
+		char pbuf[4096];
+		double pfms = (double)(prefilltime - starttime) * 1e-6;
+		fprint(2, "=== PREFILL GPU PROFILE (%.1f ms, %lld tok, %.1f tok/s) ===\n",
+			pfms, nprefill, pfms > 0 ? (double)nprefill * 1000.0 / pfms : 0.0);
+		gpu.profformat(pbuf, sizeof(pbuf), nprefill, pfms);
+		if(pbuf[0] != '\0')
+			write(2, pbuf, strlen(pbuf));
+	}
 	metricsreset();
 	metricsbaselinetake(baseslot);
 	metricsresetmtp(session);
