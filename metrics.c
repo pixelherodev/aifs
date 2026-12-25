@@ -285,39 +285,46 @@ metricstep(int tid, int phase, AISession *s, LayerWeights *lw, vlong *w0, int au
 			pool.wall.bytes_mtp_fc += (vlong)cnt * tbytes(&ai->mtp_fc);
 		break;
 	case M_GPUGDN: {
+		int chunked = (pool.batchn <= 1 && cnt > 16 && !pool.verify_mode && ai->linear_d_v == 128);
 		vlong auxb = tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight) +
-			hcbytes(&lw->attnhc) + hcbytes(&lw->mlphc) +
-			tbytes(&lw->in_proj_a) + tbytes(&lw->in_proj_b) + tbytes(&lw->conv1d_w) +
-			tbytes(&lw->dt_bias) + tbytes(&lw->A_log) + tbytes(&lw->lin_norm);
+			tbytes(&lw->conv1d_w) + tbytes(&lw->dt_bias) + tbytes(&lw->A_log) + tbytes(&lw->lin_norm);
+		vlong projb = tbytes(&lw->in_proj_qkv) + tbytes(&lw->in_proj_z) + tbytes(&lw->out_proj) +
+			tbytes(&lw->in_proj_a) + tbytes(&lw->in_proj_b);
+		vlong hcb = hcbytes(&lw->attnhc) + hcbytes(&lw->mlphc);
 		vlong cstate = (vlong)(ai->linear_kernel - 1) * ai->linear_conv_dim * sizeof(float);
 		vlong sbytes = (vlong)ai->linear_nvheads * ai->linear_d_v * ai->linear_d_v * sizeof(float);
 		pool.wall.gpugdn += dt;
-		pool.wall.bytesgpugdn += (vlong)nch32 * (tbytes(&lw->in_proj_qkv) + tbytes(&lw->in_proj_z) + tbytes(&lw->out_proj)) + (vlong)cnt * auxb;
-		pool.wall.bytesgpugdnstate += (vlong)cnt * 2 * (cstate + sbytes);
+		pool.wall.bytesgpugdn += (vlong)nch32 * projb + (vlong)((cnt + 15) / 16) * hcb + auxb;
+		pool.wall.bytesgpugdnstate += chunked ? (2 * (cstate + sbytes)) : ((vlong)cnt * 2 * (cstate + sbytes));
 		if(pool.verify_mode)
 			pool.wall.bytesgpugdnstate += 2 * (cstate + sbytes);
 		break;
 	}
 	case M_GPUATTN: {
-		vlong auxb = tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight) +
-			hcbytes(&lw->attnhc) + hcbytes(&lw->mlphc) + ropenormbytes(ai, lw);
+		vlong auxb = tbytes(&lw->rmsattweight) + tbytes(&lw->rmsffnweight) + ropenormbytes(ai, lw);
+		vlong hcb = hcbytes(&lw->attnhc) + hcbytes(&lw->mlphc);
 		vlong kvb = 0;
 		pool.wall.gpuattn += dt;
-		pool.wall.bytesgpuattn += (vlong)nch32 * (tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) + tbytes(&lw->wo)) + (vlong)cnt * auxb;
-		for(t = 0; t < cnt; t++)
-			kvb += (vlong)ai->nkvheads * (pool.startpos + t + 1) * (ai->krowb + ai->vrowb);
+		pool.wall.bytesgpuattn += (vlong)nch32 * (tbytes(&lw->wq) + tbytes(&lw->wk) + tbytes(&lw->wv) + tbytes(&lw->wo)) +
+			(vlong)((cnt + 15) / 16) * hcb + auxb;
+		for(t = 0; t < cnt; t++){
+			int vis = pool.startpos + t + 1;
+			if(ai->idxbudget > 0 && vis > ai->idxbudget)
+				vis = ai->idxbudget;
+			kvb += (vlong)ai->nkvheads * vis * (ai->krowb + ai->vrowb);
+		}
 		pool.wall.bytesgpukv += kvb;
 		break;
 	}
 	case M_GPUSHARED:
-		pool.wall.bytesgpushared += (vlong)nch8 * (tbytes(&lw->sharedw1) + tbytes(&lw->sharedw3) + tbytes(&lw->shared_w2));
+		pool.wall.bytesgpushared += (vlong)nch32 * (tbytes(&lw->sharedw1) + tbytes(&lw->sharedw3) + tbytes(&lw->shared_w2));
 		break;
 	case M_GPUCLS:
 	case M_GPUMTPCLS: {
 		Tensor *nw = (phase == M_GPUMTPCLS) ? &ai->mtp_norm : &ai->rmsfinalweight;
 		vlong hb = (phase == M_GPUMTPCLS) ? hcbytes(&ai->mtphcmix) : hcbytes(&ai->hcmix);
 		pool.wall.gpucls += dt;
-		pool.wall.bytesgpucls += (vlong)nch8 * tensorbytes(ai->wcls.kind, aux, ai->wcls.cols) + (vlong)cnt * (tbytes(nw) + hb);
+		pool.wall.bytesgpucls += (vlong)nch32 * tensorbytes(ai->wcls.kind, aux, ai->wcls.cols) + tbytes(nw) + hb;
 		break;
 	}
 	case M_GPUMTPFC:
