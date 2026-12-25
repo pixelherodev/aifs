@@ -15,24 +15,6 @@
  */
 
 static float
-bf16f(ushort h)
-{
-	u32int u = (u32int)h << 16;
-	float f;
-	memmove(&f, &u, sizeof f);
-	return f;
-}
-
-static ushort
-f16bf(float f)
-{
-	u32int u;
-	memmove(&u, &f, sizeof u);
-	u += 0x7FFFu + ((u >> 16) & 1u);
-	return (ushort)(u >> 16);
-}
-
-static float
 chsig(float x)
 {
 	return 1.0f / (1.0f + expf(-x));
@@ -53,38 +35,12 @@ chsoftplus(float x)
 }
 
 static float
-f16f(ushort h)
-{
-	union { uint u; float f; } v;
-	uint s = (h >> 15) & 1u;
-	uint e = (h >> 10) & 31u;
-	uint m = h & 1023u;
-	if(e == 0){
-		if(m == 0){
-			v.u = s << 31;
-			return v.f;
-		}
-		e = 1;
-		while((m & 1024u) == 0){
-			m <<= 1;
-			e--;
-		}
-		m &= 1023u;
-	} else if(e == 31){
-		v.u = (s << 31) | 0x7f800000u | (m << 13);
-		return v.f;
-	}
-	v.u = (s << 31) | ((e + 112u) << 23) | (m << 13);
-	return v.f;
-}
-
-static float
 chload1(Tensor *t, int i)
 {
 	if(t->kind == F32)
 		return ((float*)t->data)[i];
 	if(t->kind == BF16)
-		return bf16f(((ushort*)t->data)[i]);
+		return bf16tof32(((ushort*)t->data)[i]);
 	sysfatal("chonk: unsupported scalar tensor kind %d", t->kind);
 	return 0.0f;
 }
@@ -153,10 +109,10 @@ lamq_lm6_fast(float *out, uchar *data, int rows, int cols, float *xrot, float *c
 			a3 += cb[v3 & 63u] * x0 + cb[(v3 >> 6) & 63u] * x1;
 			b3 += cb[(v3 >> 12) & 63u] * x2 + cb[(v3 >> 18) & 63u] * x3;
 		}
-		out[r]     = (a0 + b0) * f16f(sc[r]);
-		out[r + 1] = (a1 + b1) * f16f(sc[r + 1]);
-		out[r + 2] = (a2 + b2) * f16f(sc[r + 2]);
-		out[r + 3] = (a3 + b3) * f16f(sc[r + 3]);
+		out[r]     = (a0 + b0) * f16tof32(sc[r]);
+		out[r + 1] = (a1 + b1) * f16tof32(sc[r + 1]);
+		out[r + 2] = (a2 + b2) * f16tof32(sc[r + 2]);
+		out[r + 3] = (a3 + b3) * f16tof32(sc[r + 3]);
 	}
 	for(; r < r1; r++){
 		uchar *rr = data + (vlong)r * rb;
@@ -175,7 +131,7 @@ lamq_lm6_fast(float *out, uchar *data, int rows, int cols, float *xrot, float *c
 			a += cb[v & 63u] * xrot[j] + cb[(v >> 6) & 63u] * xrot[j + 1];
 			b += cb[(v >> 12) & 63u] * xrot[j + 2] + cb[(v >> 18) & 63u] * xrot[j + 3];
 		}
-		out[r] = (a + b) * f16f(sc[r]);
+		out[r] = (a + b) * f16tof32(sc[r]);
 	}
 }
 
@@ -256,10 +212,10 @@ lamq_rtr_fast(float *out, uchar *data, int rows, int cols, int nw, int rate,
 				w = (u32int*)p3; { u32int w0 = w[wi], w1 = (wi + 1 < nw) ? w[wi + 1] : 0u; a3 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xv; }
 			}
 		}
-		out[r]     = a0 * f16f(sc[r]);
-		out[r + 1] = a1 * f16f(sc[r + 1]);
-		out[r + 2] = a2 * f16f(sc[r + 2]);
-		out[r + 3] = a3 * f16f(sc[r + 3]);
+		out[r]     = a0 * f16tof32(sc[r]);
+		out[r + 1] = a1 * f16tof32(sc[r + 1]);
+		out[r + 2] = a2 * f16tof32(sc[r + 2]);
+		out[r + 3] = a3 * f16tof32(sc[r + 3]);
 	}
 	for(; r < r1; r++){
 		uchar *p = data + (vlong)r * rb;
@@ -280,7 +236,7 @@ lamq_rtr_fast(float *out, uchar *data, int rows, int cols, int nw, int rate,
 				a0 += cb[(sh == 0) ? (w0 & 0xfffu) : (((w0 >> sh) | (w1 << (32 - sh))) & 0xfffu)] * xrot[j + s];
 			}
 		}
-		out[r] = a0 * f16f(sc[r]);
+		out[r] = a0 * f16tof32(sc[r]);
 	}
 }
 
@@ -430,14 +386,14 @@ lamqinit(AI *ai)
 	assert(ai->ch_cblm6.data != nil && ai->ch_cbrtr.data != nil);
 	h = (ushort*)ai->ch_cblm6.data;
 	for(i = 0; i < 64; i++)
-		lamq.cblm6[i] = f16f(h[i]);
+		lamq.cblm6[i] = f16tof32(h[i]);
 	for(i = 0; i < 4096; i++){
 		lamq.cblm6_2[i][0] = lamq.cblm6[i & 63u];
 		lamq.cblm6_2[i][1] = lamq.cblm6[(i >> 6) & 63u];
 	}
 	h = (ushort*)ai->ch_cbrtr.data;
 	for(i = 0; i < 4096; i++)
-		lamq.cbrtr[i] = f16f(h[i]);
+		lamq.cbrtr[i] = f16tof32(h[i]);
 	lamqpaley12(lamq.paley12);
 	lamqmt19937signs(lamq.rtrsigns768, 768, 0u);
 	lamqmt19937signs(lamq.rtrsigns4096, 4096, 0u);
@@ -567,7 +523,7 @@ lamqq4g64rows(float *out, uchar *data, int rows, int cols, float *x, int r0, int
 		ushort *br = bi + (vlong)r * ng;
 		float acc = 0.0f;
 		for(g = 0; g < ng; g++){
-			float s = bf16f(sr[g]), b = bf16f(br[g]), gs = 0.0f, xs = 0.0f;
+			float s = bf16tof32(sr[g]), b = bf16tof32(br[g]), gs = 0.0f, xs = 0.0f;
 			uchar *rg = rr + (g << 5);
 			float *xg = x + (g << 6);
 			for(c = 0; c < 32; c++){
@@ -592,7 +548,7 @@ lamqlm6rows(float *out, uchar *data, int rows, int cols, float *xrot, int r0, in
 
 	for(r = r0; r < r1; r++){
 		uchar *rr = data + (vlong)r * rb;
-		float s = f16f(sc[r]), acc = 0.0f;
+		float s = f16tof32(sc[r]), acc = 0.0f;
 		int j = 0;
 		for(c = 0; c < rb; c += 3, j += 4){
 			u32int v = (u32int)rr[c] | ((u32int)rr[c + 1] << 8) | ((u32int)rr[c + 2] << 16);
@@ -616,7 +572,7 @@ lamqrtrrows(float *out, uchar *data, int rows, int cols, int rate, float *xrot, 
 
 	for(r = r0; r < r1; r++){
 		u32int *wp = (u32int*)(data + (vlong)r * nw * 4);
-		float s = f16f(sc[r]), acc = 0.0f;
+		float s = f16tof32(sc[r]), acc = 0.0f;
 		for(j = 0; j < cols; j++){
 			int b = bo[j];
 			int wi = b >> 5, sh = b & 31;
@@ -751,7 +707,7 @@ chrmsnorm(float *out, float *in, Tensor *w, int n, float eps)
 	if(w->kind == BF16){
 		ushort *wp = (ushort*)w->data;
 		for(i = 0; i < n; i++)
-			out[i] = in[i] * inv * bf16f(wp[i]);
+			out[i] = in[i] * inv * bf16tof32(wp[i]);
 	} else {
 		float *wp = (float*)w->data;
 		for(i = 0; i < n; i++)
@@ -798,7 +754,7 @@ chclampedrelu2(float *x, int n, float clamp)
 			den = 135135.0f + u2 * (62370.0f + u2 * (3150.0f + 28.0f * u2));
 			c = clamp * (num / den);
 		}
-		c = bf16f(f16bf(c));
+		c = bf16tof32(f32tobf16(c));
 		x[i] = (c > 0.0f) ? c * c : 0.0f;
 	}
 }
@@ -1061,7 +1017,7 @@ chconv1dpar(float *x, float *cs, Tensor *cwgt, int dim, int K, int tid, int nact
 		if(cwgt->kind == BF16){
 			ushort *wp = (ushort*)cwgt->data + (vlong)c * K;
 			for(j = 0; j < K; j++)
-				w[j] = bf16f(wp[j]);
+				w[j] = bf16tof32(wp[j]);
 		} else {
 			float *wp = (float*)cwgt->data + (vlong)c * K;
 			for(j = 0; j < K; j++)
@@ -1700,7 +1656,7 @@ lamq_dequant_row_q4g64(float *wrow, uchar *rr, ushort *sr, ushort *br, int cols)
 	int ng = cols >> 6, g, c;
 
 	for(g = 0; g < ng; g++){
-		float s = bf16f(sr[g]), bias = bf16f(br[g]);
+		float s = bf16tof32(sr[g]), bias = bf16tof32(br[g]);
 		uchar *rg = rr + (g << 5);
 		float *wg = wrow + (g << 6);
 		for(c = 0; c < 32; c++){
@@ -1828,13 +1784,13 @@ lamq_lm6_batch(float **outs, uchar *data, int rows, int cols, float **xrots, int
 		int k;
 		for(k = 0; k < 4; k++){
 			lamq_dequant_row_lm6(wrow[k], data + (vlong)(r + k) * rb, cols, cb, cb2);
-			s4[k] = f16f(sc[r + k]);
+			s4[k] = f16tof32(sc[r + k]);
 		}
 		lamq_apply_dot4x3_batch(outs, r, wrow, xrots, nt, cols, s4);
 	}
 	for(; r < r1; r++){
 		lamq_dequant_row_lm6(wrow[0], data + (vlong)r * rb, cols, cb, cb2);
-		lamq_apply_dot_batch(outs, r, wrow[0], xrots, nt, cols, f16f(sc[r]));
+		lamq_apply_dot_batch(outs, r, wrow[0], xrots, nt, cols, f16tof32(sc[r]));
 	}
 }
 
@@ -1889,13 +1845,13 @@ lamq_rtr_batch(float **outs, uchar *data, int rows, int cols, int nw, int rate,
 		int k;
 		for(k = 0; k < 4; k++){
 			lamq_dequant_row_rtr(wrow[k], data + (vlong)(r + k) * rb, cols, nw, rate, cb);
-			s4[k] = f16f(sc[r + k]);
+			s4[k] = f16tof32(sc[r + k]);
 		}
 		lamq_apply_dot4x3_batch(outs, r, wrow, xrots, nt, cols, s4);
 	}
 	for(; r < r1; r++){
 		lamq_dequant_row_rtr(wrow[0], data + (vlong)r * rb, cols, nw, rate, cb);
-		lamq_apply_dot_batch(outs, r, wrow[0], xrots, nt, cols, f16f(sc[r]));
+		lamq_apply_dot_batch(outs, r, wrow[0], xrots, nt, cols, f16tof32(sc[r]));
 	}
 }
 
@@ -1913,7 +1869,7 @@ lamq_dense_batch(float **outs, Tensor *w, float **xs, int nt, int r0, int r1, fl
 				ushort *wr = wd + (vlong)(r + k) * cols;
 				float *dst = wrow[k];
 				for(c = 0; c < cols; c++)
-					dst[c] = bf16f(wr[c]);
+					dst[c] = bf16tof32(wr[c]);
 			}
 			lamq_apply_dot4x3_batch(outs, r, wrow, xs, nt, cols, s4);
 		}
@@ -1921,7 +1877,7 @@ lamq_dense_batch(float **outs, Tensor *w, float **xs, int nt, int r0, int r1, fl
 			ushort *wr = wd + (vlong)r * cols;
 			float *dst = wrow[0];
 			for(c = 0; c < cols; c++)
-				dst[c] = bf16f(wr[c]);
+				dst[c] = bf16tof32(wr[c]);
 			lamq_apply_dot_batch(outs, r, dst, xs, nt, cols, 1.0f);
 		}
 	} else if(w->kind == F32){
