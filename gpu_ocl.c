@@ -826,6 +826,8 @@ gpuprofpush(cl_event ev, int bucket)
 	gpuprof.head = next;
 }
 
+static int pf_active;
+
 static void
 cllaunch(cl_kernel k, const char *name, cl_uint dim, const size_t *gsz, const size_t *lsz, const ClArg *args, int nargs, cl_event *evout)
 {
@@ -853,6 +855,10 @@ cllaunch(cl_kernel k, const char *name, cl_uint dim, const size_t *gsz, const si
 		gpuwarn(name, err);
 		return;
 	}
+	/* Flush per kernel while streaming large prefills so xe/GuC never sees a
+	 * multi-kernel batch that trips ccs preempt timeout at ntok=16384. */
+	if(pf_active)
+		clFlush(gpuq);
 	if(gpuprof.sampleon && evp != NULL && *evp != NULL){
 		int slot = gpuprof.head;
 		unsigned long long nb = gpuprof.nextbytes;
@@ -9946,7 +9952,6 @@ static cl_mem pf_slab[PF_NSLABS];
 static size_t pf_slabsz;
 static size_t *pf_expoff[PF_NSLABS];
 static cl_event pf_evdma[PF_NSLABS], pf_evcomp[PF_NSLABS];
-static int pf_active;
 
 static void
 qwenpflayercopy(unsigned char *dst, int e0, int e1, void *arg)
