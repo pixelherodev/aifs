@@ -4532,7 +4532,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 		if(maxnblk > kblk){
 			if(cur >= 8 && m->idxheaddim == 128){
 				size_t nbg = ((size_t)maxnblk + 127UL) / 128UL;
-				size_t sgsz[3] = { nbg * 16UL, 8UL, ((size_t)cur + 7UL) / 8UL };
+				size_t sgsz[3] = { nbg * 16UL, 8UL, ((size_t)cur + 15UL) / 16UL };
 				size_t slsz[3] = { 16UL, 8UL, 1UL };
 				ClArg sa[] = {
 					AMEM(devqsascores.mem), AMEM(devidxqk.mem), AMEM(idxkblk),
