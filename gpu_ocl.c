@@ -3552,11 +3552,11 @@ enqhcreadone(cl_mem outf32, cl_mem outq8, cl_mem inbuf, cl_mem injout, cl_mem in
 
 	assert(hcc > 0 && m->hclowrank > 0 && (m->dmodel & 127) == 0);
 	{
-		size_t sn = (size_t)ntok * (size_t)hcdim * sizeof(float);
+		size_t sn = (size_t)ntok * (size_t)hcdim * sizeof(cl_half);
 		size_t sq = (size_t)ntok * (size_t)nsbhc * V3XACTSZ;
 		size_t sm = (size_t)ksplit * (size_t)ntok * (size_t)m->hclowrank * sizeof(float);
 		int usefused = (gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && (m->hclowrank >> 6) <= 4 && ntok >= 16);
-		size_t sg = usefused ? 0 : sn;
+		size_t sg = usefused ? 0 : (size_t)ntok * (size_t)hcdim * sizeof(float);
 		size_t o1 = arenaalignup(sn), o2 = o1 + arenaalignup(sq), o3 = o2 + arenaalignup(sm);
 		arenaensure(o3 + (sg > 0 ? arenaalignup(sg) : 0));
 		arenasub(&devhcnorm, 0, sn);
@@ -3577,7 +3577,7 @@ enqhcreadone(cl_mem outf32, cl_mem outq8, cl_mem inbuf, cl_mem injout, cl_mem in
 			size_t gsz[2] = { 256, (size_t)ntok * (size_t)hcc };
 			size_t lsz[2] = { 256, 1 };
 			ClArg a[] = { AMEM(devhcnorm.mem), AMEM(devhcq8.mem), AMEM(inbuf), AMEM(wnorm), AMEM(ipart), AMEM(winj), AINT(m->dmodel), AINT(hcc), AFLT(m->eps), AINT(fuseinj) };
-			gpuprof.nextbytes = (unsigned long long)ntok * (unsigned long long)hcc * (2ULL * (unsigned long long)m->dmodel * 4ULL + (unsigned long long)(m->dmodel >> 6) * V3XACTSZ)
+			gpuprof.nextbytes = (unsigned long long)ntok * (unsigned long long)hcc * ((unsigned long long)m->dmodel * 6ULL + (unsigned long long)(m->dmodel >> 6) * V3XACTSZ)
 				+ (unsigned long long)hcc * (unsigned long long)m->dmodel * 4ULL;
 			cllaunch(k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 2, gsz, lsz, a, 10, NULL);
 		}
@@ -3623,7 +3623,7 @@ enqhcreadone(cl_mem outf32, cl_mem outq8, cl_mem inbuf, cl_mem injout, cl_mem in
 			};
 			gpuprof.bucket = GPROFHCGEMM;
 			gpuprof.nextbytes = (unsigned long long)hcc * (unsigned long long)(m->dmodel >> 4) * (unsigned long long)nblkup * 1056ULL
-				+ (unsigned long long)ntok * (unsigned long long)hcc * (unsigned long long)m->dmodel * 4ULL
+				+ (unsigned long long)ntok * (unsigned long long)hcc * (unsigned long long)m->dmodel * 2ULL
 				+ (unsigned long long)ntok * (unsigned long long)nsbmid * V3XACTSZ
 				+ (unsigned long long)ntok * ((unsigned long long)writef32 * (unsigned long long)m->dmodel * 4ULL + (unsigned long long)writeq8 * (unsigned long long)nsbd * V3XACTSZ);
 			gpuprof.nextops = 2ULL * (unsigned long long)ntok * (unsigned long long)hcc * (unsigned long long)m->dmodel * (unsigned long long)nblkup * 64ULL;
