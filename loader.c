@@ -1793,6 +1793,10 @@ aiload(AI *ai, char *aifile, char *mtpfile)
 	loadctx.fsz = sz;
 #ifdef PLAN9PORT
 	{
+		/* Do NOT pre-fault all 35 GiB of PTEs (neither MAP_POPULATE nor aiwarmup
+		 * touchrange): unthrottling CPU WC writes into CL_MEM_ALLOC_HOST_PTR
+		 * pf_stage_ptr contended with Arc B580 GDDR6/L2 during prefill, slowing
+		 * 30k GPU HW Active 7.9s -> 9.0-9.6s (-400..650 tok/s) at 2850 MHz. */
 		void *mp = mmap(nil, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
 		if(mp != MAP_FAILED){
 			loadctx.mmapbase = (uchar*)mp;

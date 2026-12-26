@@ -5461,7 +5461,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 				csz = arenaalignup((size_t)wtot * (size_t)m->convdim * sizeof(float));
 			{
 				int nchunks = (wsub + 63) >> 6;
-				hvsz = arenaalignup((size_t)m->nvheads * (size_t)wsub * 128UL * sizeof(float));
+				hvsz = arenaalignup((size_t)m->nvheads * (size_t)(nchunks * 64) * 128UL * sizeof(float));
 				qksz = arenaalignup((size_t)m->nvheads * (size_t)nchunks * 4096UL * sizeof(float));
 				glsz = arenaalignup((size_t)m->nvheads * (size_t)nchunks * sizeof(float));
 			}
@@ -5582,7 +5582,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 				enum { GDNSUBCHUNK = 4096 };
 				int wsub = (gtot < GDNSUBCHUNK) ? gtot : GDNSUBCHUNK;
 				int wnchunks = (wsub + 63) >> 6;
-				size_t hvsz = (size_t)m->nvheads * (size_t)wsub * 128UL * sizeof(float);
+				size_t hvsz = (size_t)m->nvheads * (size_t)(wnchunks * 64) * 128UL * sizeof(float);
 				size_t qksz = (size_t)m->nvheads * (size_t)wnchunks * 4096UL * sizeof(float);
 				size_t glsz = (size_t)m->nvheads * (size_t)wnchunks * sizeof(float);
 				size_t plsz[2] = { 256UL, 1UL };
@@ -10966,7 +10966,10 @@ pfdmawait(int slotbuf)
 /* Double-buffered pinned staging: pre-pinned in gpumoepfprepin() at model load
  * (avoiding the +215ms mid-forward gpupinalloc stall on layer 1) so CPU memcpy
  * (66ms/layer) overlaps with PCIe H2D DMA (58ms/layer), cutting the 4k-16k floor
- * from ~5.5s (serial 124ms/layer) to ~2.9s (~66ms/layer). */
+ * from ~5.5s (serial 124ms/layer) to ~3.5s (~2.85s once PTEs are warm).
+ * NOTE: direct clEnqueueWriteBuffer from read-only file mmap (zero-copy span)
+ * hit enq=66.6s (1.66s/layer, 475 MB/s) in Intel NEO vs 8.6ms with gpupinalloc;
+ * posix_memalign staging also regressed (enq=790ms + copy=3.55s). */
 static cl_mem pf_stage_mem[PF_NSLABS];
 static unsigned char *pf_stage_ptr[PF_NSLABS];
 static size_t pf_stage_cap[PF_NSLABS];
