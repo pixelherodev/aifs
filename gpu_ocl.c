@@ -10855,7 +10855,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	enum { MOESUBTOK = 65536 };
 	int moesub = (useq8t32 && tottoks > MOESUBTOK);
 	int moebindtoks = moesub ? MOESUBTOK : tottoks;
-	arenamoebind(moebindtoks, moedff, dmodel, nsb, insb, 1, 1, !useq8t32);
+	arenamoebind(moebindtoks, moedff, dmodel, nsb, insb, 1, !moesub, !useq8t32);
 	if(useq8t32)
 		devbufensure(&devxb, (size_t)ntok * (size_t)dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devmoejobs, (size_t)maxjobs * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
