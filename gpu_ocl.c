@@ -246,11 +246,49 @@ static cl_event kvrdpin_ev;
 static GpuSession *kvrdpin_gs;
 static int kvrdpin_fidx, kvrdpin_sp0, kvrdpin_nkv;
 static size_t kvrdpin_kb, kvrdpin_vb;
+static int kvrdpin_pending, kvrdpin_layercap;
+static DevBuf devknew, devvnew, devkstage, devvstage, devkvmissdst, devklayer, devvlayer;
+
+static void gpuwarn(const char *msg, cl_int err);
+
+/* Flush deferred devklayer/devvlayer D2H readback onto gpuq.
+ * During streaming prefill (pf_active), calling clEnqueueReadBuffer inside
+ * gpuattnlayerrun puts a BCS copy waiting on Attn Wo into the hardware copy
+ * engine FIFO before pf_thr submits the current layer's 792 MB pf_slab DMA,
+ * head-of-line blocking pfed for 200+ ms and causing 9 x 33.5 ms stalls on
+ * attention layers L07..L39. Deferring until after pfdmawait(slotbuf) in
+ * gpumoepflayergpu lets pfed run first on BCS with zero stall. */
+static void
+kvrdpinflush(void)
+{
+	int h;
+	size_t ko;
+	cl_int err = CL_SUCCESS;
+
+	if(!kvrdpin_pending)
+		return;
+	kvrdpin_pending = 0;
+	if(kvrdpin_ptr == NULL || kvrdpin_gs == NULL)
+		return;
+	ko = (size_t)kvrdpin_nkv * kvrdpin_kb;
+	for(h = 0; h < kvrdpin_nkv; h++){
+		size_t ksrc = ((size_t)h * (size_t)kvrdpin_layercap + (size_t)kvrdpin_sp0) * kvrdpin_gs->krowb;
+		size_t vsrc = ((size_t)h * (size_t)kvrdpin_layercap + (size_t)kvrdpin_sp0) * kvrdpin_gs->vrowb;
+		err |= clEnqueueReadBuffer(gpuq, devklayer.mem, CL_FALSE, ksrc, kvrdpin_kb,
+			kvrdpin_ptr + (size_t)h * kvrdpin_kb, 0, NULL, NULL);
+		err |= clEnqueueReadBuffer(gpuq, devvlayer.mem, CL_FALSE, vsrc, kvrdpin_vb,
+			kvrdpin_ptr + ko + (size_t)h * kvrdpin_vb, 0, NULL,
+			(h == kvrdpin_nkv - 1) ? &kvrdpin_ev : NULL);
+	}
+	if(err != CL_SUCCESS)
+		gpuwarn("dramkv read kvlayer", err);
+}
 
 static void
 kvrdpindrain(void)
 {
 	int h;
+	kvrdpinflush();
 	if(kvrdpin_ev == NULL)
 		return;
 	clWaitForEvents(1, &kvrdpin_ev);
@@ -271,7 +309,6 @@ kvrdpindrain(void)
 	kvrdpin_gs = NULL;
 }
 
-static DevBuf devknew, devvnew, devkstage, devvstage, devkvmissdst, devklayer, devvlayer;
 static cl_mem kvpinbuf;
 static unsigned char *kvpinptr;
 static size_t kvpincap;
@@ -6016,23 +6053,19 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 			}
 			if(kvrdpin_ptr != NULL){
 				/* Keep KV readback on gpuq: moving it to gpudmaq serialized it with
-				 * pf_slab DMA on gpudmaq and stretched L07..L39 gaps 33.5 -> 41.8 ms. */
-				size_t ko = (size_t)m->nkvheads * kb;
-				for(h = 0; h < m->nkvheads; h++){
-					size_t ksrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->krowb;
-					size_t vsrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->vrowb;
-					err |= clEnqueueReadBuffer(gpuq, devklayer.mem, CL_FALSE, ksrc, kb,
-						kvrdpin_ptr + (size_t)h * kb, 0, NULL, NULL);
-					err |= clEnqueueReadBuffer(gpuq, devvlayer.mem, CL_FALSE, vsrc, vb,
-						kvrdpin_ptr + ko + (size_t)h * vb, 0, NULL,
-						(h == m->nkvheads - 1) ? &kvrdpin_ev : NULL);
-				}
+				 * pf_slab DMA on gpudmaq and stretched L07..L39 gaps 33.5 -> 41.8 ms.
+				 * When pf_active, defer enqueueing until after pfdmawait(slotbuf) in
+				 * gpumoepflayergpu so it cannot head-of-line block pfed on the BCS. */
 				kvrdpin_gs = kgs;
 				kvrdpin_fidx = fidx;
 				kvrdpin_sp0 = sp0;
 				kvrdpin_nkv = m->nkvheads;
 				kvrdpin_kb = kb;
 				kvrdpin_vb = vb;
+				kvrdpin_layercap = kvlayercap;
+				kvrdpin_pending = 1;
+				if(!pf_active)
+					kvrdpinflush();
 			} else {
 				for(h = 0; h < m->nkvheads; h++){
 					size_t sl = (size_t)fidx * (size_t)m->nkvheads + (size_t)h;
@@ -9718,6 +9751,7 @@ gpuchonkmoesync(void)
 	if(!chready)
 		return;
 	pthread_mutex_lock(&gpulock);
+	kvrdpinflush();
 	clFinish(gpuq);
 	pthread_mutex_unlock(&gpulock);
 }
@@ -11086,6 +11120,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	}
 
 	pthread_mutex_lock(&gpulock);
+	kvrdpinflush();
 	gpuprof.curlayer = (unsigned char)layer;
 	cl_event pfed = NULL;
 	{
@@ -11521,6 +11556,7 @@ gpumoepfend(void)
 		fprintf(stderr, "gpu_ocl: pf_dma copy=%.1f wev=%.1f lock=%.1f enq=%.1f main_wait=%.1f ms\n",
 			pf_dbg_copy, pf_dbg_wait, pf_dbg_lock, pf_dbg_enq, pf_dbg_mwait);
 	pthread_mutex_lock(&gpulock);
+	kvrdpinflush();
 	clFinish(gpuq);
 	if(gpudmaq != NULL)
 		clFinish(gpudmaq);
@@ -12283,6 +12319,7 @@ gpuchonkpfmoewait(void)
 	if(!chready)
 		return;
 	pthread_mutex_lock(&gpulock);
+	kvrdpinflush();
 	clFinish(gpuq);
 	pthread_mutex_unlock(&gpulock);
 }
