@@ -2419,7 +2419,11 @@ evictfail:
 static void
 evict_idle_sessions_locked(long long need, int exclude_sid)
 {
-	while(gpuvramtotal > 0 && gpuvrambytes + need > gpuvramlimit()){
+	while(gpuvramtotal > 0){
+		long long self = gpuvramself();
+		long long used = gpuvrambytes > self ? gpuvrambytes : self;
+		if(used + need <= gpuvramlimit())
+			break;
 		int best = -1;
 		unsigned long long bestuse = ~0ULL;
 		int i;
@@ -6330,7 +6334,11 @@ moecacheshrink(long long need)
 		chmoecacheshrink(need);
 		return;
 	}
-	while(gpuvramtotal > 0 && gpuvrambytes + need > gpuvramlimit()){
+	while(gpuvramtotal > 0){
+		long long self = gpuvramself();
+		long long used = gpuvrambytes > self ? gpuvrambytes : self;
+		if(used + need <= gpuvramlimit())
+			break;
 		int dropk = -1, busy = 0, i;
 		cl_mem mem;
 
