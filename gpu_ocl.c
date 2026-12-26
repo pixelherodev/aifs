@@ -153,7 +153,7 @@ static cl_kernel kq8hcinjt32xmx;
 static cl_kernel kmoegatef32t16;
 static cl_kernel kmoepftopk, kmoepfmeta, kmoepfscatter;
 static cl_kernel kgrq4ew13t32, kgrq4ew2t32;
-static cl_kernel kgrq8ew13t32, kgrq8ew2t32, kgrq8ew2t32acc, kgrq8ew13t32sub, kgrq8ew2t32accsub, kgatherq8sub;
+static cl_kernel kgrq8ew13t32, kgrq8ew2t32, kgrq8ew2t32acc, kgrq8ew13t32sub, kgrq8ew13t32swsub, kgrq8ew2t32accsub, kgatherq8sub;
 static cl_kernel kgemvf32abt16;
 static cl_kernel kq8pairskt1;
 static cl_kernel kq8pairskt8xmx;
@@ -1398,6 +1398,7 @@ initkernels(void)
 		{ &kgrq8ew2t32,              "groupedq8ew2t32", 0 },
 		{ &kgrq8ew2t32acc,           "groupedq8ew2t32acc", 0 },
 		{ &kgrq8ew13t32sub,          "groupedq8ew13t32sub", 0 },
+		{ &kgrq8ew13t32swsub,        "groupedq8ew13t32swsub", 0 },
 		{ &kgrq8ew2t32accsub,        "groupedq8ew2t32accsub", 0 },
 		{ &kgatherq8sub,             "gatherq8sub", 0 },
 		{ &kgemvf32abt16,            "gemvf32abt16", 0 },
@@ -11274,21 +11275,12 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	if(useq8t32){
 		float zero = 0.0f;
 		size_t outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
-		int rowu32 = insb * (V3XACTSZ >> 2);
 		int tbase;
 		/* Alias devxb as the MoE atomic accumulator (devxb is dead outside norm/prep). */
 		clEnqueueFillBuffer(gpuq, devxb.mem, &zero, sizeof(zero), 0, outbytes, 0, NULL, NULL);
 		for(tbase = 0; tbase < tottoks; tbase += moebindtoks){
 			int subn = (tottoks - tbase < moebindtoks) ? (tottoks - tbase) : moebindtoks;
 			int tend = tbase + subn;
-			if(!moesub){
-				gpuprof.bucket = GPROFMOECOMMIT;
-				size_t ggsz[2] = { ((size_t)rowu32 + 63) & ~63UL, (size_t)subn };
-				size_t glsz[2] = { 64, 1 };
-				ClArg ga[] = { AMEM(devhotxq8.mem), AMEM(scratchx.mem), AMEM(devtokidx.mem), AINT(rowu32), AINT(tottoks) };
-				gpuprof.nextbytes = (unsigned long long)tottoks * (2ULL * (unsigned long long)rowu32 * 4ULL + 4ULL);
-				cllaunch(kgatherq8all, "gatherq8all", 2, ggsz, glsz, ga, 5, NULL);
-			}
 			gpuprof.bucket = GPROFMOEEW13;
 			if(pfed != NULL){
 				clEnqueueBarrierWithWaitList(gpuq, 1, &pfed, NULL);
@@ -11296,32 +11288,17 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 				pfed = NULL;
 			}
 			{
-				size_t gsz[3] = { (size_t)((nrg13 + 15) / 16) * 16, 16 * (size_t)maxjobs, 2 };
-				size_t lsz[3] = { 16, 16, 1 };
-				if(moesub){
-					ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(scratchx.mem), AMEM(devtokidx.mem), AINT(moedff), AINT(nrg13), AINT(dmodel), AMEM(pf_slab[slotbuf]), AINT(tbase), AINT(tend) };
-					gpuprof.nextbytes = (tbase == 0 ? (unsigned long long)moecache.nexperts * 2ULL * (unsigned long long)nrg13 * (unsigned long long)(dmodel >> 6) * 1056ULL : 0ULL)
-						+ (unsigned long long)subn * (2ULL * (unsigned long long)moedff * 4ULL + (unsigned long long)insb * V3XACTSZ + 4ULL);
-					gpuprof.nextops = 2ULL * (unsigned long long)subn * 2ULL * (unsigned long long)moedff * (unsigned long long)dmodel;
-					gpuprof.nextopsf16 = 0;
-					cllaunch(kgrq8ew13t32sub, "grouped_q8_ew13_t32_sub", 3, gsz, lsz, a, 11, NULL);
-				} else {
-					int zeroi = 0;
-					cl_mem dm = buf_dummy;
-					ClArg a[] = { AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AMEM(devmoejobs.mem), AMEM(devhotxq8.mem), AINT(zeroi), AINT(moedff), AINT(nrg13), AINT(dmodel), AMEM(pf_slab[slotbuf]), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm), AMEM(dm) };
-					gpuprof.nextbytes = (unsigned long long)moecache.nexperts * 2ULL * (unsigned long long)nrg13 * (unsigned long long)(dmodel >> 6) * 1056ULL
-						+ (unsigned long long)tottoks * (2ULL * (unsigned long long)moedff * 4ULL + (unsigned long long)insb * V3XACTSZ);
-					gpuprof.nextops = 2ULL * (unsigned long long)tottoks * 2ULL * (unsigned long long)moedff * (unsigned long long)dmodel;
-					gpuprof.nextopsf16 = 0;
-					cllaunch(kgrq8ew13t32, "grouped_q8_ew13_t32", 3, gsz, lsz, a, 16, NULL);
-				}
-			}
-			{
-				size_t sgsz[2] = { (size_t)nsb * 32, (size_t)subn };
-				size_t slsz[2] = { 32, 1 };
-				ClArg a[] = { AMEM(scratchhbq8.mem), AMEM(scratchhb1.mem), AMEM(scratchhb3.mem), AINT(moedff) };
-				gpuprof.nextbytes = (unsigned long long)subn * (2ULL * (unsigned long long)moedff * 4ULL + (unsigned long long)nsb * V3XACTSZ);
-				cllaunch(k_swiglu_quant, "swiglu_rht32_quant", 2, sgsz, slsz, a, 4, NULL);
+				/* Fused W1+W3+SwiGLU+RHT32+Q8: 1 WG per (sb, expert), sg 0..7=W1, sg 8..15=W3
+				 * sharing lx in SLM (18.4 KB union with lsw[32][128]). Eliminates gatherq8all,
+				 * scratchhb1/scratchhb3 FP32 R+W (~42 GB), and swiglu_rht32_quant launches. */
+				size_t gsz[3] = { (size_t)nsb * 16UL, 16UL * (size_t)maxjobs, 1UL };
+				size_t lsz[3] = { 16UL, 16UL, 1UL };
+				ClArg a[] = { AMEM(scratchhbq8.mem), AMEM(devmoejobs.mem), AMEM(scratchx.mem), AMEM(devtokidx.mem), AINT(nsb), AINT(nrg13), AINT(dmodel), AMEM(pf_slab[slotbuf]), AINT(tbase), AINT(tend) };
+				gpuprof.nextbytes = (tbase == 0 ? (unsigned long long)moecache.nexperts * 2ULL * (unsigned long long)nrg13 * (unsigned long long)(dmodel >> 6) * 1056ULL : 0ULL)
+					+ (unsigned long long)subn * ((unsigned long long)nsb * V3XACTSZ + (unsigned long long)insb * V3XACTSZ + 4ULL);
+				gpuprof.nextops = 2ULL * (unsigned long long)subn * 2ULL * (unsigned long long)moedff * (unsigned long long)dmodel;
+				gpuprof.nextopsf16 = 0;
+				cllaunch(kgrq8ew13t32swsub, "groupedq8ew13t32swsub", 3, gsz, lsz, a, 10, NULL);
 			}
 			gpuprof.bucket = GPROFMOEEW2;
 			{
