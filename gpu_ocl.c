@@ -2106,7 +2106,7 @@ gpumtpfcq4(int embid, int hidid, float *xb, float *hcnorm, int ntok)
 	}
 	gpuprof.bucket = GPROFMTPFC;
 	devbufensure(&devxb, embbytes, CL_MEM_READ_WRITE);
-	devbufensure(&devx, hbytes, CL_MEM_READ_WRITE);
+	devbufensure(&devx, (size_t)nhrows * (size_t)dim * sizeof(cl_ushort), CL_MEM_READ_WRITE);
 	arenaensure(arenaalignup(hbytes) + arenaalignup(embbytes));
 	arenasub(&devhcnorm, 0, hbytes);
 	arenasub(&scratcho1, arenaalignup(hbytes), embbytes);
@@ -2156,10 +2156,10 @@ gpumtpfcq4(int embid, int hidid, float *xb, float *hcnorm, int ntok)
 	enqquantv3(scratchx.mem, devxb.mem, dim, ntok);
 	enqueuegemm(scratcho1.mem, dim, ge, scratchx.mem, ntok, 0, dim);
 	enqquantv3(scratchx.mem, devhcnorm.mem, dim, nhrows);
-	enqueuegemm(devx.mem, dim, gh, scratchx.mem, nhrows, 0, dim);
+	enqueuegemm(devhcnorm.mem, dim, gh, scratchx.mem, nhrows, 0, dim);
 	{
-		ClArg a[] = { AMEM(devx.mem), AMEM(scratcho1.mem), AINT(dim), AINT(hcc), AINT(ntok) };
-		cllaunch(kmtpfcadd, "mtpfcadd", 2, gsz, lsz, a, 5, NULL);
+		ClArg a[] = { AMEM(devx.mem), AMEM(devhcnorm.mem), AMEM(scratcho1.mem), AINT(dim), AINT(hcc), AINT(ntok) };
+		cllaunch(kmtpfcadd, "mtpfcadd", 2, gsz, lsz, a, 6, NULL);
 	}
 	gpuprof.bucket = GPROFOTHER;
 	pthread_mutex_unlock(&gpulock);
@@ -3577,7 +3577,7 @@ enqhcreadone(cl_mem outf32, cl_mem outq8, cl_mem inbuf, cl_mem injout, cl_mem in
 			size_t gsz[2] = { 256, (size_t)ntok * (size_t)hcc };
 			size_t lsz[2] = { 256, 1 };
 			ClArg a[] = { AMEM(devhcnorm.mem), AMEM(devhcq8.mem), AMEM(inbuf), AMEM(wnorm), AMEM(ipart), AMEM(winj), AINT(m->dmodel), AINT(hcc), AFLT(m->eps), AINT(fuseinj) };
-			gpuprof.nextbytes = (unsigned long long)ntok * (unsigned long long)hcc * ((unsigned long long)m->dmodel * 6ULL + (unsigned long long)(m->dmodel >> 6) * V3XACTSZ)
+			gpuprof.nextbytes = (unsigned long long)ntok * (unsigned long long)hcc * ((unsigned long long)m->dmodel * 4ULL + (unsigned long long)(m->dmodel >> 6) * V3XACTSZ)
 				+ (unsigned long long)hcc * (unsigned long long)m->dmodel * 4ULL;
 			cllaunch(k_hc_group_rmsnorm_quant, "hc_group_rmsnorm_quant", 2, gsz, lsz, a, 10, NULL);
 		}
@@ -3684,7 +3684,7 @@ enqhcread(cl_mem outf32, cl_mem outq8, cl_mem inbuf, int idnorm, int iddown, int
 		cl_int serr = CL_SUCCESS;
 		size_t f32row = (size_t)m->dmodel * sizeof(float);
 		size_t q8row = (size_t)nsbd * V3XACTSZ;
-		size_t inrow = (size_t)hcc * (size_t)m->dmodel * sizeof(float);
+		size_t inrow = (size_t)hcc * (size_t)m->dmodel * sizeof(cl_ushort);
 		cl_buffer_region rf = { (size_t)off * f32row, (size_t)sub * f32row };
 		cl_buffer_region rq = { (size_t)off * q8row, (size_t)sub * q8row };
 		cl_buffer_region ri = { (size_t)off * inrow, (size_t)sub * inrow };
@@ -3724,7 +3724,7 @@ enqhcadd(cl_mem xbuf, cl_mem ybuf, cl_mem injbuf, int dim, int hccount, int ntok
 	size_t lsz[2] = { 256, 1 };
 	ClArg a[] = { AMEM(xbuf), AMEM(ybuf), AMEM(injbuf), AINT(dim), AINT(hccount), AINT(ntok) };
 
-	gpuprof.nextbytes = (unsigned long long)ntok * (2ULL * (unsigned long long)hccount * (unsigned long long)dim * 4ULL + (unsigned long long)dim * 4ULL + (unsigned long long)hccount * 4ULL);
+	gpuprof.nextbytes = (unsigned long long)ntok * (2ULL * (unsigned long long)hccount * (unsigned long long)dim * 2ULL + (unsigned long long)dim * 4ULL + (unsigned long long)hccount * 4ULL);
 	cllaunch(k_hc_inject_add, "hc_inject_add", 2, gsz, lsz, a, 6, NULL);
 }
 
@@ -3754,7 +3754,7 @@ enqgemmhcinj(cl_mem xbuf, cl_mem tmpbuf, GpuTensor *gt, cl_mem xq8buf, cl_mem in
 		size_t l32[3] = { 16, 16, 1 };
 		ClArg a[] = { AMEM(xbuf), AMEM(gt->buf), AMEM(xq8buf), AMEM(injbuf), AINT(nblk), AINT(nsb), AINT(dim), AINT(hccount), AINT(nrg), AINT(ntok) };
 		gpuprof.nextbytes = (unsigned long long)nrg * (unsigned long long)nblk * 1056ULL
-			+ (unsigned long long)ntok * ((unsigned long long)nsb * V3XACTSZ + 2ULL * (unsigned long long)hccount * (unsigned long long)dim * 4ULL + (unsigned long long)hccount * 4ULL);
+			+ (unsigned long long)ntok * ((unsigned long long)nsb * V3XACTSZ + 2ULL * (unsigned long long)hccount * (unsigned long long)dim * 2ULL + (unsigned long long)hccount * 4ULL);
 		gpuprof.nextops = 2ULL * (unsigned long long)ntok * (unsigned long long)nrg * 16ULL * (unsigned long long)nblk * 64ULL;
 		gpuprof.nextopsf16 = 0;
 		cllaunch(kq8hcinjt32xmx, "q8hcinjt32xmx", 3, gsz, l32, a, 10, NULL);
@@ -5208,7 +5208,7 @@ gpuxupload(float *x, int width, int ntok, int expand)
 		ClArg a[] = { AMEM(devx.mem), AMEM(devxb.mem), AINT(width), AINT(m->hccount), AINT(ntok) };
 
 		devbufensure(&devxb, bytes, CL_MEM_READ_WRITE);
-		devbufensure(&devx, bytes * (size_t)m->hccount, CL_MEM_READ_WRITE);
+		devbufensure(&devx, (size_t)ntok * (size_t)width * (size_t)m->hccount * sizeof(cl_ushort), CL_MEM_READ_WRITE);
 		if(xstg != NULL && xstgcap >= bytes){
 			memcpy(xstg, x, bytes);
 			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_FALSE, 0, bytes, xstg, 0, NULL, &xwrev);
@@ -5224,6 +5224,7 @@ gpuxupload(float *x, int width, int ntok, int expand)
 		pthread_mutex_unlock(&gpulock);
 		return;
 	}
+	assert(m->hccount == 0);
 	devbufensure(&devx, bytes, CL_MEM_READ_WRITE);
 	if(xstg != NULL && xstgcap >= bytes){
 		memcpy(xstg, x, bytes);
@@ -5307,7 +5308,7 @@ gpuplelayerrun(int *sessids, int *ntoks, int nbatch, int layer, float *pleemb, i
 			int pown = 0;
 			if(useplesub){
 				cl_int serr = CL_SUCCESS;
-				size_t xrowb = (size_t)hcdim * sizeof(float);
+				size_t xrowb = (size_t)hcdim * sizeof(cl_ushort);
 				size_t xbrowb = (size_t)dim * sizeof(float);
 				size_t sxrowb = (size_t)nsbe * V3XACTSZ;
 				cl_buffer_region rx = { (size_t)poff * xrowb, (size_t)ptot * xrowb };
@@ -5493,7 +5494,7 @@ gpugdnlayerrun(int *sessids, int *ntoks, int nbatch, int layer, int lidx, int ve
 		int gown = 0;
 		if(usegdnb){
 			cl_int serr = CL_SUCCESS;
-			size_t xrowb = (size_t)m->dmodel * (size_t)(m->hccount > 0 ? m->hccount : 1) * sizeof(float);
+			size_t xrowb = (m->hccount > 0) ? (size_t)m->dmodel * (size_t)m->hccount * sizeof(cl_ushort) : (size_t)m->dmodel * sizeof(float);
 			size_t xbrowb = (size_t)m->dmodel * sizeof(float);
 			size_t sxrowb = (size_t)nsbd * V3XACTSZ;
 			cl_buffer_region rx = { (size_t)goff * xrowb, (size_t)gtot * xrowb };
@@ -5842,7 +5843,7 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 			int aown = 0;
 			if(useattnb){
 				cl_int serr = CL_SUCCESS;
-				size_t xrowb = (size_t)m->dmodel * (size_t)(m->hccount > 0 ? m->hccount : 1) * sizeof(float);
+				size_t xrowb = (m->hccount > 0) ? (size_t)m->dmodel * (size_t)m->hccount * sizeof(cl_ushort) : (size_t)m->dmodel * sizeof(float);
 				size_t xbrowb = (size_t)m->dmodel * sizeof(float);
 				size_t sxrowb = (size_t)nsbd * V3XACTSZ;
 				cl_buffer_region rx = { (size_t)aoff * xrowb, (size_t)atot * xrowb };
@@ -7894,7 +7895,7 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 		 * ntok tokens copied ~2.7 GiB over PCIe (~205 ms) and ran final norm on
 		 * thousands of dead tokens. */
 		size_t dimb = (size_t)m->dmodel * sizeof(float);
-		size_t hcdimb = (size_t)(m->hccount > 0 ? m->hccount : 1) * dimb;
+		size_t hcdimb = (m->hccount > 0) ? (size_t)m->hccount * (size_t)m->dmodel * sizeof(cl_ushort) : dimb;
 		size_t lastoff = (size_t)(ntok - 1) * hcdimb;
 		cl_buffer_region reg = { lastoff, hcdimb };
 		cl_int serr = CL_SUCCESS;
@@ -7918,6 +7919,15 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 				xbout + (size_t)(ntok - 1) * (size_t)m->dmodel,
 				"gpufinalnormcls read xb last");
 		gpufinish("gpufinalnormcls clFinish");
+		if(hcxout != NULL){
+			float *dst = hcxout + (size_t)(ntok - 1) * (size_t)m->hccount * (size_t)m->dmodel;
+			const uint16_t *src = (const uint16_t *)dst;
+			size_t i = (size_t)m->hccount * (size_t)m->dmodel;
+			while(i-- > 0){
+				uint32_t u = (uint32_t)src[i] << 16;
+				memcpy(&dst[i], &u, sizeof(float));
+			}
+		}
 		clReleaseMemObject(xlast);
 		pthread_mutex_unlock(&gpulock);
 		return;
@@ -7927,7 +7937,7 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 
 	if(hcxout != NULL){
 		assert(m->hccount > 0);
-		clread(devx.mem, CL_FALSE, 0, (size_t)ntok * (size_t)m->hccount * (size_t)m->dmodel * sizeof(float), hcxout, "gpufinalnormcls read hcx");
+		clread(devx.mem, CL_FALSE, 0, (size_t)ntok * (size_t)m->hccount * (size_t)m->dmodel * sizeof(cl_ushort), hcxout, "gpufinalnormcls read hcx");
 	}
 	if(m->hccount > 0)
 		enqhcread(devxb.mem, scratchx.mem, devx.mem, hcnorm, hcdown, hcup, 0, ntok, xbout != NULL, wantcls);
@@ -7937,6 +7947,14 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 		clread(devxb.mem, CL_FALSE, 0, xbbytes, xbout, "gpufinalnormcls read xb");
 	if(!wantcls){
 		gpufinish("gpufinalnormcls clFinish");
+		if(hcxout != NULL){
+			const uint16_t *src = (const uint16_t *)hcxout;
+			size_t i = (size_t)ntok * (size_t)m->hccount * (size_t)m->dmodel;
+			while(i-- > 0){
+				uint32_t u = (uint32_t)src[i] << 16;
+				memcpy(&hcxout[i], &u, sizeof(float));
+			}
+		}
 		pthread_mutex_unlock(&gpulock);
 		return;
 	}
@@ -7948,15 +7966,19 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 	clsgemmsplit(gt, ntok, 0, r1a, r0b, r1b, oflags);
 	if(argmax == 1){
 		clsargmaxreduce(na, nb, r0b, ntok, wantp1, argmaxout, p1out);
-		pthread_mutex_unlock(&gpulock);
-		return;
-	}
-	if(argmax == 2){
+	} else if(argmax == 2){
 		clstopkreduce(na, nb, r0b, ntok, topkv, topki);
-		pthread_mutex_unlock(&gpulock);
-		return;
+	} else {
+		clsreadsplit(logitsout, m->nvocab, ntok, 0, r1a, r0b, r1b);
 	}
-	clsreadsplit(logitsout, m->nvocab, ntok, 0, r1a, r0b, r1b);
+	if(hcxout != NULL){
+		const uint16_t *src = (const uint16_t *)hcxout;
+		size_t i = (size_t)ntok * (size_t)m->hccount * (size_t)m->dmodel;
+		while(i-- > 0){
+			uint32_t u = (uint32_t)src[i] << 16;
+			memcpy(&hcxout[i], &u, sizeof(float));
+		}
+	}
 	pthread_mutex_unlock(&gpulock);
 }
 
@@ -11371,7 +11393,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 			if(m->hccount > 0){
 				size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
 				ClArg ca[] = { AMEM(devx.mem), AMEM(devxb.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
-				gpuprof.nextbytes = (unsigned long long)ntok * (1ULL + 2ULL * (unsigned long long)m->hccount + (hasshared ? 1ULL : 0ULL)) * (unsigned long long)dmodel * 4ULL;
+				gpuprof.nextbytes = (unsigned long long)ntok * ((1ULL + (hasshared ? 1ULL : 0ULL)) * 4ULL + 2ULL * (unsigned long long)m->hccount * 2ULL) * (unsigned long long)dmodel;
 				cllaunch(khcscatteraddacc, "hcscatteraddacc", 2, hgsz, clsz, ca, 9, NULL);
 			} else {
 				size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
@@ -11382,7 +11404,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 			size_t hgsz[2] = { ((size_t)(dmodel >> 2) + 255) & ~255UL, (size_t)ntok };
 			ClArg ca[] = { AMEM(devx.mem), AMEM(devmoetmp.mem), AMEM(devtokoff.mem), AMEM(devtokrows.mem), AMEM(devtokw.mem), AMEM(shbuf), AMEM(devshgate.mem), AMEM(devhcinj.mem), AINT(hasshared), AINT(dmodel), AINT(m->hccount), AINT(ntok) };
 			gpuprof.nextbytes = (unsigned long long)tottoks * (unsigned long long)dmodel * 4ULL
-				+ (unsigned long long)ntok * (2ULL * (unsigned long long)m->hccount + (hasshared ? 1ULL : 0ULL)) * (unsigned long long)dmodel * 4ULL;
+				+ (unsigned long long)ntok * (2ULL * (unsigned long long)m->hccount * 2ULL + (hasshared ? 4ULL : 0ULL)) * (unsigned long long)dmodel;
 			cllaunch(khcscatteraddcommit, "hcscatteraddcommit", 2, hgsz, clsz, ca, 12, NULL);
 		} else {
 			size_t cgsz[2] = { ((size_t)dmodel + 255) & ~255UL, (size_t)ntok };
