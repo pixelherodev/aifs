@@ -10626,33 +10626,33 @@ pfdmawait(int slotbuf)
 	pthread_mutex_unlock(&pf_mu);
 }
 
-static cl_mem pf_stage_mem;
-static unsigned char *pf_stage_ptr;
-static size_t pf_stage_cap;
-static cl_event pf_stage_ev;
+static cl_mem pf_stage_mem[PF_NSLABS];
+static unsigned char *pf_stage_ptr[PF_NSLABS];
+static size_t pf_stage_cap[PF_NSLABS];
+static cl_event pf_stage_ev[PF_NSLABS];
 
 static void
-pfstageensure(size_t need)
+pfstageensure(int slotbuf, size_t need)
 {
 	cl_int merr = CL_SUCCESS;
-	if(pf_stage_ptr != NULL && pf_stage_cap >= need)
+	if(pf_stage_ptr[slotbuf] != NULL && pf_stage_cap[slotbuf] >= need)
 		return;
 	pthread_mutex_lock(&gpulock);
-	if(pf_stage_ptr == NULL || pf_stage_cap < need){
-		if(pf_stage_mem != NULL){
-			clEnqueueUnmapMemObject(gpudmaq, pf_stage_mem, pf_stage_ptr, 0, NULL, NULL);
+	if(pf_stage_ptr[slotbuf] == NULL || pf_stage_cap[slotbuf] < need){
+		if(pf_stage_mem[slotbuf] != NULL){
+			clEnqueueUnmapMemObject(gpudmaq, pf_stage_mem[slotbuf], pf_stage_ptr[slotbuf], 0, NULL, NULL);
 			clFinish(gpudmaq);
-			clReleaseMemObject(pf_stage_mem);
-			pf_stage_mem = NULL;
-			pf_stage_ptr = NULL;
+			clReleaseMemObject(pf_stage_mem[slotbuf]);
+			pf_stage_mem[slotbuf] = NULL;
+			pf_stage_ptr[slotbuf] = NULL;
 		} else {
-			free(pf_stage_ptr);
-			pf_stage_ptr = NULL;
+			free(pf_stage_ptr[slotbuf]);
+			pf_stage_ptr[slotbuf] = NULL;
 		}
-		pf_stage_ptr = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpudmaq, CL_MAP_WRITE, &pf_stage_mem, &merr);
-		if(pf_stage_ptr == NULL)
-			pf_stage_ptr = malloc(need);
-		pf_stage_cap = (pf_stage_ptr != NULL) ? need : 0;
+		pf_stage_ptr[slotbuf] = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpudmaq, CL_MAP_WRITE, &pf_stage_mem[slotbuf], &merr);
+		if(pf_stage_ptr[slotbuf] == NULL)
+			pf_stage_ptr[slotbuf] = malloc(need);
+		pf_stage_cap[slotbuf] = (pf_stage_ptr[slotbuf] != NULL) ? need : 0;
 	}
 	pthread_mutex_unlock(&gpulock);
 }
@@ -10670,9 +10670,9 @@ gpumoepfdmarun(int slotbuf, int layer)
 	if(!pf_active || slotbuf < 0 || slotbuf >= PF_NSLABS || layer < 0 || layer >= moecache.nlayers)
 		return;
 	if(gpuhaserr()){
-		if(pf_stage_ev != NULL){
-			clReleaseEvent(pf_stage_ev);
-			pf_stage_ev = NULL;
+		if(pf_stage_ev[slotbuf] != NULL){
+			clReleaseEvent(pf_stage_ev[slotbuf]);
+			pf_stage_ev[slotbuf] = NULL;
 		}
 		pthread_mutex_lock(&pf_mu);
 		if(pf_evcomp[slotbuf] != NULL){
@@ -10687,19 +10687,19 @@ gpumoepfdmarun(int slotbuf, int layer)
 		pf_expoff[slotbuf][e] = off;
 		off += (src->totbytes + 255) & ~255ULL;
 	}
-	pfstageensure(off);
-	if(pf_stage_ptr == NULL){
+	pfstageensure(slotbuf, off);
+	if(pf_stage_ptr[slotbuf] == NULL){
 		gpuwarn("pfstageensure oom", CL_OUT_OF_HOST_MEMORY);
 		return;
 	}
-	if(pf_stage_ev != NULL){
+	if(pf_stage_ev[slotbuf] != NULL){
 		double t0 = dbg ? gpunowms() : 0.0;
 		cl_int werr;
 		gpuwdarm("pf_stage_ev wait", layer);
-		werr = clWaitForEvents(1, &pf_stage_ev);
+		werr = clWaitForEvents(1, &pf_stage_ev[slotbuf]);
 		gpuwddisarm();
-		clReleaseEvent(pf_stage_ev);
-		pf_stage_ev = NULL;
+		clReleaseEvent(pf_stage_ev[slotbuf]);
+		pf_stage_ev[slotbuf] = NULL;
 		if(dbg) pf_dbg_wait += gpunowms() - t0;
 		if(werr != CL_SUCCESS){
 			gpuwarn("pf_stage_ev wait", werr);
@@ -10711,7 +10711,7 @@ gpumoepfdmarun(int slotbuf, int layer)
 	cctx.str = 0;
 	{
 		double t0 = dbg ? gpunowms() : 0.0;
-		qwenpflayercopy(pf_stage_ptr, 0, ne, &cctx);
+		qwenpflayercopy(pf_stage_ptr[slotbuf], 0, ne, &cctx);
 		if(dbg) pf_dbg_copy += gpunowms() - t0;
 	}
 	pthread_mutex_lock(&pf_mu);
@@ -10722,11 +10722,11 @@ gpumoepfdmarun(int slotbuf, int layer)
 		double t0 = dbg ? gpunowms() : 0.0;
 		if(ec != NULL){
 			err |= clEnqueueWriteBuffer(gpudmaq, pf_slab[slotbuf], CL_FALSE, 0, off,
-				pf_stage_ptr, 1, &ec, &ed);
+				pf_stage_ptr[slotbuf], 1, &ec, &ed);
 			clReleaseEvent(ec);
 		} else {
 			err |= clEnqueueWriteBuffer(gpudmaq, pf_slab[slotbuf], CL_FALSE, 0, off,
-				pf_stage_ptr, 0, NULL, &ed);
+				pf_stage_ptr[slotbuf], 0, NULL, &ed);
 		}
 		clFlush(gpudmaq);
 		if(dbg) pf_dbg_enq += gpunowms() - t0;
@@ -10735,7 +10735,7 @@ gpumoepfdmarun(int slotbuf, int layer)
 		gpuwarn("gpumoepfdma", err);
 	if(ed != NULL){
 		clRetainEvent(ed);
-		pf_stage_ev = ed;
+		pf_stage_ev[slotbuf] = ed;
 	}
 	pthread_mutex_lock(&pf_mu);
 	if(pf_evdma[slotbuf] != NULL)
