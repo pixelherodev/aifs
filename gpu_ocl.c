@@ -4710,7 +4710,7 @@ finishffnprep(GpuLayerCfg *lc, int ntok, float *xbout, void *xbq8out, int xbq8st
 		devbufensure(&devshgate, gbytes, CL_MEM_READ_WRITE);
 		gpuprof.bucket = GPROFMOECOMMIT;
 		if(ntok >= 8 && (m->dmodel & 63) == 0){
-			int nrows = m->nexperts + (hasshg ? 1 : 0);
+			int nrows = m->nexperts;
 			int nrg = (nrows + 15) >> 4;
 			size_t tgsz[2] = { (size_t)((nrg + 15) >> 4) * 16UL, 16UL * (size_t)((ntok + 31) >> 5) };
 			size_t tlsz[2] = { 16UL, 16UL };
