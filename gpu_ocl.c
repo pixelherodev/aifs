@@ -911,7 +911,39 @@ static struct {
 	unsigned long long nextbytes;
 	unsigned long long nextops;
 	unsigned char nextopsf16;
+	int freqmin, freqmax, freqn;
+	long long freqsum;
 } gpuprof;
+
+static int
+gpuactfreqmhz(void)
+{
+	FILE *f;
+	int mhz = -1;
+
+	f = fopen("/sys/class/drm/card0/device/tile0/gt0/freq0/act_freq", "r");
+	if(f == NULL)
+		return -1;
+	if(fscanf(f, "%d", &mhz) != 1)
+		mhz = -1;
+	fclose(f);
+	return mhz;
+}
+
+static void
+gpuprofsamplefreq(void)
+{
+	int mhz = gpuactfreqmhz();
+
+	if(mhz <= 0)
+		return;
+	if(gpuprof.freqn == 0 || mhz < gpuprof.freqmin)
+		gpuprof.freqmin = mhz;
+	if(mhz > gpuprof.freqmax)
+		gpuprof.freqmax = mhz;
+	gpuprof.freqsum += mhz;
+	gpuprof.freqn++;
+}
 
 static struct {
 	const char *name;
@@ -952,6 +984,8 @@ gprofkadd(const char *name, unsigned long long ns, unsigned long long bytes, uns
 static void
 gpuprofdrain(int waitall)
 {
+	if(gpuprof.active)
+		gpuprofsamplefreq();
 	while(gpuprof.tail != gpuprof.head){
 		int idx = gpuprof.tail;
 		cl_event ev = gpuprof.ev[idx];
@@ -6164,6 +6198,10 @@ gpuprofreset(int full)
 		gpuprof.fullprof = 1;
 		gpuprof.nsteps = 0;
 		gpuprof.nprofsteps = 0;
+		gpuprof.freqmin = 0;
+		gpuprof.freqmax = 0;
+		gpuprof.freqn = 0;
+		gpuprof.freqsum = 0;
 		gpuprof.active = 1;
 		gpuprof.sampleon = 1;
 		pthread_mutex_unlock(&gpulock);
@@ -6183,6 +6221,8 @@ gpuprofformat(char *buf, int sz, long long ngen, double genms)
 {
 	unsigned long long hw[GPROFNBUCKETS], wt[GPROFNBUCKETS], cnt[GPROFNBUCKETS];
 	unsigned long long tothw = 0, totcalls = 0, ns, nps, gns, gcnt;
+	int fmin, fmax, fn;
+	long long fsum;
 	double scale = 1.0;
 	int i, n = 0;
 
@@ -6200,6 +6240,10 @@ gpuprofformat(char *buf, int sz, long long ngen, double genms)
 	nps = gpuprof.nprofsteps;
 	gns = gpuprof.gapns;
 	gcnt = gpuprof.gapcount;
+	fmin = gpuprof.freqmin;
+	fmax = gpuprof.freqmax;
+	fn = gpuprof.freqn;
+	fsum = gpuprof.freqsum;
 	gpuprof.active = 0;
 	gpuprof.sampleon = 0;
 	pthread_mutex_unlock(&gpulock);
@@ -6253,6 +6297,11 @@ gpuprofformat(char *buf, int sz, long long ngen, double genms)
 			"%-22s : %8.2f ms  mean gap %6.1f us  (%llu gaps)\n",
 			"Inter-kernel Gap", gapms, avggap * 1e-3,
 			(unsigned long long)((double)gcnt * scale + 0.5));
+	}
+	if(fn > 0 && n < sz - 128){
+		n += snprintf(buf + n, (size_t)(sz - n),
+			"%-22s : avg %lld MHz (min %d, max %d, n=%d)\n",
+			"GPU Clock (act)", (fsum + fn / 2) / fn, fmin, fmax, fn);
 	}
 	if(getenv("AIGPU_PROF_K") != NULL && ngprofk > 0){
 		int i, j;
