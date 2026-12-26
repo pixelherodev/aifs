@@ -148,6 +148,7 @@ static cl_kernel k_hc_mix_reduce_quant;
 static cl_kernel k_hc_inject_add;
 static cl_kernel kq8hcinjt1;
 static cl_kernel kq8hcinjt8xmx;
+static cl_kernel kq8hcinjt32xmx;
 static cl_kernel kmoegatef32t16;
 static cl_kernel kmoepftopk, kmoepfmeta, kmoepfscatter;
 static cl_kernel kgrq4ew13t32, kgrq4ew2t32;
@@ -1256,6 +1257,7 @@ initkernels(void)
 		{ &k_hc_inject_add,          "hc_inject_add", 0 },
 		{ &kq8hcinjt1,               "q8hcinjt1", 0 },
 		{ &kq8hcinjt8xmx,            "q8hcinjt8xmx", 0 },
+		{ &kq8hcinjt32xmx,           "q8hcinjt32xmx", 0 },
 		{ &kmoegatef32t16,           "moegatef32t16", 0 },
 		{ &kmoepftopk,               "moepftopk", 0 },
 		{ &kmoepfmeta,               "moepfmeta", 0 },
@@ -3582,6 +3584,19 @@ enqgemmhcinj(cl_mem xbuf, cl_mem tmpbuf, GpuTensor *gt, cl_mem xq8buf, cl_mem in
 			ClArg a[] = { AMEM(xbuf), AMEM(gt->buf), AMEM(xq8buf), AMEM(injbuf), AINT(nblk), AINT(nsb), AINT(dim), AINT(hccount), AINT(ntok) };
 			cllaunch(kq8hcinjt8xmx, "q8hcinjt8xmx", 3, gsz, lsz, a, 9, NULL);
 		}
+		return;
+	}
+	if(gt->kind == GPU_Q8_K64 && ntok >= 32){
+		int nblk = gt->cols >> 6;
+		int nsb = (gt->cols + 127) >> 7;
+		size_t gsz[3] = { (size_t)((ntok + 31) / 32) * 16, 16, (size_t)((nrg + 15) / 16) };
+		size_t l32[3] = { 16, 16, 1 };
+		ClArg a[] = { AMEM(xbuf), AMEM(gt->buf), AMEM(xq8buf), AMEM(injbuf), AINT(nblk), AINT(nsb), AINT(dim), AINT(hccount), AINT(nrg), AINT(ntok) };
+		gpuprof.nextbytes = (unsigned long long)nrg * (unsigned long long)nblk * 1056ULL
+			+ (unsigned long long)ntok * ((unsigned long long)nsb * V3XACTSZ + 2ULL * (unsigned long long)hccount * (unsigned long long)dim * 4ULL + (unsigned long long)hccount * 4ULL);
+		gpuprof.nextops = 2ULL * (unsigned long long)ntok * (unsigned long long)nrg * 16ULL * (unsigned long long)nblk * 64ULL;
+		gpuprof.nextopsf16 = 0;
+		cllaunch(kq8hcinjt32xmx, "q8hcinjt32xmx", 3, gsz, l32, a, 10, NULL);
 		return;
 	}
 	enqueuegemm_ex(tmpbuf, dim, gt, xq8buf, ntok, 0, dim, 0);
