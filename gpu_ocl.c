@@ -10774,7 +10774,7 @@ pfdmathr(void *arg)
 	return NULL;
 }
 
-static void pfstageensure(size_t need);
+static void pfstageensure(int slotbuf, size_t need);
 
 void
 gpumoepfprepin(void)
@@ -10822,8 +10822,10 @@ gpumoepfprepin(void)
 		}
 	}
 	pthread_mutex_unlock(&gpulock);
-	if(gpudmaq != NULL)
-		pfstageensure((size_t)maxlay);
+	if(gpudmaq != NULL){
+		for(l = 0; l < PF_NSLABS; l++)
+			pfstageensure(l, (size_t)maxlay);
+	}
 }
 
 /* Shrink decode MoE cache by just enough VRAM for PF_NSLABS full-layer tick-tock
@@ -10961,36 +10963,37 @@ pfdmawait(int slotbuf)
 	pthread_mutex_unlock(&pf_mu);
 }
 
-/* Single pinned staging buffer: double-buffering pf_stage_ptr[2] added +215ms
- * of gpupinalloc latency on layer 1 (stalling PLE 168->383ms) and did not
- * reduce the 9 x 34ms Shared FFN -> moepftopk gaps. */
-static cl_mem pf_stage_mem;
-static unsigned char *pf_stage_ptr;
-static size_t pf_stage_cap;
-static cl_event pf_stage_ev;
+/* Double-buffered pinned staging: pre-pinned in gpumoepfprepin() at model load
+ * (avoiding the +215ms mid-forward gpupinalloc stall on layer 1) so CPU memcpy
+ * (66ms/layer) overlaps with PCIe H2D DMA (58ms/layer), cutting the 4k-16k floor
+ * from ~5.5s (serial 124ms/layer) to ~2.9s (~66ms/layer). */
+static cl_mem pf_stage_mem[PF_NSLABS];
+static unsigned char *pf_stage_ptr[PF_NSLABS];
+static size_t pf_stage_cap[PF_NSLABS];
+static cl_event pf_stage_ev[PF_NSLABS];
 
 static void
-pfstageensure(size_t need)
+pfstageensure(int slotbuf, size_t need)
 {
 	cl_int merr = CL_SUCCESS;
-	if(pf_stage_ptr != NULL && pf_stage_cap >= need)
+	if(pf_stage_ptr[slotbuf] != NULL && pf_stage_cap[slotbuf] >= need)
 		return;
 	pthread_mutex_lock(&gpulock);
-	if(pf_stage_ptr == NULL || pf_stage_cap < need){
-		if(pf_stage_mem != NULL){
-			clEnqueueUnmapMemObject(gpudmaq, pf_stage_mem, pf_stage_ptr, 0, NULL, NULL);
+	if(pf_stage_ptr[slotbuf] == NULL || pf_stage_cap[slotbuf] < need){
+		if(pf_stage_mem[slotbuf] != NULL){
+			clEnqueueUnmapMemObject(gpudmaq, pf_stage_mem[slotbuf], pf_stage_ptr[slotbuf], 0, NULL, NULL);
 			clFinish(gpudmaq);
-			clReleaseMemObject(pf_stage_mem);
-			pf_stage_mem = NULL;
-			pf_stage_ptr = NULL;
+			clReleaseMemObject(pf_stage_mem[slotbuf]);
+			pf_stage_mem[slotbuf] = NULL;
+			pf_stage_ptr[slotbuf] = NULL;
 		} else {
-			free(pf_stage_ptr);
-			pf_stage_ptr = NULL;
+			free(pf_stage_ptr[slotbuf]);
+			pf_stage_ptr[slotbuf] = NULL;
 		}
-		pf_stage_ptr = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpudmaq, CL_MAP_WRITE, &pf_stage_mem, &merr);
-		if(pf_stage_ptr == NULL)
-			pf_stage_ptr = malloc(need);
-		pf_stage_cap = (pf_stage_ptr != NULL) ? need : 0;
+		pf_stage_ptr[slotbuf] = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpudmaq, CL_MAP_WRITE, &pf_stage_mem[slotbuf], &merr);
+		if(pf_stage_ptr[slotbuf] == NULL)
+			pf_stage_ptr[slotbuf] = malloc(need);
+		pf_stage_cap[slotbuf] = (pf_stage_ptr[slotbuf] != NULL) ? need : 0;
 	}
 	pthread_mutex_unlock(&gpulock);
 }
@@ -11008,9 +11011,9 @@ gpumoepfdmarun(int slotbuf, int layer)
 	if(!pf_active || slotbuf < 0 || slotbuf >= PF_NSLABS || layer < 0 || layer >= moecache.nlayers)
 		return;
 	if(gpuhaserr()){
-		if(pf_stage_ev != NULL){
-			clReleaseEvent(pf_stage_ev);
-			pf_stage_ev = NULL;
+		if(pf_stage_ev[slotbuf] != NULL){
+			clReleaseEvent(pf_stage_ev[slotbuf]);
+			pf_stage_ev[slotbuf] = NULL;
 		}
 		pthread_mutex_lock(&pf_mu);
 		if(pf_evcomp[slotbuf] != NULL){
@@ -11025,19 +11028,19 @@ gpumoepfdmarun(int slotbuf, int layer)
 		pf_expoff[slotbuf][e] = off;
 		off += (src->totbytes + 255) & ~255ULL;
 	}
-	pfstageensure(off);
-	if(pf_stage_ptr == NULL){
+	pfstageensure(slotbuf, off);
+	if(pf_stage_ptr[slotbuf] == NULL){
 		gpuwarn("pfstageensure oom", CL_OUT_OF_HOST_MEMORY);
 		return;
 	}
-	if(pf_stage_ev != NULL){
+	if(pf_stage_ev[slotbuf] != NULL){
 		double t0 = dbg ? gpunowms() : 0.0;
 		cl_int werr;
 		gpuwdarm("pf_stage_ev wait", layer);
-		werr = clWaitForEvents(1, &pf_stage_ev);
+		werr = clWaitForEvents(1, &pf_stage_ev[slotbuf]);
 		gpuwddisarm();
-		clReleaseEvent(pf_stage_ev);
-		pf_stage_ev = NULL;
+		clReleaseEvent(pf_stage_ev[slotbuf]);
+		pf_stage_ev[slotbuf] = NULL;
 		if(dbg) pf_dbg_wait += gpunowms() - t0;
 		if(werr != CL_SUCCESS){
 			gpuwarn("pf_stage_ev wait", werr);
@@ -11049,7 +11052,7 @@ gpumoepfdmarun(int slotbuf, int layer)
 	cctx.str = 0;
 	{
 		double t0 = dbg ? gpunowms() : 0.0;
-		qwenpflayercopy(pf_stage_ptr, 0, ne, &cctx);
+		qwenpflayercopy(pf_stage_ptr[slotbuf], 0, ne, &cctx);
 		if(dbg) pf_dbg_copy += gpunowms() - t0;
 	}
 	pthread_mutex_lock(&pf_mu);
@@ -11060,11 +11063,11 @@ gpumoepfdmarun(int slotbuf, int layer)
 		double t0 = dbg ? gpunowms() : 0.0;
 		if(ec != NULL){
 			err |= clEnqueueWriteBuffer(gpudmaq, pf_slab[slotbuf], CL_FALSE, 0, off,
-				pf_stage_ptr, 1, &ec, &ed);
+				pf_stage_ptr[slotbuf], 1, &ec, &ed);
 			clReleaseEvent(ec);
 		} else {
 			err |= clEnqueueWriteBuffer(gpudmaq, pf_slab[slotbuf], CL_FALSE, 0, off,
-				pf_stage_ptr, 0, NULL, &ed);
+				pf_stage_ptr[slotbuf], 0, NULL, &ed);
 		}
 		clFlush(gpudmaq);
 		if(dbg) pf_dbg_enq += gpunowms() - t0;
@@ -11073,7 +11076,7 @@ gpumoepfdmarun(int slotbuf, int layer)
 		gpuwarn("gpumoepfdma", err);
 	if(ed != NULL){
 		clRetainEvent(ed);
-		pf_stage_ev = ed;
+		pf_stage_ev[slotbuf] = ed;
 	}
 	pthread_mutex_lock(&pf_mu);
 	if(pf_evdma[slotbuf] != NULL)
@@ -11605,8 +11608,8 @@ gpumoepfend(void)
 	clFinish(gpuq);
 	if(gpudmaq != NULL)
 		clFinish(gpudmaq);
-	if(pf_stage_ev != NULL){ clReleaseEvent(pf_stage_ev); pf_stage_ev = NULL; }
 	for(i = 0; i < PF_NSLABS; i++){
+		if(pf_stage_ev[i] != NULL){ clReleaseEvent(pf_stage_ev[i]); pf_stage_ev[i] = NULL; }
 		if(pf_evdma[i] != NULL){ clReleaseEvent(pf_evdma[i]); pf_evdma[i] = NULL; }
 		if(pf_evcomp[i] != NULL){ clReleaseEvent(pf_evcomp[i]); pf_evcomp[i] = NULL; }
 		if(pf_slab[i] != NULL){ clReleaseMemObject(pf_slab[i]); pf_slab[i] = NULL; }
