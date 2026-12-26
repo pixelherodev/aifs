@@ -1693,7 +1693,7 @@ enqueuegemm_ex(cl_mem outbuf, int outstride, GpuTensor *gt, cl_mem xbuf, int nto
 				cllaunch(k_q8_t1, "q8_t1", 2, gsz, lsz, a, 6, NULL);
 			}
 		} else if(ntok >= 32){
-			size_t gsz[3] = { (size_t)((ntok + 31) / 32) * 16, 16, (size_t)((nrg + 15) / 16) };
+			size_t gsz[3] = { (size_t)((ntok + 63) / 64) * 16, 16, (size_t)((nrg + 15) / 16) };
 			size_t l32[3] = { 16, 16, 1 };
 			ClArg a[] = { AMEM(outbuf), AINT(outstride), AMEM(gt->buf), AMEM(xbuf), AINT(nblk), AINT(nsb), AINT(rg0), AINT(nrg), AINT(ntok), AINT(add_res) };
 			gpuprof.nextbytes = (unsigned long long)nrg * (unsigned long long)nblk * 1056ULL
@@ -1853,7 +1853,7 @@ enqueuegemm_qkv(cl_mem o1, int s1, GpuTensor *g1, cl_mem o2, int s2, GpuTensor *
 		};
 		cllaunch(k_q8_qkv_t1, "q8_qkv_t1", 2, gsz, lsz, a, 11, NULL);
 	} else if(ntok >= 32){
-		size_t gsz[3] = { (size_t)((ntok + 31) / 32) * 16, 16, (size_t)((ntot + 15) / 16) };
+		size_t gsz[3] = { (size_t)((ntok + 63) / 64) * 16, 16, (size_t)((ntot + 15) / 16) };
 		size_t l32[3] = { 16, 16, 1 };
 		ClArg a[] = {
 			AMEM(o1), AINT(s1), AMEM(g1->buf), AINT(nrg1),
@@ -3642,7 +3642,7 @@ enqgemmhcinj(cl_mem xbuf, cl_mem tmpbuf, GpuTensor *gt, cl_mem xq8buf, cl_mem in
 	if(gt->kind == GPU_Q8_K64 && ntok >= 32){
 		int nblk = gt->cols >> 6;
 		int nsb = (gt->cols + 127) >> 7;
-		size_t gsz[3] = { (size_t)((ntok + 31) / 32) * 16, 16, (size_t)((nrg + 15) / 16) };
+		size_t gsz[3] = { (size_t)((ntok + 63) / 64) * 16, 16, (size_t)((nrg + 15) / 16) };
 		size_t l32[3] = { 16, 16, 1 };
 		ClArg a[] = { AMEM(xbuf), AMEM(gt->buf), AMEM(xq8buf), AMEM(injbuf), AINT(nblk), AINT(nsb), AINT(dim), AINT(hccount), AINT(nrg), AINT(ntok) };
 		gpuprof.nextbytes = (unsigned long long)nrg * (unsigned long long)nblk * 1056ULL
