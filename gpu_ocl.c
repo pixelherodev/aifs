@@ -903,11 +903,15 @@ static struct {
 	unsigned long long prevend;
 	unsigned char prevsid;
 	int prevbkt;
+	unsigned char prevlayer;
+	const char *prevkname;
 	int haveprev;
 	const char *kname[GPROFCAP];
+	unsigned char klayer[GPROFCAP];
 	unsigned long long kbytes[GPROFCAP];
 	unsigned long long kops[GPROFCAP];
 	unsigned char kopsf16[GPROFCAP];
+	unsigned char curlayer;
 	unsigned long long nextbytes;
 	unsigned long long nextops;
 	unsigned char nextopsf16;
@@ -1017,13 +1021,18 @@ gpuprofdrain(int waitall)
 					unsigned long long gns = (unsigned long long)(t0 - gpuprof.prevend);
 					gpuprof.gapns += gns;
 					gpuprof.gapcount++;
-					if(getenv("AIGPU_PF_DBG") != NULL && gns > 5000000ULL)
-						fprintf(stderr, "gap: %.2f ms  %s -> %s\n", (double)gns * 1e-6,
-							gprofnames[gpuprof.prevbkt], gprofnames[b]);
+					if(getenv("AIGPU_PF_DBG") != NULL && gns > 5000000ULL){
+						double subms = (ts >= gpuprof.prevend) ? (double)(ts - gpuprof.prevend) * 1e-6 : -((double)(gpuprof.prevend - ts) * 1e-6);
+						fprintf(stderr, "gap: %6.2f ms (sub=%+7.2f ms)  L%02d %s (%s) -> L%02d %s (%s)\n", (double)gns * 1e-6, subms,
+							(int)gpuprof.prevlayer, gprofnames[gpuprof.prevbkt], gpuprof.prevkname ? gpuprof.prevkname : "?",
+							(int)gpuprof.klayer[idx], gprofnames[b], gpuprof.kname[idx] ? gpuprof.kname[idx] : "?");
+					}
 				}
 				gpuprof.prevend = (unsigned long long)t1;
 				gpuprof.prevsid = (unsigned char)s;
 				gpuprof.prevbkt = b;
+				gpuprof.prevlayer = gpuprof.klayer[idx];
+				gpuprof.prevkname = gpuprof.kname[idx];
 				gpuprof.haveprev = 1;
 			}
 			clReleaseEvent(ev);
@@ -1100,6 +1109,7 @@ cllaunch(cl_kernel k, const char *name, cl_uint dim, const size_t *gsz, const si
 		gpuprof.nextopsf16 = 0;
 		gpuprofpush(*evp, gpuprof.bucket);
 		gpuprof.kname[slot] = name;
+		gpuprof.klayer[slot] = gpuprof.curlayer;
 		gpuprof.kbytes[slot] = nb;
 		gpuprof.kops[slot] = no;
 		gpuprof.kopsf16[slot] = nf;
@@ -7802,6 +7812,39 @@ gpufinalnormcls(int ismtp, int ntok, int r1a, int r0b, int r1b, int argmax, int 
 
 	pthread_mutex_lock(&gpulock);
 	gpuprof.bucket = GPROFCLS;
+	if(!wantcls && ntok > 1){
+		/* Prefill only consumes the last token (for logits + MTP h_t); reading all
+		 * ntok tokens copied ~2.7 GiB over PCIe (~205 ms) and ran final norm on
+		 * thousands of dead tokens. */
+		size_t dimb = (size_t)m->dmodel * sizeof(float);
+		size_t hcdimb = (size_t)(m->hccount > 0 ? m->hccount : 1) * dimb;
+		size_t lastoff = (size_t)(ntok - 1) * hcdimb;
+		cl_buffer_region reg = { lastoff, hcdimb };
+		cl_int serr = CL_SUCCESS;
+		cl_mem xlast = clCreateSubBuffer(devx.mem, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &reg, &serr);
+		if(serr != CL_SUCCESS)
+			cldie("gpufinalnormcls subbuf", serr);
+		devbufensure(&devxb, dimb, CL_MEM_READ_WRITE);
+		devbufensure(&scratchx, (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
+		if(hcxout != NULL){
+			assert(m->hccount > 0);
+			clread(devx.mem, CL_FALSE, lastoff, hcdimb,
+				hcxout + (size_t)(ntok - 1) * (size_t)m->hccount * (size_t)m->dmodel,
+				"gpufinalnormcls read hcx last");
+		}
+		if(m->hccount > 0)
+			enqhcread(devxb.mem, scratchx.mem, xlast, hcnorm, hcdown, hcup, 0, 1, xbout != NULL, 0);
+		else
+			enqrmsnorm(devxb.mem, scratchx.mem, xlast, rmsid, m->dmodel, m->eps, 1, xbout != NULL, 0);
+		if(xbout != NULL)
+			clread(devxb.mem, CL_FALSE, 0, dimb,
+				xbout + (size_t)(ntok - 1) * (size_t)m->dmodel,
+				"gpufinalnormcls read xb last");
+		gpufinish("gpufinalnormcls clFinish");
+		clReleaseMemObject(xlast);
+		pthread_mutex_unlock(&gpulock);
+		return;
+	}
 	devbufensure(&devxb, xbbytes, CL_MEM_READ_WRITE);
 	devbufensure(&scratchx, (size_t)ntok * (size_t)nsb * V3XACTSZ, CL_MEM_READ_WRITE);
 
@@ -10772,6 +10815,9 @@ pfdmawait(int slotbuf)
 	pthread_mutex_unlock(&pf_mu);
 }
 
+/* Single pinned staging buffer: double-buffering pf_stage_ptr[2] added +215ms
+ * of gpupinalloc latency on layer 1 (stalling PLE 168->383ms) and did not
+ * reduce the 9 x 34ms Shared FFN -> moepftopk gaps. */
 static cl_mem pf_stage_mem;
 static unsigned char *pf_stage_ptr;
 static size_t pf_stage_cap;
@@ -10973,6 +11019,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	}
 
 	pthread_mutex_lock(&gpulock);
+	gpuprof.curlayer = (unsigned char)layer;
 	cl_event pfed = NULL;
 	{
 		pthread_mutex_lock(&pf_mu);
@@ -11410,6 +11457,7 @@ gpumoepfend(void)
 	clFinish(gpuq);
 	if(gpudmaq != NULL)
 		clFinish(gpudmaq);
+	if(pf_stage_ev != NULL){ clReleaseEvent(pf_stage_ev); pf_stage_ev = NULL; }
 	for(i = 0; i < PF_NSLABS; i++){
 		if(pf_evdma[i] != NULL){ clReleaseEvent(pf_evdma[i]); pf_evdma[i] = NULL; }
 		if(pf_evcomp[i] != NULL){ clReleaseEvent(pf_evcomp[i]); pf_evcomp[i] = NULL; }
