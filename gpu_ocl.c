@@ -472,6 +472,16 @@ gpuvramself(void)
 	return (v > 0) ? v : 0;
 }
 
+/* Intel NEO backs CL_MEM_ALLOC_HOST_PTR staging buffers (pf_stage_buf, plestage,
+ * kvrdpin) in discrete VRAM, so drm-resident-vram0 can exceed gpuvrambytes by ~2 GiB.
+ * Every budget/shrink check must use max(tracked, resident) to avoid CL_OUT_OF_RESOURCES. */
+static long long
+gpuvramused(void)
+{
+	long long self = gpuvramself();
+	return (gpuvrambytes > self) ? gpuvrambytes : self;
+}
+
 static long long
 gpuvramext(void)
 {
@@ -530,10 +540,10 @@ gpuvramreclaim(void)
 	if(gpuvramtotal <= 0)
 		return;
 	lim = gpuvramlimit();
-	if(gpuvrambytes + chvramused() <= lim)
+	if(gpuvramused() + chvramused() <= lim)
 		return;
 	chmoecacheshrink(0);
-	if(gpuvrambytes + chvramused() > lim)
+	if(gpuvramused() + chvramused() > lim)
 		moecacheshrink(0);
 }
 /* VRAM frees >= MOEREGROWTRIGGER latch moeregrow; gpumoepromesync consumes
@@ -786,7 +796,7 @@ devbufensure(DevBuf *b, size_t need, cl_mem_flags flags)
 	}
 	if(need < 65536)
 		need = 65536;
-	if(gpuvramtotal > 0 && gpuvrambytes + (long long)need > gpuvramlimit())
+	if(gpuvramtotal > 0 && gpuvramused() + (long long)need > gpuvramlimit())
 		moecacheshrink((long long)need);
 	b->mem = clbufalloc_retry(flags, need, NULL, gpuactivesid, &err);
 	if(b->mem == NULL)
@@ -2564,9 +2574,7 @@ static void
 evict_idle_sessions_locked(long long need, int exclude_sid)
 {
 	while(gpuvramtotal > 0){
-		long long self = gpuvramself();
-		long long used = gpuvrambytes > self ? gpuvrambytes : self;
-		if(used + need <= gpuvramlimit())
+		if(gpuvramused() + need <= gpuvramlimit())
 			break;
 		int best = -1;
 		unsigned long long bestuse = ~0ULL;
@@ -3556,7 +3564,9 @@ enqhcreadone(cl_mem outf32, cl_mem outq8, cl_mem inbuf, cl_mem injout, cl_mem in
 		size_t sn = (size_t)ntok * (size_t)hcdim * sizeof(cl_half);
 		size_t sq = (size_t)ntok * (size_t)nsbhc * V3XACTSZ;
 		size_t sm = (size_t)ksplit * (size_t)ntok * (size_t)m->hclowrank * sizeof(float);
-		int usefused = (gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && (m->hclowrank >> 6) <= 4 && ntok >= 16);
+		int usefused16 = (gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && ntok >= 32);
+		int usefused8 = (!usefused16 && gup->kind == GPU_Q8_K64 && (m->hclowrank & 63) == 0 && (m->hclowrank >> 6) <= 4 && ntok >= 1 && ntok <= 8);
+		int usefused = usefused16 || usefused8;
 		size_t sg = usefused ? 0 : (size_t)ntok * (size_t)hcdim * sizeof(float);
 		size_t o1 = arenaalignup(sn), o2 = o1 + arenaalignup(sq), o3 = o2 + arenaalignup(sm);
 		arenaensure(o3 + (sg > 0 ? arenaalignup(sg) : 0));
@@ -5791,7 +5801,7 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 				size_t vbytes = (size_t)m->nkvheads * (size_t)needcap * gs->vrowb;
 				size_t kadd = (kbytes > devklayer.cap) ? kbytes : 0;
 				size_t vadd = (vbytes > devvlayer.cap) ? vbytes : 0;
-				if(gpuvrambytes + (long long)(kadd + vadd) <= gpuvramlimit()){
+				if(gpuvramused() + (long long)(kadd + vadd) <= gpuvramlimit()){
 					int h;
 					cl_int uerr = CL_SUCCESS;
 					devbufensure(&devklayer, kbytes, CL_MEM_READ_WRITE);
@@ -6509,10 +6519,10 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 			cl_mem m;
 			size_t slabsz = MOESLABSZ;
 			if(gpuvramtotal > 0){
-				long long cap = gpuvramlimit() - gpuvrambytes - MOEKVHEADROOM;
+				long long cap = gpuvramlimit() - gpuvramused() - MOEKVHEADROOM;
 				if(cap < (long long)slabsz && gpuactivesid > 0){
 					evict_idle_sessions_locked((long long)slabsz + MOEKVHEADROOM, gpuactivesid);
-					cap = gpuvramlimit() - gpuvrambytes - MOEKVHEADROOM;
+					cap = gpuvramlimit() - gpuvramused() - MOEKVHEADROOM;
 				}
 				if(cap < (long long)aligned || cap < 64LL * 1024 * 1024)
 					return -1;
@@ -6538,20 +6548,19 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 }
 
 static void chmoecacheshrink(long long need);
+static int moeslabpin;
 
 static void
 moecacheshrink(long long need)
 {
 	int k;
 
-	if(!moecache.enabled || moecache.nslots <= 0){
+	if(!moecache.enabled || moecache.nslots <= 0 || moeslabpin){
 		chmoecacheshrink(need);
 		return;
 	}
 	while(gpuvramtotal > 0){
-		long long self = gpuvramself();
-		long long used = gpuvrambytes > self ? gpuvrambytes : self;
-		if(used + need <= gpuvramlimit())
+		if(gpuvramused() + need <= gpuvramlimit())
 			break;
 		int dropk = -1, busy = 0, i;
 		cl_mem mem;
@@ -6629,7 +6638,7 @@ moecacheregrow(void)
 			continue;
 		if(gpuvramtotal <= 0)
 			break;
-		cap = gpuvramlimit() - gpuvrambytes - MOEKVHEADROOM;
+		cap = gpuvramlimit() - gpuvramused() - MOEKVHEADROOM;
 		if(cap < (long long)MOESLABSZ)
 			break;
 		m = clCreateBuffer(gpuctx, CL_MEM_READ_ONLY, (size_t)MOESLABSZ, NULL, &err);
@@ -7612,6 +7621,9 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	outbytes = (size_t)ntok * (size_t)dmodel * sizeof(float);
 
 	pthread_mutex_lock(&gpulock);
+	/* jobs[] already holds slab indices into moeslabs[]; pin slabs so scratch
+	 * growth here cannot shrink a live slab and leave kernels reading buf_dummy. */
+	moeslabpin = 1;
 	arenamoebind(tottoks, moedff, dmodel, nsb, insb, !fused13, ntok > 1, 1);
 	devbufensure(&devhotmoe, outbytes, CL_MEM_READ_WRITE);
 	devbufensure(&devmoejobs, (size_t)njobs * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
@@ -7619,6 +7631,7 @@ gpumoeenqueue(int ntok, int nhot, int commit, int hasshared)
 	devbufensure(&devtokoff, (size_t)(ntok + 1) * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devtokrows, (size_t)tottoks * sizeof(int), CL_MEM_READ_WRITE);
 	devbufensure(&devtokw, (size_t)tottoks * sizeof(float), CL_MEM_READ_WRITE);
+	moeslabpin = 0;
 
 	err = clEnqueueWriteBuffer(gpuq, devmoejobs.mem, CL_FALSE, 0, (size_t)njobs * sizeof(MoeJobMeta), jobs, 0, NULL, NULL);
 	err |= clEnqueueWriteBuffer(gpuq, devtokidx.mem, CL_FALSE, 0, (size_t)tottoks * sizeof(int), moecache.hottoks, 0, NULL, NULL);
@@ -10895,16 +10908,9 @@ gpumoepfbegin(void)
 		}
 	}
 	if(gpuvramtotal > 0){
-		long long used = gpuvrambytes, self = gpuvramself();
-		if(self > used)
-			used = self;
-		if(used + need * PF_NSLABS > gpuvramlimit())
+		if(gpuvramused() + need * PF_NSLABS > gpuvramlimit())
 			moecacheshrink(need * PF_NSLABS);
-		used = gpuvrambytes;
-		self = gpuvramself();
-		if(self > used)
-			used = self;
-		if(used + need * PF_NSLABS > gpuvramlimit()){
+		if(gpuvramused() + need * PF_NSLABS > gpuvramlimit()){
 			pthread_mutex_unlock(&gpulock);
 			return -1;
 		}
@@ -10950,7 +10956,7 @@ gpumoepfbegin(void)
 			moewant = 2UL * arenaalignup(hb) + arenaalignup(hbq8);
 		}
 		want = (plewant > moewant) ? plewant : moewant;
-		if(want > scratcharena.cap && (gpuvramtotal <= 0 || gpuvrambytes + (long long)(want - scratcharena.cap) <= gpuvramlimit()))
+		if(want > scratcharena.cap && (gpuvramtotal <= 0 || gpuvramused() + (long long)(want - scratcharena.cap) <= gpuvramlimit()))
 			arenaensure(want);
 	}
 	pf_active = 1;
@@ -11226,7 +11232,7 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 	enum { MOESUBTOK = 65536 };
 	int moesub = (useq8t32 && tottoks > MOESUBTOK);
 	int moebindtoks = moesub ? MOESUBTOK : tottoks;
-	arenamoebind(moebindtoks, moedff, dmodel, nsb, insb, 1, !moesub, !useq8t32);
+	arenamoebind(moebindtoks, moedff, dmodel, nsb, insb, !useq8t32, !useq8t32, !useq8t32);
 	if(useq8t32)
 		devbufensure(&devxb, (size_t)ntok * (size_t)dmodel * sizeof(float), CL_MEM_READ_WRITE);
 	devbufensure(&devmoejobs, (size_t)maxjobs * sizeof(MoeJobMeta), CL_MEM_READ_WRITE);
