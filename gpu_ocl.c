@@ -175,6 +175,8 @@ static cl_kernel kqsaunion;
 static cl_kernel kqsalruresolve;
 static cl_kernel kattnflashsparse;
 static cl_kernel kattnflashsparsexmx;
+static cl_kernel kattnflashsparsexmxf16;
+static cl_kernel kkv4deqf16;
 static cl_kernel kattndecsparsexmx;
 static cl_kernel kmtpfcadd;
 static cl_kernel kkvcachescatter;
@@ -1295,6 +1297,8 @@ initkernels(void)
 		{ &kqsalruresolve,           "qsalruresolve", 0 },
 		{ &kattnflashsparse,         "attnflashsparse", 0 },
 		{ &kattnflashsparsexmx,      "attnflashsparsexmx", 0 },
+		{ &kattnflashsparsexmxf16,   "attnflashsparsexmxf16", 0 },
+		{ &kkv4deqf16,               "kv4deqf16", 0 },
 		{ &kattndecsparsexmx,        "attndecsparsexmx", 0 },
 		{ &kmtpfcadd,                "mtpfcadd", 0 },
 		{ &kkvcachescatter,          "kvcachescatter", 0 },
@@ -1307,6 +1311,17 @@ initkernels(void)
 		*ktab[ki].dst = clCreateKernel(p, ktab[ki].name, &err);
 		if(err != CL_SUCCESS)
 			cldie(ktab[ki].name, err);
+		if(getenv("AIGPU_KINFO") != NULL){
+			size_t maxwg = 0;
+			cl_ulong slm = 0, priv = 0, spill = 0;
+			clGetKernelWorkGroupInfo(*ktab[ki].dst, gpudev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(maxwg), &maxwg, NULL);
+			clGetKernelWorkGroupInfo(*ktab[ki].dst, gpudev, CL_KERNEL_LOCAL_MEM_SIZE, sizeof(slm), &slm, NULL);
+			clGetKernelWorkGroupInfo(*ktab[ki].dst, gpudev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(priv), &priv, NULL);
+			clGetKernelWorkGroupInfo(*ktab[ki].dst, gpudev, 0x4109, sizeof(spill), &spill, NULL);
+			fprintf(stderr, "kinfo %-28s use128=%d maxwg=%4zu slm=%6llu priv=%5llu spill=%5llu\n",
+				ktab[ki].name, ktab[ki].use128, maxwg,
+				(unsigned long long)slm, (unsigned long long)priv, (unsigned long long)spill);
+		}
 	}
 	if(clGetKernelWorkGroupInfo(kattnflash, gpudev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(attnflashmaxwg), &attnflashmaxwg, NULL) != CL_SUCCESS || attnflashmaxwg < 256)
 		attnflashmaxwg = 256;
@@ -3717,7 +3732,7 @@ attncorerun(cl_mem kc, cl_mem vc, int fidx, int maxseq, int startpos, int ntok, 
 				pacc = buf_dummy;
 			}
 			{
-				size_t gsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 4UL, (size_t)ntoktiles * 4UL };
+				size_t gsz[3] = { (size_t)nsplits * 16UL, (size_t)ntoktiles * 4UL, (size_t)m->nkvheads * 4UL };
 				size_t lsz[3] = { 16UL, 4UL, 4UL };
 				ClArg a[] = {
 					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
@@ -4415,6 +4430,31 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 	if(slice < ntok)
 		gpuflush("attncoresparserun pre");
 
+	int usef16 = 0;
+	int kvlen = startpos + ntok;
+	int kvpairs = (kvlen + 1) >> 1;
+	cl_ulong v16off = 0, ksoff = 0;
+	if(dramgs == NULL && gqa == 8 && m->dhead == 256 && kvprec != KVBF16 && comp == 4 && ntok >= 256 && devxb.mem != NULL){
+		size_t k16b = (size_t)m->nkvheads * (size_t)(kvpairs * 2) * 256UL * 2UL;
+		size_t v16b = (size_t)m->nkvheads * (size_t)kvpairs * 256UL * 4UL;
+		size_t ksb = (size_t)m->nkvheads * (size_t)(kvpairs * 2) * 4UL;
+		if(k16b + v16b + ksb <= devxb.cap){
+			size_t dgsz[3] = { 32UL, (size_t)((kvpairs + 7) / 8) * 8UL, (size_t)m->nkvheads };
+			size_t dlsz[3] = { 32UL, 8UL, 1UL };
+			v16off = (cl_ulong)k16b;
+			ksoff = (cl_ulong)(k16b + v16b);
+			ClArg da[] = {
+				AMEM(devxb.mem), AMEM(kc), AMEM(vc),
+				AINT(fidx), AINT(m->nkvheads), AINT(maxseq), AINT(kvlen), AINT(kvpairs),
+				AU64(v16off), AU64(ksoff),
+			};
+			gpuprof.bucket = GPROFATTNCORE;
+			gpuprof.nextbytes = (unsigned long long)m->nkvheads * (unsigned long long)kvlen * 264ULL + (unsigned long long)(k16b + v16b + ksb);
+			cllaunch(kkv4deqf16, "kv4deqf16", 3, dgsz, dlsz, da, 10, NULL);
+			usef16 = 1;
+		}
+	}
+
 	for(off = 0; off < ntok; off += slice){
 		int cur = (off + slice <= ntok) ? slice : (ntok - off);
 		int cursp = startpos + off;
@@ -4435,7 +4475,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 		cl_mem pml = buf_dummy, pacc = buf_dummy;
 
 		if(useflash && dramgs == NULL && maxnblk <= kblk && gqa == 8 && m->dhead == 256 && kvprec != KVBF16){
-			size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 4UL, (size_t)ngrp * 4UL };
+			size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)ngrp * 4UL, (size_t)m->nkvheads * 4UL };
 			size_t xlsz[3] = { 16UL, 4UL, 4UL };
 			if(nsplits > 1){
 				size_t nparts = (size_t)cur * (size_t)m->nheads * (size_t)nsplits;
@@ -4546,7 +4586,7 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 			}
 			gpuprof.bucket = GPROFATTNCORE;
 			if(gqa == 8 && m->dhead == 256 && kvprec != KVBF16){
-				size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)m->nkvheads * 4UL, (size_t)ngrp * 4UL };
+				size_t xgsz[3] = { (size_t)nsplits * 16UL, (size_t)ngrp * 4UL, (size_t)m->nkvheads * 4UL };
 				size_t xlsz[3] = { 16UL, 4UL, 4UL };
 				ClArg a[] = {
 					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
@@ -4555,11 +4595,45 @@ attncoresparserun(cl_mem kc, cl_mem vc, cl_mem idxkblk, int fidx, int maxseq, in
 					AINT(usemaxseq), AINT(m->attngate), AINT(cursp), AINT(nsplits),
 					AINT(comp), AINT(maxu), AINT(cur), AINT(tokoff), AINT(taildelta),
 				};
-				gpuprof.nextbytes = (unsigned long long)m->nkvheads * (unsigned long long)ngrp * (unsigned long long)(maxnblk < kblk ? maxnblk : kblk) * (unsigned long long)comp * 264ULL
-					+ (unsigned long long)cur * (unsigned long long)m->nheads * 256ULL * 4ULL * (m->attngate ? 3ULL : 2ULL);
-				gpuprof.nextops = 4ULL * (unsigned long long)cur * (unsigned long long)m->nheads * (unsigned long long)(maxnblk < kblk ? maxnblk : kblk) * (unsigned long long)comp * 256ULL;
-				gpuprof.nextopsf16 = 1;
-				cllaunch(kattnflashsparsexmx, "attnflashsparsexmx", 3, xgsz, xlsz, a, 22, (nsplits == 1) ? curev : NULL);
+				unsigned long long ub = (unsigned long long)ngrp * (unsigned long long)(maxnblk < kblk ? maxnblk : kblk);
+				if(gpuprof.sampleon && getenv("AIGPU_PROF_UCNT") != NULL){
+					int ubuf[QSASLICE / 4 + 4];
+					if(ngrp <= (int)(sizeof(ubuf) / sizeof(ubuf[0])) &&
+					   clEnqueueReadBuffer(gpuq, devqsaucnt.mem, CL_TRUE, 0, (size_t)ngrp * sizeof(int), ubuf, 0, NULL, NULL) == CL_SUCCESS){
+						unsigned long long usum = 0;
+						int umin = ubuf[0], umax = ubuf[0], gi;
+						for(gi = 0; gi < ngrp; gi++){
+							usum += (unsigned long long)ubuf[gi];
+							if(ubuf[gi] < umin) umin = ubuf[gi];
+							if(ubuf[gi] > umax) umax = ubuf[gi];
+						}
+						if(fidx == 0)
+							fprintf(stderr, "qsa_ucnt f0 sp=%d cur=%d ngrp=%d kblk=%d maxnblk=%d sum=%llu mean=%.1f (%.2fx) min=%d max=%d\n",
+								cursp, cur, ngrp, kblk, maxnblk, usum, (double)usum / (double)ngrp,
+								(double)usum / ((double)ngrp * (double)(maxnblk < kblk ? maxnblk : kblk)), umin, umax);
+						ub = usum;
+					}
+				}
+				if(usef16){
+					ClArg fa[] = {
+						AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
+						AMEM(devxb.mem), AMEM(devqsaublk.mem), AMEM(devqsaumask.mem), AMEM(devqsaucnt.mem),
+						AINT(m->nheads), AINT(kvpairs), AU64(v16off), AU64(ksoff),
+						AINT(m->attngate), AINT(cursp), AINT(nsplits),
+						AINT(maxu), AINT(cur), AINT(tokoff),
+					};
+					gpuprof.nextbytes = (unsigned long long)m->nkvheads * ub * (unsigned long long)comp * 1028ULL
+						+ (unsigned long long)cur * (unsigned long long)m->nheads * 256ULL * 4ULL * (m->attngate ? 3ULL : 2ULL);
+					gpuprof.nextops = 4ULL * (unsigned long long)cur * (unsigned long long)m->nheads * ub * (unsigned long long)comp * 256ULL / (unsigned long long)ngrp;
+					gpuprof.nextopsf16 = 1;
+					cllaunch(kattnflashsparsexmxf16, "attnflashsparsexmxf16", 3, xgsz, xlsz, fa, 19, (nsplits == 1) ? curev : NULL);
+				} else {
+					gpuprof.nextbytes = (unsigned long long)m->nkvheads * ub * (unsigned long long)comp * 264ULL
+						+ (unsigned long long)cur * (unsigned long long)m->nheads * 256ULL * 4ULL * (m->attngate ? 3ULL : 2ULL);
+					gpuprof.nextops = 4ULL * (unsigned long long)cur * (unsigned long long)m->nheads * ub * (unsigned long long)comp * 256ULL / (unsigned long long)ngrp;
+					gpuprof.nextopsf16 = 1;
+					cllaunch(kattnflashsparsexmx, "attnflashsparsexmx", 3, xgsz, xlsz, a, 22, (nsplits == 1) ? curev : NULL);
+				}
 			} else {
 				ClArg a[] = {
 					AMEM(devgy.mem), AMEM(pml), AMEM(pacc), AMEM(devq.mem), AMEM(scratcho1.mem),
