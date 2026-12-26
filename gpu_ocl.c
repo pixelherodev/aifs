@@ -465,16 +465,32 @@ gpuvramscan(int selfonly)
 	return total;
 }
 
+static double gpuvramselfms;
+static long long gpuvramselfval;
+
+static void
+gpuvramselfinval(void)
+{
+	gpuvramselfms = 0.0;
+}
+
 static long long
 gpuvramself(void)
 {
-	long long v = gpuvramscan(1);
-	return (v > 0) ? v : 0;
+	double nowms = gpunowms();
+	long long v;
+
+	if(gpuvramselfms > 0.0 && nowms - gpuvramselfms < 250.0)
+		return gpuvramselfval;
+	v = gpuvramscan(1);
+	gpuvramselfval = (v > 0) ? v : 0;
+	gpuvramselfms = nowms;
+	return gpuvramselfval;
 }
 
-/* Intel NEO backs CL_MEM_ALLOC_HOST_PTR staging buffers (pf_stage_buf, plestage,
- * kvrdpin) in discrete VRAM, so drm-resident-vram0 can exceed gpuvrambytes by ~2 GiB.
- * Every budget/shrink check must use max(tracked, resident) to avoid CL_OUT_OF_RESOURCES. */
+/* Even with CL_MEM_FORCE_HOST_MEMORY_INTEL on gpupinalloc, NEO may keep driver
+ * allocations or untracked buffers resident in VRAM, so budget/shrink checks
+ * use max(tracked, resident) to avoid CL_OUT_OF_RESOURCES. */
 static long long
 gpuvramused(void)
 {
@@ -803,6 +819,7 @@ devbufensure(DevBuf *b, size_t need, cl_mem_flags flags)
 		cldie("clCreateBuffer scratch failed", err);
 	b->cap = need;
 	gpuvrambytes += (long long)need;
+	gpuvramselfinval();
 	if(need >= (16UL << 20)){
 		long long self = gpuvramself();
 		long long diff = self - gpuvrambytes;
@@ -863,6 +880,56 @@ arenaensure(size_t need)
 			(double)scratcharena.cap / (1024.0 * 1024.0),
 			(double)gpuvrambytes / (1024.0 * 1024.0 * 1024.0),
 			(double)gpuvramself() / (1024.0 * 1024.0 * 1024.0));
+}
+
+static void
+gpuscratchtrim(void)
+{
+	DevBuf * const bufs[] = {
+		&scratcharena, &devx, &devxb, &scratchx, &scratchshout,
+		&devmoelogits, &devshgate, &devdftaps, &devdfq8,
+		&devdfx, &devdfxn, &devdfk, &devdfv,
+	};
+	enum { TRIMTHRESH = (32UL << 20) };
+	int i, any = 0;
+	long long freed = 0;
+
+	for(i = 0; i < (int)(sizeof(bufs) / sizeof(bufs[0])); i++){
+		if(bufs[i]->mem != NULL && bufs[i]->cap > TRIMTHRESH){
+			any = 1;
+			break;
+		}
+	}
+	if(!any)
+		return;
+	gpufinish("gpuscratchtrim");
+	if(scratcharena.mem != NULL && scratcharena.cap > TRIMTHRESH){
+		for(i = 0; i < (int)(sizeof(arenabufs) / sizeof(arenabufs[0])); i++){
+			ArenaBuf *a = arenabufs[i];
+			if(a->mem != NULL){
+				clReleaseMemObject(a->mem);
+				a->mem = NULL;
+				a->parent = NULL;
+				a->off = 0;
+				a->cap = 0;
+			}
+		}
+	}
+	for(i = 0; i < (int)(sizeof(bufs) / sizeof(bufs[0])); i++){
+		DevBuf *b = bufs[i];
+		if(b->mem != NULL && b->cap > TRIMTHRESH){
+			clReleaseMemObject(b->mem);
+			gpuvrambytes -= (long long)b->cap;
+			freed += (long long)b->cap;
+			b->mem = NULL;
+			b->cap = 0;
+		}
+	}
+	if(freed > 0){
+		gpuvramselfinval();
+		if(freed >= MOEREGROWTRIGGER)
+			moeregrow = 1;
+	}
 }
 
 static cl_mem
@@ -1597,6 +1664,14 @@ clbufnew(cl_mem_flags flags, size_t bytes, void *host, const char *what)
 	return m;
 }
 
+#ifndef CL_MEM_FORCE_HOST_MEMORY_INTEL
+#define CL_MEM_FORCE_HOST_MEMORY_INTEL (1UL << 20)
+#endif
+
+/* Pass CL_MEM_FORCE_HOST_MEMORY_INTEL so Intel NEO places pinned DMA staging
+ * buffers (pf_stage_buf, plestage, kvrdpin, moeprom) in system RAM instead of
+ * discrete VRAM; without it, ~1.9 GiB of staging buffers stay resident in VRAM
+ * and starve the decode MoE hot cache. */
 static void *
 gpupinalloc(cl_mem_flags flags, size_t bytes, cl_command_queue q, cl_map_flags mflags, cl_mem *memout, cl_int *errout)
 {
@@ -1604,7 +1679,9 @@ gpupinalloc(cl_mem_flags flags, size_t bytes, cl_command_queue q, cl_map_flags m
 	cl_mem m;
 	void *p;
 
-	m = clCreateBuffer(gpuctx, flags | CL_MEM_ALLOC_HOST_PTR, bytes, NULL, &err);
+	m = clCreateBuffer(gpuctx, flags | CL_MEM_ALLOC_HOST_PTR | CL_MEM_FORCE_HOST_MEMORY_INTEL, bytes, NULL, &err);
+	if(err == CL_INVALID_VALUE)
+		m = clCreateBuffer(gpuctx, flags | CL_MEM_ALLOC_HOST_PTR, bytes, NULL, &err);
 	if(err != CL_SUCCESS || m == NULL){
 		*memout = NULL;
 		if(errout != NULL) *errout = err;
@@ -5216,7 +5293,6 @@ gpuxupload(float *x, int width, int ntok, int expand)
 	if(m->hccount > 0 && expand){
 		size_t gsz[2] = { ((size_t)width + 255) & ~255UL, (size_t)ntok };
 		size_t lsz[2] = { 256, 1 };
-		ClArg a[] = { AMEM(devx.mem), AMEM(devxb.mem), AINT(width), AINT(m->hccount), AINT(ntok) };
 
 		devbufensure(&devxb, bytes, CL_MEM_READ_WRITE);
 		devbufensure(&devx, (size_t)ntok * (size_t)width * (size_t)m->hccount * sizeof(cl_ushort), CL_MEM_READ_WRITE);
@@ -5231,7 +5307,10 @@ gpuxupload(float *x, int width, int ntok, int expand)
 			gpuwarn("gpuxupload", err);
 			return;
 		}
-		cllaunch(k_hc_expand, "hc_expand", 2, gsz, lsz, a, 5, NULL);
+		{
+			ClArg a[] = { AMEM(devx.mem), AMEM(devxb.mem), AINT(width), AINT(m->hccount), AINT(ntok) };
+			cllaunch(k_hc_expand, "hc_expand", 2, gsz, lsz, a, 5, NULL);
+		}
 		pthread_mutex_unlock(&gpulock);
 		return;
 	}
@@ -6539,6 +6618,7 @@ moeslaballoc(size_t bytes, int *slabp, size_t *offp)
 			moeslabcap[k] = slabsz;
 			moeslabused[k] = aligned;
 			gpuvrambytes += (long long)slabsz;
+			gpuvramselfinval();
 			*slabp = k;
 			*offp = 0;
 			return 0;
@@ -6605,6 +6685,7 @@ moecacheshrink(long long need)
 		moeslabused[dropk] = 0;
 		moeslabcap[dropk] = 0;
 		clReleaseMemObject(mem);
+		gpuvramselfinval();
 		moecache.vramfull = 0;
 		moecache.statshrinks++;
 	}
@@ -6651,6 +6732,7 @@ moecacheregrow(void)
 		moeslabcap[k] = MOESLABSZ;
 		moeslabused[k] = 0;
 		gpuvrambytes += (long long)MOESLABSZ;
+		gpuvramselfinval();
 		nslab++;
 	}
 	if(nslab > 0){
@@ -7148,6 +7230,8 @@ gpumoepromesync(int isprefill, int interleave)
 		return;
 	/* Hold gpulock across eviction clFinish(gpuq) and DMA upload so another session cannot read a slab mid-overwrite. */
 	pthread_mutex_lock(&gpulock);
+	if(isprefill)
+		gpuscratchtrim();
 	if(moeregrow){
 		moeregrow = 0;
 		moecacheregrow();
@@ -11627,6 +11711,7 @@ gpumoepfend(void)
 		pf_expoff[i] = NULL;
 	}
 	gpuvrambytes -= (long long)(pf_slabsz * PF_NSLABS);
+	gpuvramselfinval();
 	pf_slabsz = 0;
 	pf_active = 0;
 	pthread_mutex_unlock(&gpulock);
