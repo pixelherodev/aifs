@@ -248,8 +248,54 @@ static int kvrdpin_fidx, kvrdpin_sp0, kvrdpin_nkv;
 static size_t kvrdpin_kb, kvrdpin_vb;
 static int kvrdpin_pending, kvrdpin_layercap;
 static DevBuf devknew, devvnew, devkstage, devvstage, devkvmissdst, devklayer, devvlayer;
+static cl_mem plestagemem[128];
+static unsigned char *plestage[128];
+static size_t plestagecap[128];
+static cl_event plestgewev[128];
 
 static void gpuwarn(const char *msg, cl_int err);
+static void *gpupinalloc(cl_mem_flags flags, size_t bytes, cl_command_queue q, cl_map_flags mapflags, cl_mem *outmem, cl_int *outerr);
+
+static void
+kvrdpinensure(size_t need)
+{
+	cl_int err = CL_SUCCESS;
+
+	if(kvrdpin_ptr != NULL && kvrdpin_cap >= need)
+		return;
+	if(kvrdpin_mem != NULL){
+		clEnqueueUnmapMemObject(gpuq, kvrdpin_mem, kvrdpin_ptr, 0, NULL, NULL);
+		clFinish(gpuq);
+		clReleaseMemObject(kvrdpin_mem);
+		kvrdpin_mem = NULL;
+		kvrdpin_ptr = NULL;
+	}
+	kvrdpin_ptr = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpuq, CL_MAP_READ, &kvrdpin_mem, &err);
+	kvrdpin_cap = (kvrdpin_ptr != NULL) ? need : 0;
+}
+
+static void
+plestageensure(int slot, size_t need)
+{
+	cl_int perr = CL_SUCCESS;
+
+	if(plestagecap[slot] >= need)
+		return;
+	if(plestagemem[slot] != NULL){
+		clEnqueueUnmapMemObject(gpuq, plestagemem[slot], plestage[slot], 0, NULL, NULL);
+		clFinish(gpuq);
+		clReleaseMemObject(plestagemem[slot]);
+		plestagemem[slot] = NULL;
+		plestage[slot] = NULL;
+	} else {
+		free(plestage[slot]);
+		plestage[slot] = NULL;
+	}
+	plestage[slot] = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpuq, CL_MAP_WRITE, &plestagemem[slot], &perr);
+	if(plestage[slot] == NULL)
+		plestage[slot] = malloc(need);
+	plestagecap[slot] = (plestage[slot] != NULL) ? need : 0;
+}
 
 /* Flush deferred devklayer/devvlayer D2H readback onto gpuq.
  * During streaming prefill (pf_active), calling clEnqueueReadBuffer inside
@@ -3282,6 +3328,20 @@ fail:
 	return -1;
 }
 
+void
+gpusessionensure(int sessid, int needpos)
+{
+	GpuSession *gs;
+
+	if(sessid <= 0 || sessid > (int)(sizeof(gpusessions) / sizeof(gpusessions[0])))
+		return;
+	pthread_mutex_lock(&gpulock);
+	gs = &gpusessions[sessid - 1];
+	if(gs->used)
+		gpusessionensurecap(sessid, gs, needpos);
+	pthread_mutex_unlock(&gpulock);
+}
+
 static int
 gpusnapkvxfer(int sessid, unsigned char *kvpacked, unsigned char *mtpkvpacked, int npos, int mtp_npos, int tohost)
 {
@@ -5214,33 +5274,13 @@ gpuplelayerrun(int *sessids, int *ntoks, int nbatch, int layer, float *pleemb, i
 		 * the same slot waits on plestgewev[slot] before memcpy/realloc can mutate the
 		 * buffer (else the DMA reads torn data, or realloc frees it mid-write). Same
 		 * per-buffer event pattern as mtpwrev in gpumtpfcq4. */
-		static cl_mem plestagemem[128];
-		static unsigned char *plestage[128];
-		static size_t plestagecap[128];
-		static cl_event plestgewev[128];
 		int slot = layer & 127;
 		if(plestgewev[slot] != NULL){
 			gpuwaitevent(&plestgewev[slot], "plestgewev wait", layer);
 			clReleaseEvent(plestgewev[slot]);
 			plestgewev[slot] = NULL;
 		}
-		if(plestagecap[slot] < embbytes){
-			cl_int perr = CL_SUCCESS;
-			if(plestagemem[slot] != NULL){
-				clEnqueueUnmapMemObject(gpuq, plestagemem[slot], plestage[slot], 0, NULL, NULL);
-				clFinish(gpuq);
-				clReleaseMemObject(plestagemem[slot]);
-				plestagemem[slot] = NULL;
-				plestage[slot] = NULL;
-			} else {
-				free(plestage[slot]);
-				plestage[slot] = NULL;
-			}
-			plestage[slot] = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, embbytes, gpuq, CL_MAP_WRITE, &plestagemem[slot], &perr);
-			if(plestage[slot] == NULL)
-				plestage[slot] = malloc(embbytes);
-			plestagecap[slot] = (plestage[slot] != NULL) ? embbytes : 0;
-		}
+		plestageensure(slot, embbytes);
 		if(plestagecap[slot] >= embbytes){
 			memcpy(plestage[slot], pleemb, embbytes);
 			err = clEnqueueWriteBuffer(gpuq, devxb.mem, CL_FALSE, 0, embbytes, plestage[slot], 0, NULL, &plestgewev[slot]);
@@ -6040,17 +6080,7 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 			size_t need = (size_t)m->nkvheads * (kb + vb);
 			cl_int err = CL_SUCCESS;
 			kvrdpindrain();
-			if(kvrdpin_ptr == NULL || kvrdpin_cap < need){
-				if(kvrdpin_mem != NULL){
-					clEnqueueUnmapMemObject(gpuq, kvrdpin_mem, kvrdpin_ptr, 0, NULL, NULL);
-					clFinish(gpuq);
-					clReleaseMemObject(kvrdpin_mem);
-					kvrdpin_mem = NULL;
-					kvrdpin_ptr = NULL;
-				}
-				kvrdpin_ptr = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, need, gpuq, CL_MAP_READ, &kvrdpin_mem, &err);
-				kvrdpin_cap = (kvrdpin_ptr != NULL) ? need : 0;
-			}
+			kvrdpinensure(need);
 			if(kvrdpin_ptr != NULL){
 				/* Keep KV readback on gpuq: moving it to gpudmaq serialized it with
 				 * pf_slab DMA on gpudmaq and stretched L07..L39 gaps 33.5 -> 41.8 ms.
@@ -10775,6 +10805,21 @@ gpumoepfprepin(void)
 		gpudmaq = clCreateCommandQueueWithProperties(gpuctx, gpudev, NULL, &derr);
 		if(derr != CL_SUCCESS || gpudmaq == NULL)
 			gpudmaq = NULL;
+	}
+	/* Pre-pin PLE staging and KV readback buffers at engine start so the first
+	 * prefill matches steady-state turn-2+ latency without mid-forward gpupinalloc stalls. */
+	if(gpuq != NULL){
+		GpuModelCfg *m = &gpumodel;
+		if(m->pleembeddim > 0){
+			size_t pleneed = 32768UL * (size_t)m->pleembeddim * sizeof(float);
+			for(l = 0; l < m->nlayers; l++)
+				if(gpulayers[l].plekey > 0)
+					plestageensure(l & 127, pleneed);
+		}
+		if(m->nkvheads > 0 && m->dhead > 0){
+			size_t kvneed = 32768UL * (size_t)m->nkvheads * 2UL * ((size_t)(m->dhead >> 1) + 4UL);
+			kvrdpinensure(kvneed);
+		}
 	}
 	pthread_mutex_unlock(&gpulock);
 	if(gpudmaq != NULL)

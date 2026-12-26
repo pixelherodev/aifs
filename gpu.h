@@ -112,6 +112,7 @@ void gpumodelinit(GpuModelCfg *cfg);
 void gpulayerreg(int ismtp, int layer, GpuLayerCfg *cfg);
 void gpustats(long long *vrambytes, int *ntensors);
 int gpusessioninit(int nfull, int maxseq, int nlinear, int hasbak, long long pleconvsz, int kvprec);
+void gpusessionensure(int sessid, int needpos);
 void gpusessionreset(int sessid);
 void gpusessionfree(int sessid);
 int gpusnapsave(int sessid, float *gdnstate, long long statesz, float *gdnconv, long long convsz, float *pleconv, long long pleconvsz, float *idxkraw, long long idxkrawsz, float *mtpidxkraw, long long mtpidxkrawsz);
