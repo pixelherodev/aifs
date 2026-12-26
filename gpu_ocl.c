@@ -10984,8 +10984,8 @@ gpumoepflayergpu(int slotbuf, int layer, int ntok, int nused, int normtopk, int 
 				size_t lsz[3] = { 16, 16, 1 };
 				if(moesub){
 					ClArg a[] = { AMEM(devxb.mem), AMEM(devmoejobs.mem), AMEM(scratchhbq8.mem), AMEM(devtokidx.mem), AMEM(devtokw.mem), AINT(dmodel), AINT(nrg2), AINT(moedff), AMEM(pf_slab[slotbuf]), AINT(tbase), AINT(tend) };
-					gpuprof.nextbytes = (tbase == 0 ? (unsigned long long)moecache.nexperts * (unsigned long long)nrg2 * (unsigned long long)(moedff >> 6) * 1056ULL + outbytes : 0ULL)
-						+ (unsigned long long)subn * ((unsigned long long)nsb * V3XACTSZ + 8ULL);
+					gpuprof.nextbytes = (tbase == 0 ? (unsigned long long)moecache.nexperts * (unsigned long long)nrg2 * (unsigned long long)(moedff >> 6) * 1056ULL : 0ULL)
+						+ (unsigned long long)subn * ((unsigned long long)nsb * V3XACTSZ + 8ULL + 2ULL * (unsigned long long)dmodel * 4ULL);
 					gpuprof.nextops = 2ULL * (unsigned long long)subn * (unsigned long long)dmodel * (unsigned long long)moedff;
 					gpuprof.nextopsf16 = 0;
 					cllaunch(kgrq8ew2t32accsub, "grouped_q8_ew2_t32_acc_sub", 3, gsz, lsz, a, 11, NULL);
