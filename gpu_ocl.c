@@ -25,8 +25,8 @@ enum {
 	MAXATTNSPLITS = 64,
 	ATTNFLASHSLICE = 48,
 	ATTNFLASHWORKCAP = 4194304,
-	/* gpuvramext() subtracts measured external xe VRAM, so MAXUSAGE only reserves ~12% driver headroom. */
-	MAXUSAGE = 88,
+	/* gpuvramext() subtracts measured external xe VRAM, so MAXUSAGE only reserves ~7% (~820 MiB) driver headroom. */
+	MAXUSAGE = 93,
 };
 
 enum {
