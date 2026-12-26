@@ -545,9 +545,13 @@ plelookupwork(AISession **sess, u32int *tokens, int *ntoks, int nbatch, int tid,
 			mixed ^= sh[p] * ai->plemult[p];
 		row = (mixed % ai->plevocabs[head]) + ai->pleoffsets[head];
 		off = (vlong)PLEHDRBYTES + (vlong)row * ai->plerowbytes;
-		if(preadfull(ai->plefd, raw, ai->plerowbytes, off) < 0)
-			sysfatal("plelookup: pread row %llud failed: %r", row);
-		pledequantrow(out + (vlong)head * ai->plerowdim, raw, ai->plekind, ai->plerowdim);
+		if(ai->plemap != nil){
+			pledequantrow(out + (vlong)head * ai->plerowdim, ai->plemap + off, ai->plekind, ai->plerowdim);
+		} else {
+			if(preadfull(ai->plefd, raw, ai->plerowbytes, off) < 0)
+				sysfatal("plelookup: pread row %llud failed: %r", row);
+			pledequantrow(out + (vlong)head * ai->plerowdim, raw, ai->plekind, ai->plerowdim);
+		}
 	}
 }
 

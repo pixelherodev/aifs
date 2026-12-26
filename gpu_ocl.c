@@ -84,6 +84,7 @@ static cl_device_id gpudev;
 static cl_context gpuctx;
 static cl_command_queue gpuq;
 static cl_command_queue gpuxferq;
+static cl_command_queue gpudmaq;
 static size_t gpusubalign = 256;
 static cl_program gpuprog;
 static cl_program gpuprog128;
@@ -5176,6 +5177,7 @@ gpuplelayerrun(int *sessids, int *ntoks, int nbatch, int layer, float *pleemb, i
 		 * the same slot waits on plestgewev[slot] before memcpy/realloc can mutate the
 		 * buffer (else the DMA reads torn data, or realloc frees it mid-write). Same
 		 * per-buffer event pattern as mtpwrev in gpumtpfcq4. */
+		static cl_mem plestagemem[128];
 		static unsigned char *plestage[128];
 		static size_t plestagecap[128];
 		static cl_event plestgewev[128];
@@ -5186,11 +5188,21 @@ gpuplelayerrun(int *sessids, int *ntoks, int nbatch, int layer, float *pleemb, i
 			plestgewev[slot] = NULL;
 		}
 		if(plestagecap[slot] < embbytes){
-			unsigned char *nb = realloc(plestage[slot], embbytes);
-			if(nb != NULL){
-				plestage[slot] = nb;
-				plestagecap[slot] = embbytes;
+			cl_int perr = CL_SUCCESS;
+			if(plestagemem[slot] != NULL){
+				clEnqueueUnmapMemObject(gpuq, plestagemem[slot], plestage[slot], 0, NULL, NULL);
+				clFinish(gpuq);
+				clReleaseMemObject(plestagemem[slot]);
+				plestagemem[slot] = NULL;
+				plestage[slot] = NULL;
+			} else {
+				free(plestage[slot]);
+				plestage[slot] = NULL;
 			}
+			plestage[slot] = (unsigned char*)gpupinalloc(CL_MEM_READ_WRITE, embbytes, gpuq, CL_MAP_WRITE, &plestagemem[slot], &perr);
+			if(plestage[slot] == NULL)
+				plestage[slot] = malloc(embbytes);
+			plestagecap[slot] = (plestage[slot] != NULL) ? embbytes : 0;
 		}
 		if(plestagecap[slot] >= embbytes){
 			memcpy(plestage[slot], pleemb, embbytes);
@@ -6003,6 +6015,8 @@ gpuattnlayerrun(int *sessids, int *startpos, int *ntoks, int nbatch, int layer, 
 				kvrdpin_cap = (kvrdpin_ptr != NULL) ? need : 0;
 			}
 			if(kvrdpin_ptr != NULL){
+				/* Keep KV readback on gpuq: moving it to gpudmaq serialized it with
+				 * pf_slab DMA on gpudmaq and stretched L07..L39 gaps 33.5 -> 41.8 ms. */
 				size_t ko = (size_t)m->nkvheads * kb;
 				for(h = 0; h < m->nkvheads; h++){
 					size_t ksrc = ((size_t)h * (size_t)kvlayercap + (size_t)sp0) * kgs->krowb;
@@ -8303,7 +8317,6 @@ static cl_mem chp_wr, chp_u, chp_xnorm, chp_scnorm;
 static cl_mem chp_gq, chp_gk, chp_gv, chp_ggate, chp_gdecay, chp_gbeta, chp_gy;
 static cl_mem chp_gw, chp_gu, chp_gqdec, chp_gkdec, chp_gqk, chp_gglast;
 static int chp_gdp_mt;
-static cl_command_queue gpudmaq;
 static cl_event chpf_evdma[2], chpf_evcomp[2], chpf_rev[2];
 static cl_mem chpf_ring_mem[2];
 static unsigned char *chpf_ring[2];
@@ -10697,6 +10710,43 @@ pfdmathr(void *arg)
 	return NULL;
 }
 
+static void pfstageensure(size_t need);
+
+void
+gpumoepfprepin(void)
+{
+	long long maxlay = 0;
+	int l, e, ne = moecache.nexperts;
+
+	if(!gpumoecacheactive() || ne <= 0 || ne > MOEMAXHOT)
+		return;
+	if(getenv("AIGPU_PFSTREAM") != NULL && getenv("AIGPU_PFSTREAM")[0] == '0')
+		return;
+	for(l = 0; l < moecache.nlayers; l++){
+		long long lay = 0;
+		for(e = 0; e < ne; e++){
+			MoeExpSrc *src = &moecache.srcs[l * ne + e];
+			if(!src->supported)
+				return;
+			lay += (long long)((src->totbytes + 255) & ~255ULL);
+		}
+		if(lay > maxlay)
+			maxlay = lay;
+	}
+	if(maxlay <= 0)
+		return;
+	pthread_mutex_lock(&gpulock);
+	if(gpudmaq == NULL){
+		cl_int derr = CL_SUCCESS;
+		gpudmaq = clCreateCommandQueueWithProperties(gpuctx, gpudev, NULL, &derr);
+		if(derr != CL_SUCCESS || gpudmaq == NULL)
+			gpudmaq = NULL;
+	}
+	pthread_mutex_unlock(&gpulock);
+	if(gpudmaq != NULL)
+		pfstageensure((size_t)maxlay);
+}
+
 /* Shrink decode MoE cache by just enough VRAM for PF_NSLABS full-layer tick-tock
  * slabs, leaving the rest of the decode cache warm (no Chonk-style rewarm).
  * Returns 0 on success, -1 if unavailable or disabled. */
@@ -10780,6 +10830,23 @@ gpumoepfbegin(void)
 	}
 	pf_slabsz = (size_t)need;
 	gpuvrambytes += need * PF_NSLABS;
+	/* Pre-size scratcharena to its peak streaming size before layer 0 so
+	 * arenaensure() never triggers a mid-forward gpufinish + realloc stall. */
+	{
+		GpuModelCfg *m = &gpumodel;
+		size_t plewant = 0, moewant = 0, want = 0;
+		if(m->pleembeddim > 0 && m->hccount > 0)
+			plewant = 2UL * arenaalignup(8192UL * (size_t)m->hccount * (size_t)m->dmodel * sizeof(float));
+		if(moecache.moedff > 0){
+			int nsb = (moecache.moedff + 127) >> 7;
+			size_t hb = 65536UL * (size_t)moecache.moedff * sizeof(float);
+			size_t hbq8 = 65536UL * (size_t)nsb * V3XACTSZ;
+			moewant = 2UL * arenaalignup(hb) + arenaalignup(hbq8);
+		}
+		want = (plewant > moewant) ? plewant : moewant;
+		if(want > scratcharena.cap && (gpuvramtotal <= 0 || gpuvrambytes + (long long)(want - scratcharena.cap) <= gpuvramlimit()))
+			arenaensure(want);
+	}
 	pf_active = 1;
 	pf_stop = 0;
 	pf_qhead = pf_qtail = pf_qcount = 0;

@@ -219,6 +219,8 @@ struct AI {
 	u64int pleoffsets[32];
 	u64int plevocabs[32];
 	int plefd;
+	uchar *plemap;
+	uvlong plemapsz;
 	int plekind;
 	u32int plerowbytes;
 	int plelayer;

@@ -1784,6 +1784,8 @@ aiload(AI *ai, char *aifile, char *mtpfile)
 
 	memset(ai, 0, sizeof(AI));
 	ai->plefd = -1;
+	ai->plemap = nil;
+	ai->plemapsz = 0;
 	ai->plelayer = -1;
 	memset(&loadctx, 0, sizeof(loadctx));
 	loadctx.path = aifile;
@@ -1953,6 +1955,15 @@ aipleopen(AI *ai, char *plepath, char *aifile)
 	ai->plefd = fd;
 	ai->plekind = (int)kind;
 	ai->plerowbytes = rowbytes;
+#ifdef PLAN9PORT
+	{
+		void *mp = mmap(nil, (size_t)need, PROT_READ, MAP_PRIVATE, fd, 0);
+		if(mp != MAP_FAILED){
+			ai->plemap = (uchar*)mp;
+			ai->plemapsz = (uvlong)need;
+		}
+	}
+#endif
 	fprint(2, "ple: loaded %s (%s, %ud rows x %ud, %.2f GiB)\n",
 		path,
 		kind == PLE_Q4K32 ? "q4_k32" : kind == PLE_Q8K32 ? "q8_k32" : "bf16",
@@ -1963,9 +1974,18 @@ aipleopen(AI *ai, char *plepath, char *aifile)
 void
 aifree(AI *ai)
 {
+#ifdef PLAN9PORT
+	if(ai->plemap != nil){
+		munmap(ai->plemap, (size_t)ai->plemapsz);
+		ai->plemap = nil;
+		ai->plemapsz = 0;
+	}
+#endif
 	if(ai->plefd >= 0){
 		close(ai->plefd);
 		ai->plefd = -1;
+	ai->plemap = nil;
+	ai->plemapsz = 0;
 	}
 	if(ai->ropecos != nil)
 		free(ai->ropecos);

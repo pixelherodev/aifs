@@ -272,6 +272,7 @@ gpuregmoecache(AI *ai)
 		gpuregmoelayer(ai, &ai->layers[l], (int)l);
 	for(l = 0; l < ai->mtp_nlayers; l++)
 		gpuregmoelayer(ai, &ai->mtp_layers[l], (int)(ai->nlayers + l));
+	gpumoepfprepin();
 }
 
 static void
